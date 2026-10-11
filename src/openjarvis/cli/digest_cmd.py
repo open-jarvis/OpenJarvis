@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import logging
-import subprocess
+from pathlib import Path
 from typing import Optional
 
 import click
@@ -12,39 +11,11 @@ from rich.markdown import Markdown
 
 from openjarvis.agents.digest_store import DigestStore
 from openjarvis.core.config import DEFAULT_CONFIG_PATH, load_config
+from openjarvis.speech.playback import play_audio as _play_audio
 
-logger = logging.getLogger(__name__)
-
-
-def _play_audio(audio_path: str) -> None:
-    """Play an audio file to completion using an available player."""
-    players = ["ffplay -nodisp -autoexit", "aplay", "afplay", "paplay"]
-    for player in players:
-        cmd_parts = player.split() + [audio_path]
-        try:
-            subprocess.run(
-                cmd_parts,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
-            return
-        except (FileNotFoundError, subprocess.CalledProcessError):
-            continue
-
-    # Native Windows ships none of the players above (aplay/afplay/paplay are
-    # Unix-only and ffplay needs a separate FFmpeg install), so fall back to
-    # in-process PortAudio playback — the same path `jarvis chat --voice` uses.
-    try:
-        from openjarvis.speech.voice_io import play_audio_file
-
-        play_audio_file(audio_path)
-    except Exception as exc:
-        logger.warning(
-            "Digest audio playback failed (%s). Check the audio file, output "
-            "device, and speech dependencies.",
-            type(exc).__name__,
-        )
+# A scheduled digest later than this (e.g. the Mac slept through 07:00) is
+# skipped as missed rather than spoken at an odd hour (D-012).
+_DIGEST_MISFIRE_GRACE_MINUTES = 180
 
 
 def _save_digest_schedule(enabled: bool, cron: str) -> None:
@@ -54,7 +25,7 @@ def _save_digest_schedule(enabled: bool, cron: str) -> None:
     # Read existing TOML content (or start fresh)
     content = ""
     if config_path.exists():
-        content = config_path.read_text(encoding="utf-8")
+        content = config_path.read_text()
 
     # Check if [digest] section already exists
     lines = content.split("\n")
@@ -94,18 +65,18 @@ def _save_digest_schedule(enabled: bool, cron: str) -> None:
         new_lines.append("")
 
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text("\n".join(new_lines), encoding="utf-8")
+    config_path.write_text("\n".join(new_lines))
 
 
 def _create_scheduler_task(cron: str, timezone_name: str = "") -> Optional[str]:
     """Create a digest task in the TaskScheduler. Returns task ID or None."""
     try:
+        from openjarvis.scheduler.policy import MISFIRE_GRACE_KEY
         from openjarvis.scheduler.scheduler import TaskScheduler
-        from openjarvis.scheduler.store import SchedulerStore
+        from openjarvis.scheduler.store import open_default_store
 
         timezone_name = timezone_name or load_config().digest.timezone
-        db_path = DEFAULT_CONFIG_PATH.parent / "scheduler.db"
-        store = SchedulerStore(db_path)
+        store = open_default_store()
         scheduler = TaskScheduler(store)
 
         # Cancel any existing digest tasks first
@@ -118,7 +89,10 @@ def _create_scheduler_task(cron: str, timezone_name: str = "") -> Optional[str]:
             schedule_type="cron",
             schedule_value=cron,
             agent="morning_digest",
-            metadata={"timezone": timezone_name},
+            metadata={
+                "timezone": timezone_name,
+                MISFIRE_GRACE_KEY: _DIGEST_MISFIRE_GRACE_MINUTES,
+            },
         )
         store.close()
         return task.id
@@ -130,10 +104,9 @@ def _cancel_scheduler_tasks() -> int:
     """Cancel all active digest tasks. Returns count cancelled."""
     try:
         from openjarvis.scheduler.scheduler import TaskScheduler
-        from openjarvis.scheduler.store import SchedulerStore
+        from openjarvis.scheduler.store import open_default_store
 
-        db_path = DEFAULT_CONFIG_PATH.parent / "scheduler.db"
-        store = SchedulerStore(db_path)
+        store = open_default_store()
         scheduler = TaskScheduler(store)
         count = 0
         for task in scheduler.list_tasks(status="active"):
@@ -219,18 +192,16 @@ def digest(
 
         audio_path = str(artifact.audio_path)
         console.print(f"[dim]Audio path: '{audio_path}'[/dim]")
-        # An empty Path is "."; only a real file is playable audio.
         has_audio = artifact.audio_path.is_file()
         console.print(f"[dim]Audio available: {has_audio}[/dim]")
-        console.print(Markdown(artifact.text))
-        store.close()
-        if not text_only and has_audio:
-            console.print("[dim]Playing audio...[/dim]")
-            _play_audio(audio_path)
-        elif not text_only:
+        if not has_audio:
             console.print("[yellow]Audio unavailable — TTS failed.[/yellow]")
-            console.print("[yellow]Check your TTS backend and credentials.[/yellow]")
-
+            console.print(
+                "[yellow]Check the digest TTS backend's API key "
+                "(e.g. CARTESIA_API_KEY) and the log for the error.[/yellow]"
+            )
+        store.close()
+        _show_and_play(console, artifact.text, artifact.audio_path, text_only)
         return
 
     # Try to load today's cached digest
@@ -259,14 +230,19 @@ def digest(
                 section_lines.append(line)
         text = "\n".join(section_lines) if section_lines else text
 
-    # Keep the process alive for in-process playback after showing the text.
-    audio_path = str(artifact.audio_path)
-    has_audio = artifact.audio_path.is_file()
-    console.print(Markdown(text))
     store.close()
-    if not text_only and has_audio:
+    _show_and_play(console, text, artifact.audio_path, text_only)
+
+
+def _show_and_play(
+    console: Console, text: str, audio_path: Path, text_only: bool
+) -> None:
+    """Print the digest, then speak it; returns once playback has finished."""
+    console.print(Markdown(text))
+    # Path("") renders as "." and exists(), so require an actual file.
+    if not text_only and audio_path.is_file():
         console.print("[dim]Playing audio...[/dim]")
-        _play_audio(audio_path)
+        _play_audio(str(audio_path))
 
 
 def _handle_schedule(console: Console, schedule: str) -> None:

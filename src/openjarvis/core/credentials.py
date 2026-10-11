@@ -69,6 +69,7 @@ TOOL_CREDENTIALS: dict[str, list[str]] = {
     "xmpp": ["XMPP_JID", "XMPP_PASSWORD"],
     "feishu": ["FEISHU_APP_ID", "FEISHU_APP_SECRET"],
     "nostr": ["NOSTR_PRIVATE_KEY"],
+    "text_to_speech": ["CARTESIA_API_KEY"],
 }
 
 
@@ -78,7 +79,8 @@ TOOL_CREDENTIALS: dict[str, list[str]] = {
 # leaves no way to describe a tool that also works without one. ``web_search``
 # is the first such tool: the You.com keyless tier serves it with no key at all,
 # and every listed key only raises limits, changes the engine, or improves
-# result quality.
+# result quality. ``text_to_speech`` also runs keyless on local Kokoro (OpenAI
+# TTS needs ``OPENAI_API_KEY``); the Cartesia key only selects that backend.
 OPTIONAL_TOOL_CREDENTIALS: dict[str, frozenset[str]] = {
     "web_search": frozenset(
         {
@@ -91,6 +93,8 @@ OPTIONAL_TOOL_CREDENTIALS: dict[str, frozenset[str]] = {
     # Recent USD releases, the USD calendar and every catalogue are keyless;
     # the key unlocks other currencies, full history and FX rates.
     "fx_macro_data": frozenset({"FXMACRODATA_API_KEY"}),
+    # Local Kokoro runs keyless; Cartesia only selects that backend.
+    "text_to_speech": frozenset({"CARTESIA_API_KEY"}),
 }
 
 
