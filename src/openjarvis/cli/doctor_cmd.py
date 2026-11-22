@@ -433,6 +433,88 @@ _STATUS_ICONS = {
 }
 
 
+def _whatsapp_digest_configured(config: Any) -> bool:
+    """True when the morning digest is set to read ``whatsapp_desktop``."""
+    digest = getattr(config, "digest", None)
+    if digest is None or not getattr(digest, "enabled", False):
+        return False
+    if "whatsapp" not in (getattr(digest, "sections", None) or []):
+        return False
+    section = getattr(digest, "whatsapp", None)
+    sources = getattr(section, "sources", None) or []
+    return "whatsapp_desktop" in sources
+
+
+def _whatsapp_permission_result() -> CheckResult:
+    """Full Disk Access has to be granted to the real interpreter, not a shim."""
+    executable = os.path.realpath(sys.executable)
+    return CheckResult(
+        "WhatsApp desktop",
+        "warn",
+        "Cannot read WhatsApp data",
+        details=f"Grant Full Disk Access to {executable}",
+    )
+
+
+def _check_whatsapp_desktop() -> Optional[CheckResult]:
+    """Warn when WhatsApp desktop data is stale or this process cannot read it.
+
+    The check runs when ChatStorage is present, or when the digest is
+    configured to use it. An empty history is not stale. Permission failures
+    name this interpreter so the user can grant Full Disk Access.
+    """
+    import sqlite3
+
+    from openjarvis.connectors.whatsapp_desktop import WhatsAppDesktopConnector
+
+    config = _get_config()
+    connector = WhatsAppDesktopConnector()
+    try:
+        connected = bool(connector.is_connected())
+    except OSError:
+        connected = False
+    if not connected and not _whatsapp_digest_configured(config):
+        return None
+    try:
+        age = connector.newest_message_age_hours()
+    except PermissionError:
+        return _whatsapp_permission_result()
+    except sqlite3.OperationalError as exc:
+        if not connected:
+            return CheckResult(
+                "WhatsApp desktop",
+                "warn",
+                "WhatsApp database was not found",
+            )
+        if "unable to open database file" in str(exc).lower():
+            return _whatsapp_permission_result()
+        return CheckResult(
+            "WhatsApp desktop",
+            "warn",
+            "WhatsApp database layout is not supported",
+            details=str(exc),
+        )
+    except Exception as exc:
+        return CheckResult(
+            "WhatsApp desktop",
+            "warn",
+            f"Could not read WhatsApp data: {exc}",
+        )
+    if age is None:
+        return CheckResult("WhatsApp desktop", "ok", "No messages stored")
+    if age > 12:
+        return CheckResult(
+            "WhatsApp desktop",
+            "warn",
+            "Newest message is more than 12 hours old",
+        )
+    return CheckResult(
+        "WhatsApp desktop",
+        "ok",
+        f"Newest message is {age:.1f} hours old",
+    )
+
+
 def _check_openshell(config: Any | None) -> List[CheckResult]:
     """Report the OpenShell sandbox runtime's pre-flight checks, if enabled."""
     if config is None or config.sandbox.runtime != "openshell":
@@ -465,6 +547,9 @@ def _run_all_checks(*, probe_remote: bool = False) -> List[CheckResult]:
     checks.append(_check_speech_backend())
     checks.append(_check_nodejs())
     checks.append(_check_security_profile())
+    whatsapp = _check_whatsapp_desktop()
+    if whatsapp is not None:
+        checks.append(whatsapp)
     checks.extend(_check_openshell(_get_config()))
     return checks
 

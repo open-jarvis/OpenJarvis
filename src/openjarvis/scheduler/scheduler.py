@@ -230,8 +230,12 @@ class TaskScheduler:
     def run_pending(self) -> int:
         """Run every task that is due now, once each; return how many were due.
 
-        A crash in one task is logged and does not stop the others.
+        A crash in one task is logged and does not stop the others. The poll
+        loop calls this every cycle, which is early enough to see a digest
+        that is still 15 minutes away. ``_execute_task`` is already due, so
+        the warmup lives here rather than there.
         """
+        self._warmup_whatsapp()
         with self._lock:
             due = self._store.get_due_tasks(_now_iso())
         for task_dict in due:
@@ -240,6 +244,27 @@ class TaskScheduler:
             except Exception:
                 logger.exception("Scheduled task %s crashed", task_dict.get("id"))
         return len(due)
+
+    def _warmup_whatsapp(self) -> None:
+        """Open WhatsApp before a digest slot so the Mac app can sync.
+
+        This is a host process launch, not a tool the agent can call. A
+        failure is logged and does not skip tasks that are already due.
+        """
+        try:
+            # Imported here so loading the scheduler does not import every agent.
+            from openjarvis.agents.whatsapp_warmup import (
+                maybe_open_whatsapp_for_digest,
+            )
+
+            with self._lock:
+                rows = self._store.list_tasks(status="active")
+            maybe_open_whatsapp_for_digest(
+                [ScheduledTask.from_dict(row) for row in rows],
+                now=datetime.now(timezone.utc),
+            )
+        except Exception:
+            logger.exception("WhatsApp warmup failed")
 
     def _poll_loop(self) -> None:
         """Poll for due tasks and execute them until stopped."""
