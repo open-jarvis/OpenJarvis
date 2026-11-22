@@ -2,7 +2,8 @@
 
 Marketing templates are dropped before the model runs. Classification stays
 on the local engine, and every line that leaves this module is redacted.
-A cloud default engine or an unreachable local engine skips the section.
+A cloud default, a cloud leaf behind a telemetry or guardrails wrapper,
+or an unreachable local engine skips the section.
 """
 
 from __future__ import annotations
@@ -38,6 +39,16 @@ _CLOUD_ENGINE_IDS = frozenset(
         "minimax",
     }
 )
+# One completion returns a JSON object per message. A 14-day history can be
+# hundreds of rows, and a truncated array fails the parse and drops the
+# section. Keep the newest rows per business, then the newest overall, and
+# give that shorter array enough tokens to finish.
+_CLASSIFY_MAX_PER_BUSINESS = 8
+_CLASSIFY_MAX_MESSAGES = 40
+_CLASSIFY_MAX_TOKENS = 2048
+# InstrumentedEngine stores the backend on ``_inner``; GuardrailsEngine uses
+# ``_engine``. ``wrapped`` / ``engine`` cover the same nesting in fakes.
+_WRAPPER_ATTRS = ("_inner", "_engine", "wrapped", "engine")
 _LATER_SECTIONS = (
     "=== WORLD ===",
     "=== MUSIC ===",
@@ -122,13 +133,79 @@ def is_cloud_default_engine(engine_id: str) -> bool:
     return str(engine_id or "").strip().lower() in _CLOUD_ENGINE_IDS
 
 
-def probe_local_engine(engine: object) -> bool:
-    """True when *engine* answers a health check and is not a cloud engine."""
-    if engine is None or getattr(engine, "is_cloud", False):
+def _is_engine_like(obj: object) -> bool:
+    scalars = (str, bytes, int, float, bool, list, dict, tuple)
+    if obj is None or isinstance(obj, scalars):
         return False
-    if is_cloud_default_engine(str(getattr(engine, "engine_id", "") or "")):
+    if callable(getattr(type(obj), "generate", None)):
+        return True
+    cls = type(obj)
+    # Class fields count: a leaf can be cloud via ``is_cloud`` or ``engine_id``
+    # without this probe ever calling ``generate``.
+    if isinstance(getattr(cls, "engine_id", None), str):
+        return True
+    if isinstance(getattr(cls, "is_cloud", None), bool):
+        return True
+    data = getattr(obj, "__dict__", None)
+    return isinstance(data, dict) and ("engine_id" in data or "is_cloud" in data)
+
+
+def _wrapper_child(current: object) -> object | None:
+    """Next engine inside a wrapper, ignoring attributes the object never set.
+
+    ``getattr`` on a ``MagicMock`` invents children, which would look like an
+    endless wrapper chain and hide a local engine.
+    """
+    defined = getattr(current, "__dict__", None)
+    if not isinstance(defined, dict):
+        return None
+    for attr in _WRAPPER_ATTRS:
+        if attr not in defined:
+            continue
+        child = defined[attr]
+        if child is None or child is current or not _is_engine_like(child):
+            continue
+        return child
+    return None
+
+
+def _leaf_engine(engine: object) -> object:
+    """Follow wrapper attributes until the engine that actually infers."""
+    seen: set[int] = set()
+    current = engine
+    for _ in range(8):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        child = _wrapper_child(current)
+        if child is None:
+            break
+        current = child
+    return current
+
+
+def _engine_is_cloud(engine: object) -> bool:
+    """True when the leaf is marked cloud or its id is a known cloud id.
+
+    Wrappers such as ``InstrumentedEngine`` report ``engine_id``
+    ``instrumented`` and inherit ``is_cloud=False``, so the wrapper's own
+    fields cannot be trusted.
+    """
+    if engine is None:
+        return False
+    leaf = _leaf_engine(engine)
+    if getattr(leaf, "is_cloud", False):
+        return True
+    return is_cloud_default_engine(str(getattr(leaf, "engine_id", "") or ""))
+
+
+def probe_local_engine(engine: object) -> bool:
+    """True when the leaf engine is local and answers a health check."""
+    if engine is None or _engine_is_cloud(engine):
         return False
     health = getattr(engine, "health", None)
+    if not callable(health):
+        health = getattr(_leaf_engine(engine), "health", None)
     if not callable(health):
         return False
     try:
@@ -150,6 +227,9 @@ def classify_messages(
     """
     if engine is None or not str(model or "").strip():
         raise RuntimeError("whatsapp classify needs a local engine")
+    # See ``_CLASSIFY_MAX_MESSAGES``: a full 14-day export does not fit in one
+    # completion, so only the newest capped rows are labeled.
+    docs = _cap_for_classify(docs)
     payload = [
         {
             "id": str(index),
@@ -167,7 +247,7 @@ def classify_messages(
         messages,
         model=model,
         temperature=0.0,
-        max_tokens=1024,
+        max_tokens=_CLASSIFY_MAX_TOKENS,
     )
     if not isinstance(result, dict):
         raise RuntimeError("whatsapp classify returned no content")
@@ -212,15 +292,17 @@ def build_whatsapp_section(
 ) -> str | None:
     """Build redacted ``business: status`` lines, or None to skip the section.
 
-    Fails closed when the default engine is a known cloud id, the local
-    engine was not reached, or the engine and model were not provided.
-    Classification errors also skip the section, review count included.
+    Fails closed when the default engine is a known cloud id, the leaf
+    engine is cloud (including behind a wrapper), the local engine was not
+    reached, or the engine and model were not provided. Classification
+    errors also skip the section, review count included.
     """
+    if engine is None or not str(model or "").strip():
+        return None
     if (
         is_cloud_default_engine(default_engine)
+        or _engine_is_cloud(engine)
         or not local_reachable
-        or engine is None
-        or not str(model or "").strip()
     ):
         return None
 
@@ -303,6 +385,20 @@ def load_whatsapp_documents(
         logger.warning("WhatsApp desktop read failed; skipping section")
         return [], 0, None
     return docs, awaiting, age
+
+
+def _cap_for_classify(docs: list[Document]) -> list[Document]:
+    """Newest messages that still fit in one classify completion."""
+    grouped: dict[str, list[Document]] = {}
+    for doc in docs:
+        key = (doc.author or "").casefold().strip()
+        grouped.setdefault(key, []).append(doc)
+    per_business: list[Document] = []
+    for group in grouped.values():
+        group.sort(key=lambda doc: _utc(doc.timestamp), reverse=True)
+        per_business.extend(group[:_CLASSIFY_MAX_PER_BUSINESS])
+    per_business.sort(key=lambda doc: _utc(doc.timestamp), reverse=True)
+    return per_business[:_CLASSIFY_MAX_MESSAGES]
 
 
 def _text_for_model(doc: Document) -> str:

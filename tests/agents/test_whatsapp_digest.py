@@ -685,3 +685,208 @@ def test_morning_digest_splices_redacted_section(monkeypatch, tmp_path, _agent_p
     assert STREET not in user
     assert "whatsapp_desktop" not in sources
     assert "Good morning" in result.content
+
+
+def _cloud_leaf():
+    """Cloud backend whose id is not in the known-cloud set.
+
+    ``is_cloud=True`` is the signal wrappers must not hide. A listed id such
+    as ``cloud`` would be visible through GuardrailsEngine.engine_id alone.
+    """
+
+    class _Leaf:
+        engine_id = "custom-backend"
+        is_cloud = True
+        prompts: list[str]
+
+        def __init__(self) -> None:
+            self.prompts = []
+
+        def health(self) -> bool:
+            return True
+
+        def generate(self, messages, **_kwargs):
+            blob = "\n".join(
+                getattr(message, "content", "") or "" for message in messages
+            )
+            self.prompts.append(blob)
+            return {"content": "Good morning.", "usage": {}}
+
+        def list_models(self) -> list[str]:
+            return []
+
+    return _Leaf()
+
+
+def _wrap_cloud(leaf):
+    """InstrumentedEngine around GuardrailsEngine, matching the runtime stack."""
+    from openjarvis.core.events import EventBus
+    from openjarvis.security.guardrails import GuardrailsEngine
+    from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+    guarded = GuardrailsEngine(leaf, scanners=[])
+    return InstrumentedEngine(guarded, EventBus())
+
+
+def test_wrapped_cloud_engine_skips_whatsapp(monkeypatch, tmp_path, _agent_parts):
+    from openjarvis.agents.morning_digest import MorningDigestAgent
+    from openjarvis.agents.whatsapp_digest import probe_local_engine
+    from openjarvis.core.events import EventBus
+    from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+    marker = "parcel-marker-not-for-cloud"
+    classify_calls: list[object] = []
+
+    def _classify(*args, **kwargs):
+        classify_calls.append((args, kwargs))
+        return []
+
+    monkeypatch.setattr(
+        "openjarvis.agents.whatsapp_digest.classify_messages",
+        _classify,
+    )
+    leaf = _cloud_leaf()
+    wrapped = _wrap_cloud(leaf)
+    assert wrapped.engine_id == "instrumented"
+    assert wrapped.is_cloud is False
+    assert probe_local_engine(wrapped) is False
+    assert (
+        build_whatsapp_section(
+            [_doc(content=marker)],
+            engine=wrapped,
+            model="gpt-4",
+            default_engine="ollama",
+            local_reachable=True,
+            awaiting_review=3,
+            now=NOW,
+        )
+        is None
+    )
+    assert classify_calls == []
+
+    class _NamedCloud:
+        engine_id = "openai"
+        is_cloud = False
+
+        def health(self) -> bool:
+            return True
+
+    assert probe_local_engine(InstrumentedEngine(_NamedCloud(), EventBus())) is False
+
+    class _Local:
+        engine_id = "ollama"
+        is_cloud = False
+
+        def health(self) -> bool:
+            return True
+
+    assert probe_local_engine(InstrumentedEngine(_Local(), EventBus())) is True
+
+    doc = _doc(content=marker)
+    doc.timestamp = datetime.now(timezone.utc) - timedelta(hours=1)
+    monkeypatch.setattr(
+        "openjarvis.agents.whatsapp_digest.load_whatsapp_documents",
+        lambda **_kwargs: ([doc], 3, 1.0),
+    )
+    cfg = MagicMock()
+    cfg.engine.default = "ollama"
+    monkeypatch.setattr("openjarvis.core.config.load_config", lambda *a, **k: cfg)
+
+    collect, tts = _agent_parts
+    agent = MorningDigestAgent(
+        wrapped,
+        "gpt-4",
+        tools=[],
+        sections=["calendar", "whatsapp", "world"],
+        digest_store_path=str(tmp_path / "digest.db"),
+        temperature=0.0,
+        max_tokens=256,
+    )
+    with patch.object(agent._executor, "execute", side_effect=[collect, tts]):
+        agent.run("Generate morning digest")
+
+    assert classify_calls == []
+    assert leaf.prompts
+    assert all(marker not in prompt for prompt in leaf.prompts)
+    assert all("=== WHATSAPP ===" not in prompt for prompt in leaf.prompts)
+
+
+def test_classify_cap_still_returns_section():
+    class _Engine:
+        def generate(self, messages, *, model, max_tokens=1024, **_kwargs):
+            del model
+            self.max_tokens = max_tokens
+            payload = json.loads(messages[-1].content)
+            self.count = len(payload)
+            self.blob = messages[-1].content
+            rows = []
+            for item in payload:
+                label = "order" if "newest-parcel" in item["text"] else "ignore"
+                rows.append(
+                    {
+                        "id": item["id"],
+                        "label": label,
+                        "topic": "parcel",
+                        "status": "shipped",
+                        "when": None,
+                    }
+                )
+            return {"content": json.dumps(rows)}
+
+    engine = _Engine()
+    one_business = []
+    for index in range(20):
+        if index == 0:
+            content = "newest-parcel"
+        elif index == 19:
+            content = "dropped-by-cap"
+        else:
+            content = f"note-{index}"
+        one_business.append(
+            _doc(
+                author="Acme",
+                content=content,
+                hours_ago=float(index),
+                doc_id=f"one-{index}",
+            )
+        )
+    text = build_whatsapp_section(
+        one_business,
+        engine=engine,
+        model="local",
+        default_engine="ollama",
+        local_reachable=True,
+        awaiting_review=0,
+        now=NOW,
+    )
+    assert engine.count == 8
+    assert engine.max_tokens >= 2048
+    assert "newest-parcel" in engine.blob
+    assert "dropped-by-cap" not in engine.blob
+    assert text == "Acme: shipped"
+
+    many = []
+    for biz in range(6):
+        for index in range(10):
+            age = biz * 10 + index
+            many.append(
+                _doc(
+                    author=f"B{biz}",
+                    content="newest-parcel" if age == 0 else f"note-{age}",
+                    hours_ago=float(age),
+                    doc_id=f"m-{age}",
+                )
+            )
+    many_engine = _Engine()
+    many_text = build_whatsapp_section(
+        many,
+        engine=many_engine,
+        model="local",
+        default_engine="ollama",
+        local_reachable=True,
+        awaiting_review=0,
+        now=NOW,
+    )
+    assert many_engine.count == 40
+    assert "note-59" not in many_engine.blob
+    assert many_text == "B0: shipped"
