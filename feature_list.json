@@ -1177,7 +1177,7 @@
         "F-027",
         "F-028"
       ],
-      "status": "todo",
+      "status": "blocked",
       "design": {
         "status": "agreed",
         "risk": "escalated",
@@ -1206,59 +1206,133 @@
         {
           "id": "AC-001",
           "statement": "Personal chats, groups, WhatsApp Channels, status updates and broadcasts never appear in `whatsapp_desktop` connector output (fixture ChatStorage/Biz/LID databases).",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers test_personal_and_groups_never_yielded and test_non_business_text_never_yielded: personal authors, groups, status, and unmatched stranger chats are absent from connector output."
+            }
+          ]
         },
         {
           "id": "AC-002",
           "statement": "Certified-name business chats are included automatically; profile-only chats that have sent a UTILITY template are pre-approved and listed in `jarvis whatsapp review`; other profile-only chats appear only after approval in whatsapp_businesses.toml; the exclude list overrides all of these; chats not matched to Biz.sqlite by ZJID or ZPHONENUMBERJID are treated as personal.",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers certified inclusion, profile-only held until approval, UTILITY pre-approval, exclude overriding certified/utility/approval, phone-JID match, and unmatched chats treated as personal (test_certified_included_profile_needs_approval, test_utility_preapproved_and_exclude_wins, test_approved_profile_included, test_exclude_overrides_approval_and_utility, test_non_business_text_never_yielded) plus toml round-trip in test_whatsapp_businesses.py."
+            }
+          ]
         },
         {
           "id": "AC-003",
           "statement": "OTPs, card numbers and addresses are redacted in every digest output and in the text sent to text-to-speech.",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers test_redact_masks_card_otp_and_street, test_redact_button_text_with_otp, test_status_line_is_redacted, and test_morning_digest_splices_redacted_section."
+            }
+          ]
         },
         {
           "id": "AC-004",
           "statement": "Messages whose template category is MARKETING are dropped before the local model runs; other promotions and confirmations of payments already made are dropped by the local classifier; orders and deliveries, appointments and reservations, travel bookings, and bills, recharges, credit card and EMI payments due are kept; template bodies are decoded from ZMETADATA (else 'update from <business>').",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers test_drop_marketing_keeps_utility_and_plain_text, test_decode_body_and_category, test_classify_one_json_call_redacts_and_unknown_is_ignore, and the 'update from <business>' fallback in test_included_messages_and_marketing_still_yielded. Connector still yields MARKETING documents; the digest source drops them."
+            }
+          ]
         },
         {
           "id": "AC-005",
           "statement": "The WHATSAPP section comes after CALENDAR, collapses each order or booking to its latest status, includes due dates and appointments in the next 48h found in the last 14 days, caps at about 8 items soonest first, and shows an unnamed 'N new businesses awaiting review' line.",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers test_section_order_helpers_place_whatsapp_after_calendar, test_collect_with_local_engine_places_section_after_calendar, test_section_collapses_latest_and_looks_ahead, test_section_caps_eight_soonest_first, and test_review_line_has_count_and_no_names."
+            }
+          ]
         },
         {
           "id": "AC-006",
           "statement": "With a cloud default engine, an unreachable Ollama, or an unrecognised database layout, the WHATSAPP section is skipped and no WhatsApp-derived text leaves the device.",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers test_cloud_default_skips_without_calling_classifier, test_unreachable_or_missing_engine_skips, test_classify_failure_skips_section, test_wrapped_cloud_engine_skips_whatsapp, test_collect_without_engine_emits_no_whatsapp_text, test_collect_cloud_engine_kwarg_emits_nothing, test_unrecognised_schema_yields_nothing, and test_permission_error_yields_nothing."
+            }
+          ]
         },
         {
           "id": "AC-007",
           "statement": "The scheduler opens WhatsApp in the background about 15 minutes before the scheduled digest; when the newest message is more than 12h old the digest and `jarvis doctor` warn about it.",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers warmup open within 15 minutes and not outside that window (tests/agents/test_whatsapp_warmup.py), digest stale line (test_stale_age_is_mentioned), and doctor warn past 12h plus interpreter path on permission errors (tests/cli/test_doctor_whatsapp.py)."
+            }
+          ]
         },
         {
           "id": "AC-008",
           "statement": "`jarvis whatsapp review` lists suggested businesses without message text and persists approve/exclude decisions to ~/.openjarvis/whatsapp_businesses.toml.",
-          "status": "pending",
-          "evidence": []
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+              "exit_code": 0,
+              "timestamp": "2026-11-22T14:53:50Z",
+              "note": "88 passed. Covers tests/cli/test_whatsapp_cmd.py: review lists candidates without message text and approve/exclude persist to the decisions toml."
+            }
+          ]
         }
       ],
       "verification": {
-        "commands": [],
+        "commands": [
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID uv run pytest tests/connectors/test_whatsapp_template.py tests/connectors/test_whatsapp_businesses.py tests/connectors/test_whatsapp_desktop.py tests/agents/test_whatsapp_digest.py tests/cli/test_whatsapp_cmd.py tests/agents/test_whatsapp_warmup.py tests/cli/test_doctor_whatsapp.py -q --tb=short",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/test.sh",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/integration.sh",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/smoke.sh",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/security.sh",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/architecture-review.sh",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/validate-harness.sh",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/lint.sh",
+          "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/code-review.sh"
+        ],
         "manual_checks": [],
         "last_verified_at": null
       },
-      "blocker": null,
-      "note": "Design agreed 2026-10-11 in design-consensus (design-only session). Next: dispatch orchestrator for F-025, starting with the type-19 decoding spike. | 2026-10-11 spikes F-027/F-028 verified; D-027/D-028 agreed. Ready for orchestrator."
+      "blocker": "Not verified. scripts/security.sh failed twice with the same result (exit 1 at 2026-11-22T15:19:34Z and 2026-11-22T15:20:38Z): gitleaks generic-api-key in tests/tools/test_fx_macro.py:17, fingerprint 40c542c3c1c8b4a8799de444b3585032124e8c69:tests/tools/test_fx_macro.py:generic-api-key:17. That commit is on origin/main and is not part of the F-025 diff; bandit and pip-audit passed. scripts/architecture-review.sh failed twice (exit 1 at 2026-11-22T15:22:47Z and 2026-11-22T15:25:10Z): LLM audit FAIL. radon is not installed, so cyclomatic complexity was not measured. Remediation: add that gitleaks fingerprint to .gitleaksignore after review (the value is a unit-test fixture); stop digest_collect from importing agents.whatsapp_digest so one module owns the WHATSAPP section; put decoded button_texts on the connector document if classification reads them. Then rerun security.sh and architecture-review.sh.",
+      "note": "Design agreed 2026-10-11 in design-consensus (design-only session). Next: dispatch orchestrator for F-025, starting with the type-19 decoding spike. | 2026-10-11 spikes F-027/F-028 verified; D-027/D-028 agreed. Ready for orchestrator. | 2026-11-22 Task 7: AC-001..AC-008 pass on the WhatsApp unit command (88 passed, exit 0). Hard gates: test.sh exit 0 on rerun after uv sync --extra dev --extra framework-comparison --extra server (first run exit 1, fastapi/starlette missing; 10383 passed, 106 skipped). integration.sh exit 0 (50 passed, 7 skipped). smoke.sh exit 0. security.sh exit 1 twice (gitleaks fixture on main). architecture-review.sh exit 1 twice (LLM FAIL; radon absent). validate-harness.sh exit 0 after local gitignored harness files were copied into the worktree (first run exit 1: CLAUDE.md and .claude harness files absent). lint.sh exit 0 with ruff format finding in tests/speech/test_tts_backends.py (not this feature). code-review.sh exit 0, reviewed. Status blocked, not verified."
     },
     {
       "id": "F-026",
