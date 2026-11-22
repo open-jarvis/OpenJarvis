@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 _SECTION_PROMPTS = {
     "messages": "MESSAGES — Prioritize provided messages or tasks needing action.",
     "calendar": "CALENDAR — Cover only provided upcoming events.",
+    "whatsapp": (
+        "WHATSAPP — Read only the provided redacted business status lines. "
+        "Do not add codes, amounts, card numbers, or addresses."
+    ),
     "health": "HEALTH — Describe only supported trends; omit raw measurements.",
     "world": "WORLD — Summarize only provided world items.",
     "music": "MUSIC — Summarize only provided listening information.",
@@ -61,7 +65,8 @@ class MorningDigestAgent(ToolUsingAgent):
         # Extract digest-specific kwargs before passing to parent
         self._persona = kwargs.pop("persona", "jarvis")
         self._sections = kwargs.pop(
-            "sections", ["messages", "calendar", "health", "world"]
+            "sections",
+            ["messages", "calendar", "whatsapp", "health", "world"],
         )
         self._section_sources = kwargs.pop("section_sources", {})
         self._timezone = kwargs.pop("timezone", "America/Los_Angeles")
@@ -121,6 +126,7 @@ class MorningDigestAgent(ToolUsingAgent):
                 "github_notifications",
             ],
             "calendar": ["gcalendar"],
+            "whatsapp": ["whatsapp_desktop"],
             "health": ["oura", "apple_health"],
             "world": ["weather", "hackernews", "news_rss"],
             "music": ["spotify", "apple_music"],
@@ -133,6 +139,54 @@ class MorningDigestAgent(ToolUsingAgent):
             sources.update(section_sources)
         return list(sources)
 
+    def _merge_whatsapp(self, collected: str) -> str:
+        """Append a redacted WHATSAPP block, or leave the digest unchanged.
+
+        Cloud defaults, an unreachable local engine, and any read or
+        classification failure skip the block. Message text never replaces
+        the collected digest in those cases.
+        """
+        enabled = {
+            str(section).strip().casefold()
+            for section in self._sections
+            if str(section).strip()
+        }
+        if "whatsapp" not in enabled:
+            return collected
+        try:
+            from openjarvis.agents.whatsapp_digest import (
+                build_whatsapp_section,
+                is_cloud_default_engine,
+                load_whatsapp_documents,
+                probe_local_engine,
+                splice_whatsapp_section,
+            )
+            from openjarvis.core.config import load_config
+
+            now = datetime.now(timezone.utc)
+            default_engine = str(load_config().engine.default or "")
+            local_reachable = probe_local_engine(self._engine)
+            # Do not open the desktop database once the section is already skipped.
+            if is_cloud_default_engine(default_engine) or not local_reachable:
+                return collected
+            docs, awaiting, age = load_whatsapp_documents(now=now)
+            section = build_whatsapp_section(
+                docs,
+                engine=self._engine,
+                model=self._model,
+                default_engine=default_engine,
+                local_reachable=local_reachable,
+                awaiting_review=awaiting,
+                now=now,
+                newest_age_hours=age,
+            )
+        except Exception:
+            logger.warning("WhatsApp section skipped", exc_info=True)
+            return collected
+        if not section:
+            return collected
+        return splice_whatsapp_section(collected, section)
+
     def run(
         self,
         input: str,
@@ -141,15 +195,18 @@ class MorningDigestAgent(ToolUsingAgent):
     ) -> AgentResult:
         self._emit_turn_start(input)
 
-        # Step 1: Collect data from connectors
+        # Step 1: Collect data from connectors. WhatsApp desktop messages
+        # are classified locally below; the collect tool must not see them
+        # without an engine, and it cannot receive the engine over JSON.
         sources = self._resolve_sources()
+        collect_sources = [source for source in sources if source != "whatsapp_desktop"]
         collect_call = ToolCall(
             id="digest-collect-1",
             name="digest_collect",
-            arguments=json.dumps({"sources": sources, "hours_back": 24}),
+            arguments=json.dumps({"sources": collect_sources, "hours_back": 24}),
         )
         collect_result = self._executor.execute(collect_call)
-        collected_data = collect_result.content
+        collected_data = self._merge_whatsapp(collect_result.content)
 
         # Step 2: Synthesize narrative via LLM
         system_prompt = self._build_system_prompt()

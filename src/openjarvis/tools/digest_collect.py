@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from openjarvis.connectors._stubs import Document
@@ -34,6 +34,7 @@ _SECTION_ORDER: List[tuple] = [
         },
     ),
     ("CALENDAR", {"gcalendar"}),
+    ("WHATSAPP", {"whatsapp_desktop"}),
     ("WORLD", {"weather", "hackernews", "news_rss"}),
     ("MUSIC", {"spotify", "apple_music"}),
 ]
@@ -232,6 +233,60 @@ def _format_whatsapp(doc: Document) -> str:
     return f"[whatsapp] {sender}: {content_preview}"
 
 
+def _format_whatsapp_desktop(doc: Document) -> str:
+    """Emit a desktop line only when it was already classified.
+
+    Raw message text stays out of the digest. A pre-classified line is
+    redacted again so a card, code, or address cannot ride along.
+    """
+    from openjarvis.agents.whatsapp_digest import redact_sensitive
+
+    if not doc.metadata.get("preclassified"):
+        return ""
+    line = redact_sensitive((doc.content or "").replace("\n", " ").strip())
+    if ":" not in line:
+        return ""
+    return line
+
+
+def _whatsapp_section_lines(
+    docs: List[Document],
+    params: Dict[str, Any],
+) -> List[str]:
+    """Build the WHATSAPP block, or nothing when the local engine is absent.
+
+    Missing engine kwargs fail closed: callers that only have raw documents
+    get no lines, so message text cannot leave through the collect tool.
+    """
+    from openjarvis.agents.whatsapp_digest import build_whatsapp_section
+
+    engine = params.get("engine")
+    model = str(params.get("model") or "")
+    if engine is None or not model.strip():
+        lines = []
+        for doc in docs:
+            line = _format_whatsapp_desktop(doc)
+            if line:
+                lines.append(line)
+        return lines
+
+    now = params.get("now") or datetime.now(timezone.utc)
+    age = params.get("newest_age_hours")
+    text = build_whatsapp_section(
+        docs,
+        engine=engine,
+        model=model,
+        default_engine=str(params.get("default_engine") or ""),
+        local_reachable=bool(params.get("local_reachable", False)),
+        awaiting_review=int(params.get("awaiting_review") or 0),
+        now=now,
+        newest_age_hours=age if isinstance(age, (int, float)) else None,
+    )
+    if not text:
+        return []
+    return text.splitlines()
+
+
 def _format_outlook(doc: Document) -> str:
     """Format an Outlook email document."""
     sender = doc.author or "Unknown"
@@ -345,6 +400,7 @@ _FORMATTERS: Dict[str, Any] = {
     "slack": _format_slack,
     "imessage": _format_imessage,
     "whatsapp": _format_whatsapp,
+    "whatsapp_desktop": _format_whatsapp_desktop,
     "outlook": _format_outlook,
     "notion": _format_notion,
     "gcalendar": _format_gcalendar,
@@ -540,6 +596,11 @@ class DigestCollectTool(BaseTool):
                 # Music gets special grouped formatting
                 section_lines = _format_music_section(
                     collected_docs, section_connectors
+                )
+            elif section_name == "WHATSAPP":
+                section_lines = _whatsapp_section_lines(
+                    collected_docs.get("whatsapp_desktop", []),
+                    params,
                 )
             else:
                 for source in section_sources:

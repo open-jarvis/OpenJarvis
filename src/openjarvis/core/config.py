@@ -1758,7 +1758,13 @@ class DigestConfig:
     timezone: str = "America/Los_Angeles"
     persona: str = "jarvis"
     sections: List[str] = field(
-        default_factory=lambda: ["messages", "calendar", "health", "world"]
+        default_factory=lambda: [
+            "messages",
+            "calendar",
+            "whatsapp",
+            "health",
+            "world",
+        ]
     )
     optional_sections: List[str] = field(
         default_factory=lambda: ["github", "financial", "music", "fitness"]
@@ -1775,6 +1781,10 @@ class DigestConfig:
     )
     calendar: DigestSectionConfig = field(
         default_factory=lambda: DigestSectionConfig(sources=["gcalendar"])
+    )
+    # Spoken after calendar. The source is the desktop connector, not exports.
+    whatsapp: DigestSectionConfig = field(
+        default_factory=lambda: DigestSectionConfig(sources=["whatsapp_desktop"])
     )
     health: DigestSectionConfig = field(
         default_factory=lambda: DigestSectionConfig(sources=["oura", "apple_health"])
