@@ -49,6 +49,11 @@ except ImportError:
     pass
 
 try:
+    import openjarvis.connectors.whatsapp_desktop  # noqa: F401
+except ImportError:
+    pass
+
+try:
     import openjarvis.connectors.apple_notes  # noqa: F401
 except ImportError:
     pass
