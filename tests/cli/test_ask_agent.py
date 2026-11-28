@@ -576,3 +576,53 @@ def test_ask_resolves_mcp_servers_file_against_config_dir(tmp_path, monkeypatch)
         )
 
     assert seen["config_dir"] == tmp_path
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expect_context"),
+    [([], True), (["--no-context"], False)],
+)
+def test_ask_agent_respects_no_context(tmp_path, extra_args, expect_context):
+    """``--no-context`` must disable memory injection on the agent path too.
+
+    Regression: ``_run_agent`` injected memory context unconditionally, so
+    ``jarvis ask --no-context`` still leaked indexed documents to the model
+    whenever an agent (the default ``simple`` agent included) handled the
+    query.
+    """
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.core.types import Message
+
+    cfg = JarvisConfig()
+    cfg.agent.context_from_memory = True
+    cfg.memory_files.soul_path = str(tmp_path / "SOUL.md")
+    cfg.memory_files.memory_path = str(tmp_path / "MEMORY.md")
+    cfg.memory_files.user_path = str(tmp_path / "USER.md")
+
+    def fake_inject(query, messages, backend, config=None, facts=None):
+        return [Message(role=Role.SYSTEM, content="MEMORY_CONTEXT_SENTINEL"), *messages]
+
+    engine = _mock_engine()
+    _register_agents()
+    _register_tools()
+    with (
+        patch.object(_ask_mod, "load_config", return_value=cfg),
+        patch.object(_ask_mod, "get_engine", return_value=("mock", engine)),
+        patch.object(_ask_mod, "discover_engines", return_value=[("mock", engine)]),
+        patch.object(
+            _ask_mod, "discover_models", return_value={"mock": ["test-model"]}
+        ),
+        patch.object(_ask_mod, "register_builtin_models"),
+        patch.object(_ask_mod, "merge_discovered_models"),
+        patch.object(_ask_mod, "_get_memory_backend", return_value=MagicMock()),
+        patch.object(_ask_mod, "_get_memory_facts", return_value=[]),
+        patch("openjarvis.tools.storage.context.inject_context", fake_inject),
+    ):
+        result = CliRunner().invoke(
+            cli, ["ask", "--agent", "simple", *extra_args, "Hello"]
+        )
+
+    assert result.exit_code == 0, result.output
+    messages = engine.generate.call_args.args[0]
+    sent = "\n".join(str(m.content) for m in messages)
+    assert ("MEMORY_CONTEXT_SENTINEL" in sent) is expect_context
