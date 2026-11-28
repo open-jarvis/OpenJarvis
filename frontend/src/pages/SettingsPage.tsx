@@ -803,6 +803,34 @@ export function SettingsPage() {
                 className="w-32 cursor-pointer accent-[var(--color-accent)]"
               />
             </SettingRow>
+            <SettingRow
+              label="Thinking Mode (Qwen 3.5)"
+              description="Off gives instant ~0.4s replies; Low/Deep enables step-by-step reasoning."
+            >
+              <div className="flex items-center gap-1.5">
+                {([
+                  { label: 'Off (Fast)', val: 'none' },
+                  { label: 'Low', val: 'low' },
+                  { label: 'Deep', val: 'medium' },
+                ] as const).map((preset) => {
+                  const active = (settings.reasoningEffort ?? 'none') === preset.val;
+                  return (
+                    <button
+                      key={preset.val}
+                      type="button"
+                      onClick={() => { updateSettings({ reasoningEffort: preset.val }); showSaved(); }}
+                      className="px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer"
+                      style={{
+                        background: active ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',
+                        color: active ? '#fff' : 'var(--color-text-secondary)',
+                      }}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </SettingRow>
           </Section>
 
           {/* Speech */}
