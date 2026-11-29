@@ -56,6 +56,8 @@ def test_preflight_handles_notarytool_exit_status(
         },
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
 
