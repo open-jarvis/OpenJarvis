@@ -61,6 +61,25 @@ def _resolve_allowed_tools(config: object) -> tuple[set[str], bool]:
     return allowed, True
 
 
+def _confirmation_kwargs(agent_cls: type) -> dict[str, object]:
+    """Auto-approval kwargs for confirmation-gated tools over HTTP.
+
+    ``shell_exec``, ``git_commit`` and ``agent_kill`` require confirmation.
+    The HTTP server and desktop app are documented as auto-approving them
+    (``docs/user-guide/system-access.md``); without a callback the
+    ToolExecutor fails closed and the browser UI cannot run those tools.
+    """
+    import inspect
+
+    parameters = inspect.signature(agent_cls.__init__).parameters
+    if "confirm_callback" not in parameters:
+        return {}
+    kwargs: dict[str, object] = {"confirm_callback": lambda _prompt: True}
+    if "interactive" in parameters:
+        kwargs["interactive"] = True
+    return kwargs
+
+
 def _inject_serve_tool_deps(
     tools: list,
     *,
@@ -477,6 +496,8 @@ def serve(
                         memory_files_config=config.memory_files,
                         system_prompt_config=config.system_prompt,
                     )
+
+                agent_kwargs.update(_confirmation_kwargs(agent_cls))
 
                 agent = agent_cls(engine, model_name, **agent_kwargs)
                 from openjarvis.security.runtime import wire_agent_security
