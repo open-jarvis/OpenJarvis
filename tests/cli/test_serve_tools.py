@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import pytest
 
-from openjarvis.cli.serve import _resolve_allowed_tools, _resolve_server_cors_origins
+from openjarvis.cli.serve import (
+    _confirmation_kwargs,
+    _resolve_allowed_tools,
+    _resolve_server_cors_origins,
+)
 from openjarvis.core.config import JarvisConfig
 
 
@@ -281,3 +285,23 @@ def test_serve_injects_memory_and_channel_backends_into_resolved_tools(
     for name in ("memory_store", "memory_search", "retrieval"):
         assert channel_tools[name]._backend is memory_backend
     assert channel_tools["channel_send"]._channel is channel_backend
+
+
+def test_serve_agent_auto_approves_confirmation_tools():
+    class _AcceptsConfirm:
+        def __init__(self, engine, model, confirm_callback=None, interactive=False):
+            self.confirm_callback = confirm_callback
+            self.interactive = interactive
+
+    kwargs = _confirmation_kwargs(_AcceptsConfirm)
+
+    assert kwargs["interactive"] is True
+    assert kwargs["confirm_callback"]("allow?") is True
+
+
+def test_serve_agent_without_confirmation_support_gets_no_kwargs():
+    class _NoConfirm:
+        def __init__(self, engine, model):
+            pass
+
+    assert _confirmation_kwargs(_NoConfirm) == {}
