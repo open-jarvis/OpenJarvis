@@ -450,3 +450,12 @@ Entry format:
 - **Decision:** Upgrade only those four packages on this branch (`uv lock --upgrade-package`), rerun every gate and rebuild the image. filelock 4.2.x needs Python 3.11, so Python 3.10 keeps filelock 4.1.0 and the advisories fixed in 4.2.1; accepted because CI and the image use 3.12/3.13 and the 3.10 unit failure set is unchanged.
 - **Supersedes:** none
 - **Recorded in:** feature_list.json F-030
+
+## D-048 — Handle WhatsApp Desktop schema drift with runtime adapters, not migrations
+
+- **Date:** 2026-11-29
+- **Scope:** feature F-025
+- **Premise:** The WhatsApp Desktop connector reads WhatsApp-owned SQLite files in read-only mode. Recent end-to-end testing on the developer machine showed valid schema variants (`ZVERIFIEDNAME` vs `ZCERTIFIEDNAME` vs `ZNAME`, and profile-column differences) after app upgrades, even though the app continued to function normally. We do not own these databases and cannot apply DDL migrations to them.
+- **Decision:** Future WhatsApp compatibility work will add a runtime schema fingerprint plus adapter selection layer so each known schema generation maps to one adapter; unknown fingerprints fail closed with an explicit warning, and fixture tests cover each supported fingerprint.
+- **Supersedes:** none
+- **Recorded in:** docs/DECISION_LOG.md; upcoming F-025 follow-up implementation task
