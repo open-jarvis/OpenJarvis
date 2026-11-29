@@ -138,9 +138,8 @@ def _biz_maps(
     not a second filter. LID pairs are not consulted.
     """
     # WhatsApp schema differs across app versions. The certified-name column
-    # has shipped as ZVERIFIEDNAME on some builds and ZCERTIFIEDNAME on others.
-    # Keep this read-only probe local to Biz.sqlite and fail closed if neither
-    # exists.
+    # has shipped as ZVERIFIEDNAME, ZCERTIFIEDNAME, and ZNAME. Keep this
+    # read-only probe local to Biz.sqlite and fail closed if none exists.
     cols = {
         str(row[1]).upper()
         for row in conn.execute("PRAGMA table_info('ZWABIZVERIFIEDNAMEDATA')")
@@ -149,9 +148,11 @@ def _biz_maps(
         name_col = "ZVERIFIEDNAME"
     elif "ZCERTIFIEDNAME" in cols:
         name_col = "ZCERTIFIEDNAME"
+    elif "ZNAME" in cols:
+        name_col = "ZNAME"
     else:
         raise sqlite3.OperationalError(
-            "no such column: ZVERIFIEDNAME or ZCERTIFIEDNAME"
+            "no such column: ZVERIFIEDNAME or ZCERTIFIEDNAME or ZNAME"
         )
 
     certified: dict[str, str] = {}
@@ -164,9 +165,24 @@ def _biz_maps(
         _remember(certified, zjid, label)
         _remember(certified, phone, label)
 
+    profile_cols = {
+        str(row[1]).upper() for row in conn.execute("PRAGMA table_info('ZWABIZPROFILEDATA')")
+    }
+    phone_col = (
+        "ZPHONENUMBERJID"
+        if "ZPHONENUMBERJID" in profile_cols
+        else ("ZOBAPHONENUMBER" if "ZOBAPHONENUMBER" in profile_cols else None)
+    )
+    category_col = (
+        "ZCATEGORY"
+        if "ZCATEGORY" in profile_cols
+        else ("ZCANONICALVERTICAL" if "ZCANONICALVERTICAL" in profile_cols else "ZVERTICAL")
+    )
+    name_col = "ZNAME" if "ZNAME" in profile_cols else "ZPARENTCOMPANYNAME"
     profiles: dict[str, tuple[str, str]] = {}
+    phone_select = phone_col if phone_col is not None else "NULL"
     rows = conn.execute(
-        "SELECT ZJID, ZPHONENUMBERJID, ZNAME, ZCATEGORY FROM ZWABIZPROFILEDATA"
+        f"SELECT ZJID, {phone_select}, {name_col}, {category_col} FROM ZWABIZPROFILEDATA"
     )
     for zjid, phone, name, category in rows:
         info = (
