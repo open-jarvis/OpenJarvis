@@ -724,7 +724,7 @@ def _print_profile(
 @click.option(
     "--no-context",
     is_flag=True,
-    help="Disable memory context injection.",
+    help="Skip automatic recall of indexed documents and saved facts.",
 )
 @click.option(
     "-a",
