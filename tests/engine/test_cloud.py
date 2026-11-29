@@ -1036,6 +1036,64 @@ class TestCloudEngineDeepSeek:
         # Routed to the DeepSeek client, not OpenAI.
         fake_client.chat.completions.create.assert_called_once()
 
+    def test_generate_forwards_tools_to_deepseek(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Native tools must reach the API, not only the system prompt.
+
+        Without this the model emits its DSML tool-call markup as plain
+        content and the agent cannot execute the call.
+        """
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+
+        fake_choice = SimpleNamespace(
+            message=SimpleNamespace(
+                content="",
+                tool_calls=[
+                    SimpleNamespace(
+                        id="call_1",
+                        function=SimpleNamespace(
+                            name="shell_exec",
+                            arguments='{"command": "ls"}',
+                        ),
+                    )
+                ],
+            ),
+            finish_reason="tool_calls",
+        )
+        fake_resp = SimpleNamespace(
+            choices=[fake_choice], usage=None, model="deepseek-v4-flash"
+        )
+        fake_client = mock.MagicMock()
+        fake_client.chat.completions.create.return_value = fake_resp
+
+        EngineRegistry.register_value("cloud", CloudEngine)
+        engine = CloudEngine()
+        engine._deepseek_client = fake_client
+
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "shell_exec",
+                    "description": "Run a shell command",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        result = engine.generate(
+            [Message(role=Role.USER, content="list files")],
+            model="deepseek-v4-flash",
+            tools=tools,
+            tool_choice="auto",
+        )
+
+        call_kwargs = fake_client.chat.completions.create.call_args.kwargs
+        assert call_kwargs["tools"] == tools
+        assert call_kwargs["tool_choice"] == "auto"
+        assert result["tool_calls"][0]["name"] == "shell_exec"
+
     def test_generate_without_client_raises(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

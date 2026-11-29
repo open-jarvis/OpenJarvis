@@ -1234,6 +1234,15 @@ class CloudEngine(InferenceEngine):
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
+        # Forward tools / tool_choice (DeepSeek is OpenAI-compatible).
+        # Without this the model never receives the native tool schema and
+        # falls back to emitting its DSML tool-call markup as plain text.
+        tools = kwargs.pop("tools", None)
+        if tools:
+            create_kwargs["tools"] = tools
+        tool_choice = kwargs.pop("tool_choice", None)
+        if tool_choice is not None:
+            create_kwargs["tool_choice"] = tool_choice
         t0 = time.monotonic()
         resp = _chat_completion_with_temperature_retry(
             self._deepseek_client, create_kwargs
