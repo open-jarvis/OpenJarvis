@@ -34,7 +34,6 @@ _SECTION_ORDER: List[tuple] = [
         },
     ),
     ("CALENDAR", {"gcalendar"}),
-    ("WHATSAPP", {"whatsapp_desktop"}),
     ("WORLD", {"weather", "hackernews", "news_rss"}),
     ("MUSIC", {"spotify", "apple_music"}),
 ]
@@ -44,23 +43,6 @@ for _section_name, _ids in _SECTION_ORDER:
     for _cid in _ids:
         _CONNECTOR_TO_SECTION[_cid] = _section_name
 
-# Keep this formatter self-contained in tools/ so digest collection does not
-# depend on agent modules (architecture boundary).
-_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12}\d(?:[ -]?\d){0,6}(?!\d)")
-_OTP_WORD = (
-    r"(?:otp|one[-\s]?time(?:\s+password)?|passcode|"
-    r"verification\s+code|security\s+code|pin)"
-)
-_OTP_RE = re.compile(
-    rf"(?i)(?:\b{_OTP_WORD}\b\D{{0,24}})(\d{{4,8}})\b"
-    rf"|\b(\d{{4,8}})\b(?=\D{{0,24}}\b{_OTP_WORD}\b)"
-)
-_STREET_RE = re.compile(
-    r"\b\d{1,6}[A-Za-z]?(?:\s+[\w.'-]{1,30}){1,5}\s+"
-    r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|"
-    r"Boulevard|Blvd|Way|Place|Pl|Nagar|Marg|Colony)\b",
-    re.IGNORECASE,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -251,52 +233,6 @@ def _format_whatsapp(doc: Document) -> str:
     return f"[whatsapp] {sender}: {content_preview}"
 
 
-def _format_whatsapp_desktop(doc: Document) -> str:
-    """Emit a desktop line only when it was already classified.
-
-    Raw message text stays out of the digest. A pre-classified line is
-    redacted again so a card, code, or address cannot ride along.
-    """
-    if not doc.metadata.get("preclassified"):
-        return ""
-    line = _redact_digest_line((doc.content or "").replace("\n", " ").strip())
-    if ":" not in line:
-        return ""
-    return line
-
-
-def _redact_digest_line(text: str) -> str:
-    """Mask card numbers, OTP-like codes, and street addresses."""
-    if not text:
-        return text
-    masked = _CARD_RE.sub("[card]", text)
-
-    def _otp(match: re.Match[str]) -> str:
-        digits = match.group(1) or match.group(2) or ""
-        return match.group(0).replace(digits, "[otp]", 1)
-
-    masked = _OTP_RE.sub(_otp, masked)
-    return _STREET_RE.sub("[address]", masked)
-
-
-def _whatsapp_section_lines(
-    docs: List[Document],
-    params: Dict[str, Any],
-) -> List[str]:
-    """Return only pre-classified lines; raw desktop content is never emitted.
-
-    The morning-digest agent owns WhatsApp classification/redaction and section
-    placement. This tool intentionally avoids rebuilding that section.
-    """
-    del params
-    lines: List[str] = []
-    for doc in docs:
-        line = _format_whatsapp_desktop(doc)
-        if line:
-            lines.append(line)
-    return lines
-
-
 def _format_outlook(doc: Document) -> str:
     """Format an Outlook email document."""
     sender = doc.author or "Unknown"
@@ -410,7 +346,6 @@ _FORMATTERS: Dict[str, Any] = {
     "slack": _format_slack,
     "imessage": _format_imessage,
     "whatsapp": _format_whatsapp,
-    "whatsapp_desktop": _format_whatsapp_desktop,
     "outlook": _format_outlook,
     "notion": _format_notion,
     "gcalendar": _format_gcalendar,
@@ -606,11 +541,6 @@ class DigestCollectTool(BaseTool):
                 # Music gets special grouped formatting
                 section_lines = _format_music_section(
                     collected_docs, section_connectors
-                )
-            elif section_name == "WHATSAPP":
-                section_lines = _whatsapp_section_lines(
-                    collected_docs.get("whatsapp_desktop", []),
-                    params,
                 )
             else:
                 for source in section_sources:

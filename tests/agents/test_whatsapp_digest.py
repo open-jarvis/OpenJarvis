@@ -433,8 +433,7 @@ def test_section_order_helpers_place_whatsapp_after_calendar():
     from openjarvis.tools.digest_collect import _SECTION_ORDER
 
     names = [name for name, _ids in _SECTION_ORDER]
-    assert names[names.index("CALENDAR") + 1] == "WHATSAPP"
-    assert dict(_SECTION_ORDER)["WHATSAPP"] == {"whatsapp_desktop"}
+    assert "WHATSAPP" not in names
 
     cfg = DigestConfig()
     assert cfg.sections[cfg.sections.index("calendar") + 1] == "whatsapp"
@@ -452,22 +451,9 @@ def test_section_order_helpers_place_whatsapp_after_calendar():
 
 
 def test_collect_without_engine_emits_no_whatsapp_text():
-    from openjarvis.tools.digest_collect import (
-        DigestCollectTool,
-        _format_whatsapp_desktop,
-    )
+    from openjarvis.tools.digest_collect import DigestCollectTool
 
     secret = _doc(content=f"body {OTP} {CARD} {STREET}")
-    assert _format_whatsapp_desktop(secret) == ""
-    preclassified = _doc(
-        content=f"Acme: OTP {OTP} card {CARD}",
-        doc_id="pre",
-    )
-    preclassified.metadata["preclassified"] = True
-    formatted = _format_whatsapp_desktop(preclassified)
-    assert OTP not in formatted
-    assert CARD not in formatted
-    assert formatted.startswith("Acme:")
 
     tool = DigestCollectTool()
     calendar = Document(
