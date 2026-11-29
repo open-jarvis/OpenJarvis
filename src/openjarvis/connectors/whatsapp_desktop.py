@@ -316,6 +316,7 @@ def _documents(
                     "business_tier": chat.tier,
                     "message_type": kind,
                     "template_category": decoded.category,
+                    "button_texts": list(decoded.button_texts),
                     "chat_jid": chat.jid,
                 },
             )

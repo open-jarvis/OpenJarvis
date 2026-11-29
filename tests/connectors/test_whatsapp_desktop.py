@@ -177,10 +177,12 @@ def test_included_messages_and_marketing_still_yielded(
     marketing = by_content[MARKETING_TEXT]
     assert marketing.metadata["template_category"] == "MARKETING"
     assert marketing.metadata["message_type"] == 19
+    assert marketing.metadata["button_texts"] == []
     assert marketing.timestamp == apple_to_datetime(MID_APPLE)
 
     visible = by_content[VISIBLE_TEXT]
     assert visible.metadata["template_category"] == "MARKETING"
+    assert isinstance(visible.metadata["button_texts"], list)
     assert HIDDEN_MARKETING_TEXT not in visible.content
 
     fallback = next(

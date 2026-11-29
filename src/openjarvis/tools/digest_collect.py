@@ -44,6 +44,24 @@ for _section_name, _ids in _SECTION_ORDER:
     for _cid in _ids:
         _CONNECTOR_TO_SECTION[_cid] = _section_name
 
+# Keep this formatter self-contained in tools/ so digest collection does not
+# depend on agent modules (architecture boundary).
+_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12}\d(?:[ -]?\d){0,6}(?!\d)")
+_OTP_WORD = (
+    r"(?:otp|one[-\s]?time(?:\s+password)?|passcode|"
+    r"verification\s+code|security\s+code|pin)"
+)
+_OTP_RE = re.compile(
+    rf"(?i)(?:\b{_OTP_WORD}\b\D{{0,24}})(\d{{4,8}})\b"
+    rf"|\b(\d{{4,8}})\b(?=\D{{0,24}}\b{_OTP_WORD}\b)"
+)
+_STREET_RE = re.compile(
+    r"\b\d{1,6}[A-Za-z]?(?:\s+[\w.'-]{1,30}){1,5}\s+"
+    r"(?:Street|St|Road|Rd|Avenue|Ave|Lane|Ln|Drive|Dr|"
+    r"Boulevard|Blvd|Way|Place|Pl|Nagar|Marg|Colony)\b",
+    re.IGNORECASE,
+)
+
 
 # ---------------------------------------------------------------------------
 # Per-connector human-readable formatters
@@ -239,52 +257,44 @@ def _format_whatsapp_desktop(doc: Document) -> str:
     Raw message text stays out of the digest. A pre-classified line is
     redacted again so a card, code, or address cannot ride along.
     """
-    from openjarvis.agents.whatsapp_digest import redact_sensitive
-
     if not doc.metadata.get("preclassified"):
         return ""
-    line = redact_sensitive((doc.content or "").replace("\n", " ").strip())
+    line = _redact_digest_line((doc.content or "").replace("\n", " ").strip())
     if ":" not in line:
         return ""
     return line
+
+
+def _redact_digest_line(text: str) -> str:
+    """Mask card numbers, OTP-like codes, and street addresses."""
+    if not text:
+        return text
+    masked = _CARD_RE.sub("[card]", text)
+
+    def _otp(match: re.Match[str]) -> str:
+        digits = match.group(1) or match.group(2) or ""
+        return match.group(0).replace(digits, "[otp]", 1)
+
+    masked = _OTP_RE.sub(_otp, masked)
+    return _STREET_RE.sub("[address]", masked)
 
 
 def _whatsapp_section_lines(
     docs: List[Document],
     params: Dict[str, Any],
 ) -> List[str]:
-    """Build the WHATSAPP block, or nothing when the local engine is absent.
+    """Return only pre-classified lines; raw desktop content is never emitted.
 
-    Missing engine kwargs fail closed: callers that only have raw documents
-    get no lines, so message text cannot leave through the collect tool.
+    The morning-digest agent owns WhatsApp classification/redaction and section
+    placement. This tool intentionally avoids rebuilding that section.
     """
-    from openjarvis.agents.whatsapp_digest import build_whatsapp_section
-
-    engine = params.get("engine")
-    model = str(params.get("model") or "")
-    if engine is None or not model.strip():
-        lines = []
-        for doc in docs:
-            line = _format_whatsapp_desktop(doc)
-            if line:
-                lines.append(line)
-        return lines
-
-    now = params.get("now") or datetime.now(timezone.utc)
-    age = params.get("newest_age_hours")
-    text = build_whatsapp_section(
-        docs,
-        engine=engine,
-        model=model,
-        default_engine=str(params.get("default_engine") or ""),
-        local_reachable=bool(params.get("local_reachable", False)),
-        awaiting_review=int(params.get("awaiting_review") or 0),
-        now=now,
-        newest_age_hours=age if isinstance(age, (int, float)) else None,
-    )
-    if not text:
-        return []
-    return text.splitlines()
+    del params
+    lines: List[str] = []
+    for doc in docs:
+        line = _format_whatsapp_desktop(doc)
+        if line:
+            lines.append(line)
+    return lines
 
 
 def _format_outlook(doc: Document) -> str:

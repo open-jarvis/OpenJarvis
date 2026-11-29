@@ -500,7 +500,7 @@ def test_collect_without_engine_emits_no_whatsapp_text():
     assert "body" not in result.content
 
 
-def test_collect_with_local_engine_places_section_after_calendar(monkeypatch):
+def test_collect_with_local_engine_does_not_rebuild_whatsapp_section(monkeypatch):
     from openjarvis.tools.digest_collect import DigestCollectTool
 
     secret = _doc(content=f"secret-body {OTP}")
@@ -556,9 +556,10 @@ def test_collect_with_local_engine_places_section_after_calendar(monkeypatch):
         )
 
     text = result.content
-    assert text.index("=== CALENDAR ===") < text.index("=== WHATSAPP ===")
-    assert "Acme: shipped" in text
-    assert "1 new businesses awaiting review" in text
+    assert "=== CALENDAR ===" in text
+    assert "=== WHATSAPP ===" not in text
+    assert "Acme: shipped" not in text
+    assert "1 new businesses awaiting review" not in text
     assert "secret-body" not in text
     assert OTP not in text
 
