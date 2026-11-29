@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Dict, List
 
 from openjarvis.connectors._stubs import Document
@@ -42,7 +42,6 @@ _CONNECTOR_TO_SECTION: Dict[str, str] = {}
 for _section_name, _ids in _SECTION_ORDER:
     for _cid in _ids:
         _CONNECTOR_TO_SECTION[_cid] = _section_name
-
 
 
 # ---------------------------------------------------------------------------

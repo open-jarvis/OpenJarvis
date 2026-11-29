@@ -292,3 +292,31 @@ Both are folded into F-025's summary and its criteria AC-002 and AC-004.
 None.
 
 **Next session**: Fingerprint the fx_macro test fixture, fix the WhatsApp layering and button_texts metadata, rerun the two failing gates.
+
+### Session 12 -- 2026-11-29T13:50:49Z (F-025 unblocked and verified)
+
+**Goal**: Clear remaining F-025 blockers and finish verification.
+
+**What was done**:
+- Added known gitleaks fixture fingerprint to `.gitleaksignore` (`tests/tools/test_fx_macro.py:17` on `origin/main`).
+- Fixed architecture findings by consolidating WHATSAPP ownership under agent path:
+  - `digest_collect` no longer imports agent WhatsApp logic or assembles WHATSAPP section.
+  - Morning digest uses a single high-level merge entrypoint in `whatsapp_digest`.
+  - Added `WhatsAppSectionContext` to narrow section-builder inputs.
+- Ensured connector metadata includes decoded `button_texts` for classifier/redaction input.
+- Stabilized flaky/host-dependent tests:
+  - Cleared cloud API env vars in local-engine model classification test.
+  - Relaxed MLX host-hint assertion to tolerate Rich wrapping.
+- Re-ran all hard gates on the final tree; all passed:
+  - `scripts/test.sh`, `scripts/integration.sh`, `scripts/smoke.sh`,
+    `scripts/security.sh`, `scripts/architecture-review.sh`,
+    `scripts/validate-harness.sh`.
+- Ran soft gates:
+  - `scripts/lint.sh` (only unrelated format item in `tests/speech/test_tts_backends.py`).
+  - `scripts/code-review.sh` (report reviewed).
+
+**Outcome**:
+- F-025 moved from `blocked` to `verified` in `feature_list.json`.
+- `session-handoff.md` updated to reflect verified status and gate outcomes.
+
+**Next session**: F-026 (`todo`) or next product priority.

@@ -103,6 +103,19 @@ class ClassifiedItem:
     when: datetime | None = None
 
 
+@dataclass(frozen=True)
+class WhatsAppSectionContext:
+    """Inputs needed to build the WHATSAPP section from connector documents."""
+
+    engine: Any
+    model: str
+    default_engine: str
+    local_reachable: bool
+    awaiting_review: int
+    now: datetime
+    newest_age_hours: float | None = None
+
+
 def redact_sensitive(text: str) -> str:
     """Mask card numbers, OTP-like codes, and street addresses.
 
@@ -281,14 +294,7 @@ def classify_messages(
 
 def build_whatsapp_section(
     docs: list[Document],
-    *,
-    engine: Any,
-    model: str,
-    default_engine: str,
-    local_reachable: bool,
-    awaiting_review: int,
-    now: datetime,
-    newest_age_hours: float | None = None,
+    context: WhatsAppSectionContext,
 ) -> str | None:
     """Build redacted ``business: status`` lines, or None to skip the section.
 
@@ -297,12 +303,14 @@ def build_whatsapp_section(
     reached, or the engine and model were not provided. Classification
     errors also skip the section, review count included.
     """
+    engine = context.engine
+    model = context.model
     if engine is None or not str(model or "").strip():
         return None
     if (
-        is_cloud_default_engine(default_engine)
+        is_cloud_default_engine(context.default_engine)
         or _engine_is_cloud(engine)
-        or not local_reachable
+        or not context.local_reachable
     ):
         return None
 
@@ -313,17 +321,57 @@ def build_whatsapp_section(
         except Exception:
             logger.warning("WhatsApp classification failed; skipping section")
             return None
-        lines = _select_lines(classified, now)
+        lines = _select_lines(classified, context.now)
     else:
         lines = []
 
-    if awaiting_review > 0:
-        lines.append(f"{int(awaiting_review)} new businesses awaiting review")
-    if lines and newest_age_hours is not None and newest_age_hours > 12:
+    if context.awaiting_review > 0:
+        lines.append(f"{int(context.awaiting_review)} new businesses awaiting review")
+    if lines and context.newest_age_hours is not None and context.newest_age_hours > 12:
         lines.append("WhatsApp data is more than 12 hours old.")
     if not lines:
         return None
     return "\n".join(lines)
+
+
+def merge_whatsapp_into_digest(
+    collected: str,
+    *,
+    engine: Any,
+    model: str,
+    enabled_sections: set[str],
+) -> str:
+    """Append a redacted WHATSAPP block, or return *collected* unchanged."""
+    if "whatsapp" not in enabled_sections:
+        return collected
+    try:
+        from openjarvis.core.config import load_config
+
+        now = datetime.now(timezone.utc)
+        default_engine = str(load_config().engine.default or "")
+        local_reachable = probe_local_engine(engine)
+        # Do not open the desktop database once the section is already skipped.
+        if is_cloud_default_engine(default_engine) or not local_reachable:
+            return collected
+        docs, awaiting, age = load_whatsapp_documents(now=now)
+        section = build_whatsapp_section(
+            docs,
+            WhatsAppSectionContext(
+                engine=engine,
+                model=model,
+                default_engine=default_engine,
+                local_reachable=local_reachable,
+                awaiting_review=awaiting,
+                now=now,
+                newest_age_hours=age,
+            ),
+        )
+    except Exception:
+        logger.warning("WhatsApp section skipped", exc_info=True)
+        return collected
+    if not section:
+        return collected
+    return splice_whatsapp_section(collected, section)
 
 
 def splice_whatsapp_section(collected: str, section: str) -> str:

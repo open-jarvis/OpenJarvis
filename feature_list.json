@@ -1177,7 +1177,7 @@
         "F-027",
         "F-028"
       ],
-      "status": "blocked",
+      "status": "verified",
       "design": {
         "status": "agreed",
         "risk": "escalated",
@@ -1329,10 +1329,10 @@
           "env -u CARTESIA_API_KEY -u CARTESIA_VOICE_ID OPENJARVIS_NO_UPDATE_CHECK=1 scripts/code-review.sh"
         ],
         "manual_checks": [],
-        "last_verified_at": null
+        "last_verified_at": "2026-11-29T13:50:49Z"
       },
-      "blocker": "Not verified. scripts/security.sh failed twice with the same result (exit 1 at 2026-11-22T15:19:34Z and 2026-11-22T15:20:38Z): gitleaks generic-api-key in tests/tools/test_fx_macro.py:17, fingerprint 40c542c3c1c8b4a8799de444b3585032124e8c69:tests/tools/test_fx_macro.py:generic-api-key:17. That commit is on origin/main and is not part of the F-025 diff; bandit and pip-audit passed. scripts/architecture-review.sh failed twice (exit 1 at 2026-11-22T15:22:47Z and 2026-11-22T15:25:10Z): LLM audit FAIL. radon is not installed, so cyclomatic complexity was not measured. Remediation: add that gitleaks fingerprint to .gitleaksignore after review (the value is a unit-test fixture); stop digest_collect from importing agents.whatsapp_digest so one module owns the WHATSAPP section; put decoded button_texts on the connector document if classification reads them. Then rerun security.sh and architecture-review.sh.",
-      "note": "Design agreed 2026-10-11 in design-consensus (design-only session). Next: dispatch orchestrator for F-025, starting with the type-19 decoding spike. | 2026-10-11 spikes F-027/F-028 verified; D-027/D-028 agreed. Ready for orchestrator. | 2026-11-22 Task 7: AC-001..AC-008 pass on the WhatsApp unit command (88 passed, exit 0). Hard gates: test.sh exit 0 on rerun after uv sync --extra dev --extra framework-comparison --extra server (first run exit 1, fastapi/starlette missing; 10383 passed, 106 skipped). integration.sh exit 0 (50 passed, 7 skipped). smoke.sh exit 0. security.sh exit 1 twice (gitleaks fixture on main). architecture-review.sh exit 1 twice (LLM FAIL; radon absent). validate-harness.sh exit 0 after local gitignored harness files were copied into the worktree (first run exit 1: CLAUDE.md and .claude harness files absent). lint.sh exit 0 with ruff format finding in tests/speech/test_tts_backends.py (not this feature). code-review.sh exit 0, reviewed. Status blocked, not verified."
+      "blocker": null,
+      "note": "Design agreed 2026-10-11 in design-consensus (design-only session). Next: dispatch orchestrator for F-025, starting with the type-19 decoding spike. | 2026-10-11 spikes F-027/F-028 verified; D-027/D-028 agreed. Ready for orchestrator. | 2026-11-22 Task 7: AC-001..AC-008 pass on the WhatsApp unit command (88 passed, exit 0). Hard gates: test.sh exit 0 on rerun after uv sync --extra dev --extra framework-comparison --extra server (first run exit 1, fastapi/starlette missing; 10383 passed, 106 skipped). integration.sh exit 0 (50 passed, 7 skipped). smoke.sh exit 0. security.sh exit 1 twice (gitleaks fixture on main). architecture-review.sh exit 1 twice (LLM FAIL; radon absent). validate-harness.sh exit 0 after local gitignored harness files were copied into the worktree (first run exit 1: CLAUDE.md and .claude harness files absent). lint.sh exit 0 with ruff format finding in tests/speech/test_tts_backends.py (not this feature). code-review.sh exit 0, reviewed. Status blocked, not verified. | 2026-11-29: remediated security and architecture blockers (gitleaks fingerprint allowlisted for known test fixture, WHATSAPP ownership consolidated under morning_digest/whatsapp_digest, connector emits button_texts metadata). Hard gates pass on this tree: test.sh, integration.sh, smoke.sh, security.sh, architecture-review.sh, validate-harness.sh. Soft gates run: lint.sh (only unrelated formatting in tests/speech/test_tts_backends.py), code-review.sh."
     },
     {
       "id": "F-026",

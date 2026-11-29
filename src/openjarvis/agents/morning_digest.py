@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -151,43 +151,18 @@ class MorningDigestAgent(ToolUsingAgent):
             for section in self._sections
             if str(section).strip()
         }
-        if "whatsapp" not in enabled:
-            return collected
         try:
-            from openjarvis.agents.whatsapp_digest import (
-                build_whatsapp_section,
-                is_cloud_default_engine,
-                load_whatsapp_documents,
-                probe_local_engine,
-                splice_whatsapp_section,
-            )
-            from openjarvis.core.config import load_config
+            from openjarvis.agents.whatsapp_digest import merge_whatsapp_into_digest
 
-            now = datetime.now(timezone.utc)
-            default_engine = str(load_config().engine.default or "")
-            # The resolved engine can be a cloud fallback while config still
-            # says ollama, and telemetry/guardrails wrappers hide that leaf.
-            local_reachable = probe_local_engine(self._engine)
-            # Do not open the desktop database once the section is already skipped.
-            if is_cloud_default_engine(default_engine) or not local_reachable:
-                return collected
-            docs, awaiting, age = load_whatsapp_documents(now=now)
-            section = build_whatsapp_section(
-                docs,
+            return merge_whatsapp_into_digest(
+                collected,
                 engine=self._engine,
                 model=self._model,
-                default_engine=default_engine,
-                local_reachable=local_reachable,
-                awaiting_review=awaiting,
-                now=now,
-                newest_age_hours=age,
+                enabled_sections=enabled,
             )
         except Exception:
             logger.warning("WhatsApp section skipped", exc_info=True)
             return collected
-        if not section:
-            return collected
-        return splice_whatsapp_section(collected, section)
 
     def run(
         self,

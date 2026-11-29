@@ -2,19 +2,21 @@
 
 > Read this at the start of every session. Update it before ending every session.
 
-**Last updated:** 2026-11-22T15:30:00Z
+**Last updated:** 2026-11-29T13:50:49Z
 
 ---
 
-## Latest session (2026-11-22): F-025 blocked on hard gates
+## Latest session (2026-11-29): F-025 verified
 
-- **F-025 is `blocked`, not `verified`.** AC-001 through AC-008 pass on the WhatsApp unit command (88 passed, exit 0). Two hard gates failed twice with the same outcome.
-- **security.sh exit 1 twice.** Bandit and pip-audit passed. gitleaks reports one `generic-api-key` in `tests/tools/test_fx_macro.py:17` (fingerprint `40c542c3c1c8b4a8799de444b3585032124e8c69:tests/tools/test_fx_macro.py:generic-api-key:17`). That commit is on `origin/main` and is not in the F-025 diff. The value is a unit-test fixture.
-- **architecture-review.sh exit 1 twice.** LLM audit FAIL. `radon` is not installed, so complexity was not measured. Repeated findings: `digest_collect` imports `agents.whatsapp_digest` (tools depend on an agent module), the agent and the collect tool both assemble the WHATSAPP section, and decoded `button_texts` are not copied onto the document the classifier reads.
-- **Other gates:** `test.sh` exit 0 on rerun (10383 passed, 106 skipped) after `uv sync --extra dev --extra framework-comparison --extra server`. The first run exited 1 because fastapi and starlette were missing. `integration.sh` exit 0 (50 passed, 7 skipped). `smoke.sh` exit 0 (`jarvis doctor` warns that the newest WhatsApp message is more than 12 hours old). `validate-harness.sh` exit 0 after the gitignored harness files were copied into this worktree; the first run exited 1 because `CLAUDE.md` and `.claude/` were absent. Soft: `lint.sh` exit 0, with `ruff format` flagging `tests/speech/test_tts_backends.py` (not this feature). `code-review.sh` exit 0; the report agrees with the architecture findings and also notes warmup opens WhatsApp for every morning-digest slot.
-- **Docs:** `docs/ARCHITECTURE.md` already matches the implementation (left unchanged). `docs/PRODUCT.md` no longer lists template decoding and launchd permission as open questions; those were resolved by F-027 and F-028.
-- **Remediation before verified:** fingerprint the fx_macro fixture in `.gitleaksignore`; give the WHATSAPP section one owner and remove the tools→agents import; copy `button_texts` onto connector metadata if classification uses them. Rerun `scripts/security.sh` and `scripts/architecture-review.sh`.
-- **Next:** that remediation, then F-026 (web UI review) stays `todo`. Texting the digest still needs design-consensus.
+- **F-025 is `verified`.** AC-001..AC-008 remain `pass` and all hard gates pass on this tree.
+- **Remediations completed since 2026-11-22 block:**
+  - Added known test-fixture fingerprint to `.gitleaksignore` for `tests/tools/test_fx_macro.py:17`.
+  - Consolidated WHATSAPP ownership under the agent path; `digest_collect` no longer assembles WHATSAPP content or depends on agent internals.
+  - Connector now forwards decoded `button_texts` metadata for classifier/redaction input.
+  - Refactored WhatsApp digest integration behind a narrower module interface (`merge_whatsapp_into_digest` + context object) to satisfy architecture boundaries.
+- **Hard gates on latest tree (all exit 0):** `scripts/test.sh` (10383 passed, 106 skipped), `scripts/integration.sh` (50 passed, 7 skipped), `scripts/smoke.sh`, `scripts/security.sh`, `scripts/architecture-review.sh`, `scripts/validate-harness.sh`.
+- **Soft gates:** `scripts/lint.sh` ran (only unrelated formatting in `tests/speech/test_tts_backends.py`), `scripts/code-review.sh` ran and was reviewed.
+- **Next:** F-026 (web UI review screen) remains `todo`. Texting the digest still needs design-consensus.
 
 ## Earlier session (2026-11-02): F-030 verified
 

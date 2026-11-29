@@ -10,6 +10,7 @@ import pytest
 
 from openjarvis.agents.whatsapp_digest import (
     ClassifiedItem,
+    WhatsAppSectionContext,
     build_whatsapp_section,
     classify_messages,
     drop_marketing,
@@ -70,7 +71,7 @@ def _section(docs, monkeypatch, items, **overrides):
         "now": NOW,
     }
     kwargs.update(overrides)
-    return build_whatsapp_section(docs, **kwargs)
+    return build_whatsapp_section(docs, WhatsAppSectionContext(**kwargs))
 
 
 def test_redact_masks_card_otp_and_street():
@@ -113,12 +114,14 @@ def test_cloud_default_skips_without_calling_classifier(monkeypatch):
         assert (
             build_whatsapp_section(
                 [_doc()],
-                engine=object(),
-                model="local",
-                default_engine=engine_id,
-                local_reachable=True,
-                awaiting_review=3,
-                now=NOW,
+                WhatsAppSectionContext(
+                    engine=object(),
+                    model="local",
+                    default_engine=engine_id,
+                    local_reachable=True,
+                    awaiting_review=3,
+                    now=NOW,
+                ),
             )
             is None
         )
@@ -138,30 +141,36 @@ def test_unreachable_or_missing_engine_skips(monkeypatch):
     assert (
         build_whatsapp_section(
             [_doc()],
-            engine=object(),
-            local_reachable=False,
-            **common,
+            WhatsAppSectionContext(
+                engine=object(),
+                local_reachable=False,
+                **common,
+            ),
         )
         is None
     )
     assert (
         build_whatsapp_section(
             [_doc()],
-            engine=None,
-            local_reachable=True,
-            **common,
+            WhatsAppSectionContext(
+                engine=None,
+                local_reachable=True,
+                **common,
+            ),
         )
         is None
     )
     assert (
         build_whatsapp_section(
             [_doc()],
-            engine=object(),
-            local_reachable=True,
-            model="",
-            default_engine="ollama",
-            awaiting_review=2,
-            now=NOW,
+            WhatsAppSectionContext(
+                engine=object(),
+                local_reachable=True,
+                model="",
+                default_engine="ollama",
+                awaiting_review=2,
+                now=NOW,
+            ),
         )
         is None
     )
@@ -175,12 +184,14 @@ def test_classify_failure_skips_section():
     assert (
         build_whatsapp_section(
             [_doc(content="package out for delivery")],
-            engine=_Offline(),
-            model="local",
-            default_engine="ollama",
-            local_reachable=True,
-            awaiting_review=4,
-            now=NOW,
+            WhatsAppSectionContext(
+                engine=_Offline(),
+                model="local",
+                default_engine="ollama",
+                local_reachable=True,
+                awaiting_review=4,
+                now=NOW,
+            ),
         )
         is None
     )
@@ -740,12 +751,14 @@ def test_wrapped_cloud_engine_skips_whatsapp(monkeypatch, tmp_path, _agent_parts
     assert (
         build_whatsapp_section(
             [_doc(content=marker)],
-            engine=wrapped,
-            model="gpt-4",
-            default_engine="ollama",
-            local_reachable=True,
-            awaiting_review=3,
-            now=NOW,
+            WhatsAppSectionContext(
+                engine=wrapped,
+                model="gpt-4",
+                default_engine="ollama",
+                local_reachable=True,
+                awaiting_review=3,
+                now=NOW,
+            ),
         )
         is None
     )
@@ -839,12 +852,14 @@ def test_classify_cap_still_returns_section():
         )
     text = build_whatsapp_section(
         one_business,
-        engine=engine,
-        model="local",
-        default_engine="ollama",
-        local_reachable=True,
-        awaiting_review=0,
-        now=NOW,
+        WhatsAppSectionContext(
+            engine=engine,
+            model="local",
+            default_engine="ollama",
+            local_reachable=True,
+            awaiting_review=0,
+            now=NOW,
+        ),
     )
     assert engine.count == 8
     assert engine.max_tokens >= 2048
@@ -867,12 +882,14 @@ def test_classify_cap_still_returns_section():
     many_engine = _Engine()
     many_text = build_whatsapp_section(
         many,
-        engine=many_engine,
-        model="local",
-        default_engine="ollama",
-        local_reachable=True,
-        awaiting_review=0,
-        now=NOW,
+        WhatsAppSectionContext(
+            engine=many_engine,
+            model="local",
+            default_engine="ollama",
+            local_reachable=True,
+            awaiting_review=0,
+            now=NOW,
+        ),
     )
     assert many_engine.count == 40
     assert "note-59" not in many_engine.blob
