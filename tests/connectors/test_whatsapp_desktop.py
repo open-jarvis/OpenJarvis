@@ -564,7 +564,10 @@ def test_profile_fallback_columns_work(tmp_path: Path) -> None:
     lid.close()
 
     path = tmp_path / "d.toml"
-    save_business_decisions(BusinessDecisions(approved={"profile@s.whatsapp.net"}), path)
+    save_business_decisions(
+        BusinessDecisions(approved={"profile@s.whatsapp.net"}),
+        path,
+    )
     docs = list(WhatsAppDesktopConnector(root=root, decisions_path=str(path)).sync())
     assert len(docs) == 1
     assert docs[0].author == "Profile Name"

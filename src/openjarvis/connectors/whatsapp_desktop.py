@@ -166,23 +166,27 @@ def _biz_maps(
         _remember(certified, phone, label)
 
     profile_cols = {
-        str(row[1]).upper() for row in conn.execute("PRAGMA table_info('ZWABIZPROFILEDATA')")
+        str(row[1]).upper()
+        for row in conn.execute("PRAGMA table_info('ZWABIZPROFILEDATA')")
     }
     phone_col = (
         "ZPHONENUMBERJID"
         if "ZPHONENUMBERJID" in profile_cols
         else ("ZOBAPHONENUMBER" if "ZOBAPHONENUMBER" in profile_cols else None)
     )
-    category_col = (
-        "ZCATEGORY"
-        if "ZCATEGORY" in profile_cols
-        else ("ZCANONICALVERTICAL" if "ZCANONICALVERTICAL" in profile_cols else "ZVERTICAL")
-    )
+    if "ZCATEGORY" in profile_cols:
+        category_col = "ZCATEGORY"
+    elif "ZCANONICALVERTICAL" in profile_cols:
+        category_col = "ZCANONICALVERTICAL"
+    else:
+        category_col = "ZVERTICAL"
     name_col = "ZNAME" if "ZNAME" in profile_cols else "ZPARENTCOMPANYNAME"
     profiles: dict[str, tuple[str, str]] = {}
     phone_select = phone_col if phone_col is not None else "NULL"
     rows = conn.execute(
-        f"SELECT ZJID, {phone_select}, {name_col}, {category_col} FROM ZWABIZPROFILEDATA"
+        "SELECT ZJID, "
+        f"{phone_select}, {name_col}, {category_col} "
+        "FROM ZWABIZPROFILEDATA"
     )
     for zjid, phone, name, category in rows:
         info = (
