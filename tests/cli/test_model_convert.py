@@ -81,7 +81,9 @@ class TestModelConvert:
         assert Path(convert_calls[0][1]).parent.parent == output_dir.parent
         assert (output_dir / "config.json").is_file()
         assert "jarvis host" in result.output
-        assert "--backend mlx" in result.output
+        # Rich wrapping can split this token pair under parallel test runners.
+        assert "--backend" in result.output
+        assert "mlx" in result.output
 
     def test_convert_mlx_missing_extra(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
