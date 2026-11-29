@@ -137,9 +137,26 @@ def _biz_maps(
     layout. Any row in the certified-name table is certified; the level is
     not a second filter. LID pairs are not consulted.
     """
+    # WhatsApp schema differs across app versions. The certified-name column
+    # has shipped as ZVERIFIEDNAME on some builds and ZCERTIFIEDNAME on others.
+    # Keep this read-only probe local to Biz.sqlite and fail closed if neither
+    # exists.
+    cols = {
+        str(row[1]).upper()
+        for row in conn.execute("PRAGMA table_info('ZWABIZVERIFIEDNAMEDATA')")
+    }
+    if "ZVERIFIEDNAME" in cols:
+        name_col = "ZVERIFIEDNAME"
+    elif "ZCERTIFIEDNAME" in cols:
+        name_col = "ZCERTIFIEDNAME"
+    else:
+        raise sqlite3.OperationalError(
+            "no such column: ZVERIFIEDNAME or ZCERTIFIEDNAME"
+        )
+
     certified: dict[str, str] = {}
     rows = conn.execute(
-        "SELECT ZJID, ZPHONENUMBERJID, ZVERIFIEDNAME, ZVERIFICATIONLEVEL "
+        f"SELECT ZJID, ZPHONENUMBERJID, {name_col}, ZVERIFICATIONLEVEL "
         "FROM ZWABIZVERIFIEDNAMEDATA"
     )
     for zjid, phone, name, _level in rows:

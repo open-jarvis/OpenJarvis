@@ -434,6 +434,74 @@ def test_missing_column_yields_nothing(tmp_path: Path) -> None:
     assert list(connector.sync()) == []
 
 
+def test_certified_name_fallback_column_works(tmp_path: Path) -> None:
+    root = tmp_path / "wa"
+    (root / "Biz").mkdir(parents=True)
+
+    chat = sqlite3.connect(root / "ChatStorage.sqlite")
+    chat.executescript(
+        """
+        CREATE TABLE ZWACHATSESSION (
+            Z_PK INTEGER PRIMARY KEY,
+            ZCONTACTJID TEXT,
+            ZSESSIONTYPE INTEGER,
+            ZPARTNERNAME TEXT
+        );
+        CREATE TABLE ZWAMESSAGE (
+            Z_PK INTEGER PRIMARY KEY,
+            ZCHATSESSION INTEGER,
+            ZTEXT TEXT,
+            ZMESSAGEDATE INTEGER,
+            ZMESSAGETYPE INTEGER,
+            ZISFROMME INTEGER,
+            ZMEDIAITEM INTEGER
+        );
+        CREATE TABLE ZWAMEDIAITEM (Z_PK INTEGER PRIMARY KEY, ZMETADATA BLOB);
+        INSERT INTO ZWACHATSESSION VALUES (1, 'biz@s.whatsapp.net', 0, 'Biz');
+        INSERT INTO ZWAMESSAGE VALUES (1, 1, 'status update', 710000000, 0, 0, NULL);
+        """
+    )
+    chat.commit()
+    chat.close()
+
+    biz = sqlite3.connect(root / "Biz" / "Biz.sqlite")
+    biz.executescript(
+        """
+        CREATE TABLE ZWABIZVERIFIEDNAMEDATA (
+            ZJID TEXT,
+            ZPHONENUMBERJID TEXT,
+            ZCERTIFIEDNAME TEXT,
+            ZVERIFICATIONLEVEL INTEGER
+        );
+        CREATE TABLE ZWABIZPROFILEDATA (
+            ZJID TEXT,
+            ZPHONENUMBERJID TEXT,
+            ZNAME TEXT,
+            ZCATEGORY TEXT
+        );
+        INSERT INTO ZWABIZVERIFIEDNAMEDATA VALUES (
+            'biz@s.whatsapp.net',
+            NULL,
+            'Biz Name',
+            2
+        );
+        """
+    )
+    biz.commit()
+    biz.close()
+
+    lid = sqlite3.connect(root / "LID.sqlite")
+    lid.execute("CREATE TABLE ZWAPHONENUMBERLIDPAIR (Z_PK INTEGER)")
+    lid.commit()
+    lid.close()
+
+    path = tmp_path / "d.toml"
+    save_business_decisions(BusinessDecisions(), path)
+    docs = list(WhatsAppDesktopConnector(root=root, decisions_path=str(path)).sync())
+    assert len(docs) == 1
+    assert docs[0].author == "Biz Name"
+
+
 def test_permission_error_yields_nothing(wa_root: Path, tmp_path: Path) -> None:
     wa_root.chmod(0)
     try:
