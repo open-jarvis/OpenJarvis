@@ -201,7 +201,7 @@ jobs:
               -V1 "$out\v1\setup.$ext" -V2 "$out\v2\setup.$ext" `
               -Stage "$bin\ollama-runtime-x86_64-pc-windows-msvc" `
               -Sidecar "$bin\ollama-x86_64-pc-windows-msvc.exe" `
-              -V2Version $env:V2_VERSION -InstallDir "$env:RUNNER_TEMP\oj-$format" `
+              -V2Version $env:V2_VERSION -InstallDir "$env:RUNNER_TEMP\Open Jarvis [$format] O'Brien" `
               -LogDir "$env:RUNNER_TEMP\install-logs\$format"
           }
 

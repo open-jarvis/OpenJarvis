@@ -11,11 +11,16 @@
   expected stage. Build V2 from a stage whose Ollama binaries differ from V1
   so that the replacement of locked files is observable.
 
+  The install folder should contain a space, an apostrophe and brackets (the
+  default does). An Ollama stand-in also runs from a "wildcard twin" folder,
+  the same path without brackets, which a bracket-as-pattern match would
+  wrongly select; the installers must leave it running.
+
 .EXAMPLE
   ./verify-windows-install.ps1 -Format nsis -V1 v1-setup.exe -V2 v2-setup.exe `
     -Stage binaries/ollama-runtime-x86_64-pc-windows-msvc `
     -Sidecar binaries/ollama-x86_64-pc-windows-msvc.exe -V2Version 1.0.2 `
-    -InstallDir "$env:RUNNER_TEMP\oj-nsis"
+    -InstallDir "$env:RUNNER_TEMP\Open Jarvis [nsis] O'Brien"
 #>
 param(
   [Parameter(Mandatory)] [ValidateSet('nsis', 'msi')] [string] $Format,
@@ -25,27 +30,45 @@ param(
   [Parameter(Mandatory)] [string] $Stage,
   [Parameter(Mandatory)] [string] $Sidecar,
   [Parameter(Mandatory)] [string] $V2Version,
-  [Parameter(Mandatory)] [string] $InstallDir,
+  [string] $InstallDir = (Join-Path ([IO.Path]::GetTempPath()) "Open Jarvis [$Format] O'Brien"),
   [string] $LogDir = (Join-Path ([IO.Path]::GetTempPath()) "openjarvis-install-$Format"),
   [int] $TimeoutSeconds = 900
 )
 
 $ErrorActionPreference = 'Stop'
-$V1 = (Resolve-Path $V1).Path
-$V2 = (Resolve-Path $V2).Path
-$Stage = (Resolve-Path $Stage).Path
-$Sidecar = (Resolve-Path $Sidecar).Path
+# Every path below is used literally: -LiteralPath for files, and processes are
+# started through ProcessStartInfo because Start-Process resolves wildcards.
+$V1 = (Get-Item -LiteralPath $V1).FullName
+$V2 = (Get-Item -LiteralPath $V2).FullName
+$Stage = (Get-Item -LiteralPath $Stage).FullName
+$Sidecar = (Get-Item -LiteralPath $Sidecar).FullName
 $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
-$logDir = $LogDir
-New-Item -ItemType Directory -Force $logDir | Out-Null
+$twinDir = Join-Path (Split-Path -Parent $InstallDir) ((Split-Path -Leaf $InstallDir) -replace '[\[\]]', '')
+if ($twinDir -eq $InstallDir) { $twinDir += ' twin' }
+New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function Step($message) { Write-Host "==> [$Format] $message" }
 
-function Invoke-Installer($file, [string[]] $arguments, $name) {
-  Step "$name`: $file $($arguments -join ' ')"
-  $process = Start-Process -FilePath $file -ArgumentList $arguments -PassThru
+function Start-Literal($file, [string] $arguments, [switch] $Capture, [switch] $Quiet) {
+  $info = New-Object Diagnostics.ProcessStartInfo $file, $arguments
+  $info.UseShellExecute = $false
+  $info.CreateNoWindow = $true
+  $info.RedirectStandardOutput = $Capture -or $Quiet
+  $info.RedirectStandardError = $Capture -or $Quiet
+  $process = [Diagnostics.Process]::Start($info)
+  if ($Quiet) {
+    # Drain and discard, so a chatty process never blocks on a full pipe.
+    $process.BeginOutputReadLine()
+    $process.BeginErrorReadLine()
+  }
+  $process
+}
+
+function Invoke-Installer($file, [string] $arguments, $name) {
+  Step "$name`: $file $arguments"
+  $process = Start-Literal $file $arguments
   if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-    $process | Stop-Process -Force
+    $process.Kill()
     throw "$name timed out after $TimeoutSeconds s (likely blocked on a file in use)"
   }
   if ($process.ExitCode -ne 0) {
@@ -55,10 +78,11 @@ function Invoke-Installer($file, [string[]] $arguments, $name) {
 
 function Install-Fresh($installer) {
   if ($Format -eq 'nsis') {
-    Invoke-Installer $installer @('/S', "/D=$InstallDir") 'Fresh install'
+    # /D must be last and unquoted; it takes the rest of the command line.
+    Invoke-Installer $installer "/S /D=$InstallDir" 'Fresh install'
   } else {
-    Invoke-Installer 'msiexec.exe' @('/i', "`"$installer`"", '/qn', '/norestart',
-      "INSTALLDIR=`"$InstallDir\`"", '/l*v', "`"$logDir\install.log`"") 'Fresh install'
+    Invoke-Installer 'msiexec.exe' ("/i `"$installer`" /qn /norestart INSTALLDIR=`"$InstallDir\`" " +
+      "/l*v `"$LogDir\install.log`"") 'Fresh install'
   }
 }
 
@@ -66,27 +90,24 @@ function Update-WithUpdaterArgs($installer) {
   # Same arguments tauri-plugin-updater uses in its default passive mode, except
   # MSI's /promptrestart, which would block CI; /norestart surfaces 3010 instead.
   if ($Format -eq 'nsis') {
-    Invoke-Installer $installer @('/P', '/UPDATE') 'Update'
+    Invoke-Installer $installer '/P /UPDATE' 'Update'
   } else {
-    Invoke-Installer 'msiexec.exe' @('/i', "`"$installer`"", '/passive', '/norestart',
-      '/l*v', "`"$logDir\update.log`"") 'Update'
+    Invoke-Installer 'msiexec.exe' "/i `"$installer`" /passive /norestart /l*v `"$LogDir\update.log`"" 'Update'
   }
 }
 
 function Uninstall($installer) {
   if ($Format -eq 'nsis') {
-    $uninstaller = Join-Path $InstallDir 'uninstall.exe'
-    Invoke-Installer $uninstaller @('/S') 'Uninstall'
+    Invoke-Installer (Join-Path $InstallDir 'uninstall.exe') '/S' 'Uninstall'
   } else {
-    Invoke-Installer 'msiexec.exe' @('/x', "`"$installer`"", '/qn', '/norestart') 'Uninstall'
+    Invoke-Installer 'msiexec.exe' "/x `"$installer`" /qn /norestart /l*v `"$LogDir\uninstall.log`"" 'Uninstall'
   }
   # The NSIS uninstaller relaunches itself from %TEMP%, so wait for its effect.
+  $ollama = Join-Path $InstallDir 'ollama.exe'
   $deadline = (Get-Date).AddSeconds(120)
-  while ((Test-Path (Join-Path $InstallDir 'ollama.exe')) -and (Get-Date) -lt $deadline) {
-    Start-Sleep -Seconds 2
-  }
-  if (Test-Path (Join-Path $InstallDir 'ollama.exe')) { throw 'Uninstall left ollama.exe behind' }
-  if (Test-Path (Join-Path $InstallDir 'lib\ollama')) { throw 'Uninstall left lib\ollama behind' }
+  while ((Test-Path -LiteralPath $ollama) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
+  if (Test-Path -LiteralPath $ollama) { throw 'Uninstall left ollama.exe behind' }
+  if (Test-Path -LiteralPath (Join-Path $InstallDir 'lib\ollama')) { throw 'Uninstall left lib\ollama behind' }
 }
 
 function Get-StageFiles {
@@ -95,45 +116,55 @@ function Get-StageFiles {
   }
 }
 
+function Assert-Runs($file) {
+  $process = Start-Literal $file '--version' -Capture
+  $output = $process.StandardOutput.ReadToEnd() + $process.StandardError.ReadToEnd()
+  $process.WaitForExit()
+  Write-Host $output.Trim()
+  if ($process.ExitCode -ne 0) { throw "$file --version exited with $($process.ExitCode)" }
+}
+
 function Assert-RuntimePresent {
   $missing = @(Get-StageFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $InstallDir $_)) })
   foreach ($required in @('openjarvis-desktop.exe', 'ollama.exe', 'lib\ollama\llama-server.exe')) {
-    if (-not (Test-Path (Join-Path $InstallDir $required))) { $missing += $required }
+    if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $required))) { $missing += $required }
   }
   if ($missing) { throw "Installed runtime is missing: $($missing -join ', ')" }
-  & (Join-Path $InstallDir 'ollama.exe') --version 2>&1 | Out-Host
-  if ($LASTEXITCODE -ne 0) { throw 'Installed ollama.exe --version failed' }
-  & (Join-Path $InstallDir 'lib\ollama\llama-server.exe') --version 2>&1 | Out-Host
-  if ($LASTEXITCODE -ne 0) { throw 'Installed llama-server.exe --version failed' }
-  Step "runtime present ($(@(Get-StageFiles).Count) runtime files + sidecar)"
+  Assert-Runs (Join-Path $InstallDir 'ollama.exe')
+  Assert-Runs (Join-Path $InstallDir 'lib\ollama\llama-server.exe')
+  Step "runtime present in $InstallDir ($(@(Get-StageFiles).Count) runtime files + sidecar)"
 }
+
+function Get-Hash($path) { (Get-FileHash -LiteralPath $path).Hash }
 
 function Assert-RuntimeMatchesStage {
   $mismatched = @(Get-StageFiles | Where-Object {
     $installed = Join-Path $InstallDir $_
-    -not (Test-Path -LiteralPath $installed) -or
-      (Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Stage $_)).Hash
+    -not (Test-Path -LiteralPath $installed) -or (Get-Hash $installed) -ne (Get-Hash (Join-Path $Stage $_))
   })
-  if ((Get-FileHash (Join-Path $InstallDir 'ollama.exe')).Hash -ne (Get-FileHash $Sidecar).Hash) {
-    $mismatched += 'ollama.exe'
-  }
+  if ((Get-Hash (Join-Path $InstallDir 'ollama.exe')) -ne (Get-Hash $Sidecar)) { $mismatched += 'ollama.exe' }
   if ($mismatched) { throw "Update did not replace: $($mismatched -join ', ')" }
-  $version = (Get-Item (Join-Path $InstallDir 'openjarvis-desktop.exe')).VersionInfo.ProductVersion
+  $version = (Get-Item -LiteralPath (Join-Path $InstallDir 'openjarvis-desktop.exe')).VersionInfo.ProductVersion
   if (-not $version.StartsWith($V2Version)) { throw "Installed app version is $version, expected $V2Version" }
   Step "runtime and app match the update ($version)"
+}
+
+function Start-StandIn($path) {
+  # A copy of PING.EXE that keeps running (and keeps its file locked).
+  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+  Copy-Item -LiteralPath "$env:SystemRoot\System32\PING.EXE" -Destination $path -Force
+  Start-Literal $path '-n 900 127.0.0.1'
 }
 
 function Start-AppOwnedOllama {
   # Stand-ins for what the app leaves running: the installed `ollama serve`
   # (a packaged file the update must replace while it is locked) and a process
   # executing from lib\ollama, where Ollama's runners live. A model-less
-  # llama-server exits at once, so a copy of PING.EXE plays the runner.
+  # llama-server exits at once, so a PING.EXE copy plays the runner.
   $env:OLLAMA_HOST = '127.0.0.1:11535'
-  $env:OLLAMA_MODELS = Join-Path $logDir 'models'
-  $serve = Start-Process (Join-Path $InstallDir 'ollama.exe') -ArgumentList 'serve' -PassThru -WindowStyle Hidden `
-    -RedirectStandardError (Join-Path $logDir 'ollama.err') -RedirectStandardOutput (Join-Path $logDir 'ollama.out')
-  Copy-Item "$env:SystemRoot\System32\PING.EXE" $script:RunnerStandIn
-  $runner = Start-Process $script:RunnerStandIn -ArgumentList '-n', '900', '127.0.0.1' -PassThru -WindowStyle Hidden
+  $env:OLLAMA_MODELS = Join-Path $LogDir 'models'
+  $serve = Start-Literal (Join-Path $InstallDir 'ollama.exe') 'serve' -Quiet
+  $runner = Start-StandIn $script:RunnerStandIn
   Start-Sleep -Seconds 5
   foreach ($p in @($serve, $runner)) {
     if ($p.HasExited) { throw "Lock holder $($p.Id) exited early with $($p.ExitCode)" }
@@ -142,30 +173,46 @@ function Start-AppOwnedOllama {
   return @($serve, $runner)
 }
 
+function Assert-TwinsRunning {
+  $stopped = @($script:Twins | Where-Object { $_.HasExited })
+  if ($stopped) { throw "Installer stopped an Ollama outside the install folder ($twinDir)" }
+}
+
 $script:RunnerStandIn = Join-Path $InstallDir 'lib\ollama\openjarvis-runner-standin.exe'
 
-if (Test-Path (Join-Path $InstallDir 'ollama.exe')) { throw "$InstallDir already has an installation" }
+if (Test-Path -LiteralPath (Join-Path $InstallDir 'ollama.exe')) { throw "$InstallDir already has an installation" }
 # Both installers resume a previous install location from this key, and the
 # MSI's AppSearch overrides INSTALLDIR with it, so require a clean machine.
-if (Test-Path 'HKCU:\Software\openjarvis\OpenJarvis') {
+if (Test-Path -LiteralPath 'HKCU:\Software\openjarvis\OpenJarvis') {
   throw 'HKCU\Software\openjarvis\OpenJarvis exists; run on a machine without OpenJarvis install state'
 }
 
-Install-Fresh $V1
-Assert-RuntimePresent
-
-$holders = Start-AppOwnedOllama
+$script:Twins = @(
+  Start-StandIn (Join-Path $twinDir 'ollama.exe')
+  Start-StandIn (Join-Path $twinDir 'lib\ollama\runner.exe')
+)
+$holders = @()
 try {
+  Step "an unrelated Ollama runs from the wildcard twin $twinDir"
+  Install-Fresh $V1
+  Assert-RuntimePresent
+
+  $holders = Start-AppOwnedOllama
   Update-WithUpdaterArgs $V2
   $survivors = @($holders | Where-Object { -not $_.HasExited })
   if ($survivors) { throw "Update left app-owned processes running: $($survivors.Id -join ', ')" }
   Step 'update stopped the app-owned Ollama processes'
+  # Not part of the package, so it would keep lib\ollama from being removed.
+  Remove-Item -LiteralPath $script:RunnerStandIn -Force
   Assert-RuntimeMatchesStage
   Assert-RuntimePresent
-} finally {
-  $holders | Where-Object { -not $_.HasExited } | Stop-Process -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $script:RunnerStandIn -Force -ErrorAction SilentlyContinue
-}
 
-Uninstall $V2
-Step 'fresh install, update and uninstall verified'
+  Uninstall $V2
+  Assert-TwinsRunning
+  Step 'the Ollama in the wildcard twin folder was left running'
+  Step 'fresh install, update and uninstall verified'
+} finally {
+  @($holders) + $script:Twins | Where-Object { $_ -and -not $_.HasExited } | ForEach-Object { $_.Kill(); $_.WaitForExit() }
+  Remove-Item -LiteralPath $script:RunnerStandIn -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $twinDir -Recurse -Force -ErrorAction SilentlyContinue
+}
