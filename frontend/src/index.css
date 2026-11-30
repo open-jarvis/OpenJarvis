@@ -754,3 +754,304 @@
   background: var(--color-accent);
   text-decoration: none;
 }
+
+/* ------------------------------------------------------------------------- *
+ * Animated image interface
+ *
+ * A full-screen visual layer that uses the user-supplied image as its
+ * backdrop. It sits above the app until dismissed, so the normal interface
+ * remains fully usable underneath.
+ * ------------------------------------------------------------------------- */
+
+.oj-interface {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #05070b;
+  color: #f8fafc;
+  font-family: var(--font-display, system-ui, sans-serif);
+  animation: oj-fade-in 700ms ease-out both;
+}
+
+.oj-interface--leaving {
+  animation: oj-fade-out 620ms ease-in forwards;
+}
+
+.oj-interface__image {
+  position: absolute;
+  inset: -7%;
+  background-image: url('/interface.jpg');
+  background-size: cover;
+  background-position: center;
+  filter: saturate(1.12) contrast(1.06);
+  animation: oj-kenburns 26s ease-in-out infinite alternate;
+}
+
+.oj-interface__veil {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 50% 45%, rgba(8, 145, 178, 0.12), transparent 45%),
+    linear-gradient(180deg, rgba(3, 5, 9, 0.55) 0%, rgba(3, 5, 9, 0.28) 45%, rgba(3, 5, 9, 0.88) 100%);
+}
+
+.oj-interface__grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 72px 72px;
+  mask-image: radial-gradient(circle at center, black 10%, transparent 78%);
+  animation: oj-grid-drift 30s linear infinite;
+}
+
+.oj-interface__orb {
+  position: absolute;
+  width: 34vmax;
+  height: 34vmax;
+  border-radius: 50%;
+  filter: blur(80px);
+  opacity: 0.28;
+  pointer-events: none;
+}
+
+.oj-interface__orb--one {
+  top: -12vmax;
+  left: -8vmax;
+  background: #22d3ee;
+  animation: oj-orb-one 19s ease-in-out infinite alternate;
+}
+
+.oj-interface__orb--two {
+  right: -10vmax;
+  bottom: -14vmax;
+  background: #8b5cf6;
+  animation: oj-orb-two 23s ease-in-out infinite alternate;
+}
+
+.oj-interface__sweep {
+  position: absolute;
+  inset: -40%;
+  background: linear-gradient(
+    115deg,
+    transparent 38%,
+    rgba(255, 255, 255, 0.09) 50%,
+    transparent 62%
+  );
+  animation: oj-sweep 9s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.oj-interface__content {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  padding: 48px 56px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 28px;
+  background: rgba(5, 8, 14, 0.46);
+  box-shadow:
+    0 28px 80px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(18px) saturate(1.25);
+  text-align: center;
+  animation: oj-card-in 900ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.oj-interface__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-hud, ui-monospace, monospace);
+  font-size: 0.72rem;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: rgba(226, 232, 240, 0.78);
+}
+
+.oj-interface__pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #22d3ee;
+  box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.6);
+  animation: oj-pulse 2.2s ease-out infinite;
+}
+
+.oj-interface__title {
+  display: flex;
+  gap: 0.18em;
+  margin: 0;
+  font-size: clamp(3.4rem, 9vw, 7.5rem);
+  font-weight: 700;
+  letter-spacing: -0.06em;
+  line-height: 0.92;
+  text-shadow: 0 12px 45px rgba(0, 0, 0, 0.55);
+}
+
+.oj-interface__title span {
+  animation: oj-title-in 850ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.oj-interface__title span:first-child {
+  color: #f8fafc;
+  animation-delay: 120ms;
+}
+
+.oj-interface__title span:last-child {
+  color: #22d3ee;
+  animation-delay: 240ms;
+}
+
+.oj-interface__subtitle {
+  margin: 0;
+  max-width: 34ch;
+  font-family: var(--font-hud, ui-monospace, monospace);
+  font-size: 0.95rem;
+  line-height: 1.6;
+  color: rgba(226, 232, 240, 0.82);
+  animation: oj-title-in 850ms cubic-bezier(0.16, 1, 0.3, 1) 360ms both;
+}
+
+.oj-interface__enter {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 10px;
+  padding: 14px 24px;
+  border: 1px solid rgba(34, 211, 238, 0.65);
+  border-radius: 999px;
+  background: rgba(8, 145, 178, 0.2);
+  color: #ecfeff;
+  font-family: var(--font-hud, ui-monospace, monospace);
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow: 0 0 28px rgba(34, 211, 238, 0.22);
+  animation: oj-title-in 850ms cubic-bezier(0.16, 1, 0.3, 1) 480ms both,
+    oj-button-glow 3.4s ease-in-out 1.3s infinite;
+  transition: transform 180ms ease, background 180ms ease;
+}
+
+.oj-interface__enter:hover {
+  transform: translateY(-2px);
+  background: rgba(8, 145, 178, 0.36);
+}
+
+.oj-interface__skip {
+  border: 0;
+  background: none;
+  color: rgba(226, 232, 240, 0.58);
+  font-size: 0.78rem;
+  letter-spacing: 0.08em;
+  cursor: pointer;
+  animation: oj-title-in 850ms cubic-bezier(0.16, 1, 0.3, 1) 600ms both;
+}
+
+.oj-interface__skip:hover {
+  color: #f8fafc;
+}
+
+.oj-interface__status {
+  position: absolute;
+  bottom: 28px;
+  left: 32px;
+  right: 32px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  font-family: var(--font-hud, ui-monospace, monospace);
+  font-size: 0.66rem;
+  letter-spacing: 0.2em;
+  color: rgba(226, 232, 240, 0.55);
+  animation: oj-title-in 900ms cubic-bezier(0.16, 1, 0.3, 1) 750ms both;
+}
+
+.oj-interface__status-line {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(34, 211, 238, 0.5), transparent);
+}
+
+@keyframes oj-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes oj-fade-out {
+  from { opacity: 1; transform: scale(1); }
+  to { opacity: 0; transform: scale(1.04); }
+}
+
+@keyframes oj-kenburns {
+  from { transform: scale(1.04) translate3d(-1.5%, -1%, 0); }
+  to { transform: scale(1.14) translate3d(1.5%, 1.5%, 0); }
+}
+
+@keyframes oj-grid-drift {
+  from { background-position: 0 0; }
+  to { background-position: 72px 72px; }
+}
+
+@keyframes oj-orb-one {
+  from { transform: translate3d(0, 0, 0) scale(1); }
+  to { transform: translate3d(8vmax, 6vmax, 0) scale(1.18); }
+}
+
+@keyframes oj-orb-two {
+  from { transform: translate3d(0, 0, 0) scale(1.1); }
+  to { transform: translate3d(-7vmax, -8vmax, 0) scale(0.92); }
+}
+
+@keyframes oj-sweep {
+  0%, 100% { transform: translate3d(-35%, -10%, 0); opacity: 0; }
+  45% { opacity: 0.7; }
+  70% { transform: translate3d(35%, 10%, 0); opacity: 0; }
+}
+
+@keyframes oj-card-in {
+  from { opacity: 0; transform: translateY(24px) scale(0.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes oj-title-in {
+  from { opacity: 0; transform: translateY(18px); filter: blur(8px); }
+  to { opacity: 1; transform: translateY(0); filter: blur(0); }
+}
+
+@keyframes oj-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.6); }
+  70% { box-shadow: 0 0 0 12px rgba(34, 211, 238, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(34, 211, 238, 0); }
+}
+
+@keyframes oj-button-glow {
+  0%, 100% { box-shadow: 0 0 24px rgba(34, 211, 238, 0.18); }
+  50% { box-shadow: 0 0 42px rgba(34, 211, 238, 0.42); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .oj-interface,
+  .oj-interface__image,
+  .oj-interface__grid,
+  .oj-interface__orb,
+  .oj-interface__sweep,
+  .oj-interface__content,
+  .oj-interface__title span,
+  .oj-interface__subtitle,
+  .oj-interface__enter,
+  .oj-interface__skip,
+  .oj-interface__status {
+    animation: none !important;
+  }
+}
