@@ -10,14 +10,31 @@ export interface ChatRequest {
   max_tokens?: number;
 }
 
+/** Where a message came from; the server uses it only as identifiers (never to decide who the user is). */
+export interface ChatOrigin {
+  conversationId: string;
+  messageId: string;
+  channel?: 'texto' | 'voz';
+}
+
+export function originHeaders(origin?: ChatOrigin): Record<string, string> {
+  if (!origin?.conversationId || !origin?.messageId) return {};
+  return {
+    'X-OJ-Conversation': origin.conversationId,
+    'X-OJ-Message': origin.messageId,
+    'X-OJ-Channel': origin.channel ?? 'texto',
+  };
+}
+
 export async function* streamChat(
   request: ChatRequest,
   signal?: AbortSignal,
+  origin?: ChatOrigin,
 ): AsyncGenerator<SSEEvent> {
   const base = getBase();
   const response = await fetch(`${base}/v1/chat/completions`, {
     method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json', ...timeZoneHeaders() }),
+    headers: authHeaders({ 'Content-Type': 'application/json', ...timeZoneHeaders(), ...originHeaders(origin) }),
     body: JSON.stringify(request),
     signal,
   });

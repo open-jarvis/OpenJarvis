@@ -314,18 +314,20 @@ def publish_completed_exchange(
     assistant_text: str = "",
     *,
     source: str = "",
+    origin: dict | None = None,
 ) -> bool:
     """Publish a completed chat exchange for lifecycle subscribers."""
     if bus is None or not user_text or not user_text.strip():
         return False
-    bus.publish(
-        EventType.CHAT_EXCHANGE_COMPLETED,
-        {
-            "user_text": user_text,
-            "assistant_text": assistant_text or "",
-            "source": source,
-        },
-    )
+    payload = {
+        "user_text": user_text,
+        "assistant_text": assistant_text or "",
+        "source": source,
+    }
+    if origin:
+        # Identifiers only (conversation, message, channel); existing subscribers ignore them.
+        payload["origin"] = dict(origin)
+    bus.publish(EventType.CHAT_EXCHANGE_COMPLETED, payload)
     return True
 
 

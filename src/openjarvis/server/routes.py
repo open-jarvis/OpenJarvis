@@ -296,6 +296,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 app_config=config,
                 bus=getattr(request.app.state, "bus", None),
                 memory_service=getattr(request.app.state, "memory_service", None),
+                origin=_origin_from_headers(request.headers),
             )
         if use_server_agent:
             return await _handle_agent_stream(
@@ -306,6 +307,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 trace_store=getattr(request.app.state, "trace_store", None),
                 bus=getattr(request.app.state, "bus", None),
                 memory_service=getattr(request.app.state, "memory_service", None),
+                origin=_origin_from_headers(request.headers),
             )
         return await _handle_stream(
             engine,
@@ -316,6 +318,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
             app_config=config,
             bus=getattr(request.app.state, "bus", None),
             memory_service=getattr(request.app.state, "memory_service", None),
+            origin=_origin_from_headers(request.headers),
         )
 
     # Non-streaming: use agent if available, otherwise direct engine call.
@@ -367,8 +370,26 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
         response,
         bus=getattr(request.app.state, "bus", None),
         source="server.chat",
+        origin=_origin_from_headers(request.headers),
     )
     return response
+
+
+def _origin_from_headers(headers) -> dict | None:
+    """Where an exchange came from, as declared by the client (conversation, message, channel).
+
+    The values are only identifiers: the shared memory refuses to store anything without them,
+    and never trusts them for who the user or the agent is (the runtime decides that).
+    """
+    try:
+        conv = (headers.get("x-oj-conversation") or "").strip()[:80]
+        msg = (headers.get("x-oj-message") or "").strip()[:80]
+        channel = (headers.get("x-oj-channel") or "").strip()[:20]
+    except Exception:  # noqa: BLE001
+        return None
+    if not conv and not msg:
+        return None
+    return {"conversation_id": conv, "message_id": msg, "channel": channel or "texto"}
 
 
 def _response_content(response) -> str:
@@ -387,6 +408,7 @@ def _record_completed_exchange(
     *,
     bus=None,
     source: str = "server.chat",
+    origin: dict | None = None,
 ) -> None:
     """Publish or submit a completed exchange without blocking a reply."""
     if not user_text:
@@ -400,6 +422,7 @@ def _record_completed_exchange(
                 user_text,
                 assistant_text,
                 source=source,
+                origin=origin,
             )
         elif memory_service is not None:
             memory_service.submit(user_text, assistant_text)
@@ -417,6 +440,7 @@ def _remember_exchange(
     *,
     bus=None,
     source: str = "server.chat",
+    origin: dict | None = None,
 ) -> None:
     """Record a completed non-streaming exchange."""
     _record_completed_exchange(
@@ -425,6 +449,7 @@ def _remember_exchange(
         _response_content(response),
         bus=bus,
         source=source,
+        origin=origin,
     )
 
 
@@ -738,6 +763,7 @@ async def _handle_agent_stream(
     trace_store=None,
     bus=None,
     memory_service=None,
+    origin: dict | None = None,
 ):
     """Run the configured agent and return its result as an SSE response.
 
@@ -835,6 +861,7 @@ async def _handle_agent_stream(
             content,
             bus=bus,
             source="server.chat.stream",
+            origin=origin,
         )
         yield "data: [DONE]\n\n"
 
@@ -854,6 +881,7 @@ async def _handle_stream_tools(
     app_config=None,
     bus=None,
     memory_service=None,
+    origin: dict | None = None,
 ):
     """Stream a raw OpenAI-compat function-calling response via SSE.
 
@@ -965,6 +993,7 @@ async def _handle_stream_tools(
                 full_content,
                 bus=bus,
                 source="server.chat.stream",
+                origin=origin,
             )
         yield "data: [DONE]\n\n"
 
@@ -985,6 +1014,7 @@ async def _handle_stream(
     app_config=None,
     bus=None,
     memory_service=None,
+    origin: dict | None = None,
 ):
     """Stream response using SSE format.
 
@@ -1134,6 +1164,7 @@ async def _handle_stream(
                 full_content,
                 bus=bus,
                 source="server.chat.stream",
+                origin=origin,
             )
 
         # Send finish chunk with usage data if available
