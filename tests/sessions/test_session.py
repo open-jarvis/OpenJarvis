@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
+
+import pytest
 
 from openjarvis.sessions.session import (
     Session,
@@ -161,6 +164,47 @@ class TestSessionStore:
                 "msg 4",
                 "msg 5",
             ]
+        store.close()
+
+    def test_consolidation_rolls_back_when_summary_cannot_be_saved(self, tmp_path):
+        store = SessionStore(tmp_path / "sessions.db", consolidation_threshold=10)
+        session = store.get_or_create("test-user")
+        messages = [f"message {i}" for i in range(6)]
+        for text in messages:
+            store.save_message(session.session_id, "user", text)
+        store._conn.execute(
+            "CREATE TEMP TRIGGER reject_summary BEFORE INSERT ON session_messages "
+            "WHEN NEW.role = 'system' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END"
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="fixture failure"):
+            store.consolidate(session.session_id)
+
+        store.save_message(session.session_id, "user", "later message")
+        store.close()
+        reopened = SessionStore(tmp_path / "sessions.db")
+        assert [m.content for m in reopened.get_or_create("test-user").messages] == [
+            *messages,
+            "later message",
+        ]
+        reopened.close()
+
+    def test_consolidation_orders_summary_before_legacy_null_times(self, tmp_path):
+        store = SessionStore(tmp_path / "sessions.db", consolidation_threshold=10)
+        session = store.get_or_create("test-user")
+        for i in range(6):
+            store.save_message(session.session_id, "user", f"message {i}")
+        with store._conn:
+            store._conn.execute(
+                "UPDATE session_messages SET timestamp = NULL WHERE session_id = ?",
+                (session.session_id,),
+            )
+
+        store.consolidate(session.session_id)
+
+        summary, *kept = store.get_or_create("test-user").messages
+        assert summary.role == "system"
+        assert [m.content for m in kept] == ["message 3", "message 4", "message 5"]
         store.close()
 
     def test_cross_channel_session(self, tmp_path):

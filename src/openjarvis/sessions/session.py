@@ -6,10 +6,13 @@ Supports consolidation and decay.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -62,6 +65,17 @@ class Session:
         self.last_activity = time.time()
 
 
+def _db_locked(method):
+    """Serialize operations on the connection shared by channel callbacks."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._db_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 class SessionStore:
     """SQLite-backed session persistence with consolidation and decay."""
 
@@ -74,6 +88,7 @@ class SessionStore:
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db_lock = threading.RLock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._max_age_hours = max_age_hours
         self._consolidation_threshold = consolidation_threshold
@@ -107,6 +122,7 @@ class SessionStore:
         """)
         self._conn.commit()
 
+    @_db_locked
     def get_or_create(
         self,
         user_id: str,
@@ -196,6 +212,7 @@ class SessionStore:
             last_activity=now,
         )
 
+    @_db_locked
     def save_message(
         self,
         session_id: str,
@@ -234,56 +251,44 @@ class SessionStore:
         if count > self._consolidation_threshold:
             self.consolidate(session_id)
 
+    @_db_locked
     def consolidate(self, session_id: str) -> None:
         """Consolidate old messages: summarize oldest half, keep recent half."""
-        rows = self._conn.execute(
-            "SELECT id, role, content, timestamp "
-            "FROM session_messages WHERE session_id = ? "
-            "ORDER BY timestamp ASC, id ASC",
-            (session_id,),
-        ).fetchall()
-        if len(rows) <= self._consolidation_threshold // 2:
-            return
+        with self._conn:
+            # Reserve the writer slot before reading IDs so a separate store
+            # cannot consolidate the same rows between selection and deletion.
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute(
+                "SELECT id, role, content, COALESCE(timestamp, 0) "
+                "FROM session_messages WHERE session_id = ? "
+                "ORDER BY COALESCE(timestamp, 0) ASC, id ASC",
+                (session_id,),
+            ).fetchall()
+            if len(rows) <= self._consolidation_threshold // 2 or len(rows) < 2:
+                return
 
-        split = len(rows) // 2
-        old_rows = rows[:split]
-        kept_rows = rows[split:]
-        if not old_rows:
-            return
+            split = len(rows) // 2
+            old_rows = rows[:split]
+            summary_parts = [
+                f"[{role}] {content[:100]}" for _, role, content, _ in old_rows[:10]
+            ]
+            summary = "Session history summary:\n" + "\n".join(summary_parts)
 
-        summary_parts = []
-        for _, role, content, _ in old_rows[:10]:
-            summary_parts.append(f"[{role}] {content[:100]}")
-        summary = "Session history summary:\n" + "\n".join(summary_parts)
-
-        old_ids = [row[0] for row in old_rows]
-        for start in range(0, len(old_ids), 500):
-            batch = old_ids[start : start + 500]
-            placeholders = ",".join("?" for _ in batch)
+            self._conn.executemany(
+                "DELETE FROM session_messages WHERE id = ?",
+                ((row[0],) for row in old_rows),
+            )
+            # Keep the summary before the first retained message even if the
+            # oldest and retained rows have the same recorded timestamp.
+            summary_ts = min(old_rows[0][3], math.nextafter(rows[split][3], -math.inf))
             self._conn.execute(
-                f"DELETE FROM session_messages WHERE id IN ({placeholders})",
-                batch,
+                "INSERT INTO session_messages"
+                " (session_id, role, content, channel, timestamp)"
+                " VALUES (?, 'system', ?, '', ?)",
+                (session_id, summary, summary_ts),
             )
 
-        first_old_ts = old_rows[0][3] or 0.0
-        first_kept_ts = (kept_rows[0][3] or 0.0) if kept_rows else first_old_ts
-        summary_ts = (
-            min(
-                first_old_ts,
-                first_kept_ts - max(1e-6, abs(first_kept_ts) * 1e-12),
-            )
-            if kept_rows
-            else first_old_ts
-        )
-        self._conn.execute(
-            "INSERT INTO session_messages"
-            " (session_id, role, content,"
-            " channel, timestamp) "
-            "VALUES (?, 'system', ?, '', ?)",
-            (session_id, summary, summary_ts),
-        )
-        self._conn.commit()
-
+    @_db_locked
     def decay(self, max_age_hours: Optional[float] = None) -> int:
         """Remove sessions older than max_age_hours. Returns count removed."""
         age = max_age_hours or self._max_age_hours
@@ -305,6 +310,7 @@ class SessionStore:
         self._conn.commit()
         return len(session_ids)
 
+    @_db_locked
     def link_channel(self, session_id: str, channel: str, channel_user_id: str) -> None:
         """Link a channel identity to an existing session."""
         row = self._conn.execute(
@@ -320,6 +326,7 @@ class SessionStore:
             )
             self._conn.commit()
 
+    @_db_locked
     def list_sessions(
         self,
         *,
@@ -361,7 +368,8 @@ class SessionStore:
     def _load_messages(self, session_id: str) -> List[SessionMessage]:
         rows = self._conn.execute(
             "SELECT role, content, channel, timestamp, metadata "
-            "FROM session_messages WHERE session_id = ? ORDER BY timestamp ASC, id ASC",
+            "FROM session_messages WHERE session_id = ? "
+            "ORDER BY COALESCE(timestamp, 0) ASC, id ASC",
             (session_id,),
         ).fetchall()
         return [
@@ -375,6 +383,7 @@ class SessionStore:
             for row in rows
         ]
 
+    @_db_locked
     def close(self) -> None:
         self._conn.close()
 
