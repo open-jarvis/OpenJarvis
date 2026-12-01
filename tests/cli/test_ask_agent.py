@@ -576,3 +576,67 @@ def test_ask_resolves_mcp_servers_file_against_config_dir(tmp_path, monkeypatch)
         )
 
     assert seen["config_dir"] == tmp_path
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expect_context"),
+    [
+        pytest.param([], True, id="recall"),
+        pytest.param(["--no-context"], False, id="skip"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("agent_args", "uses_persona"),
+    [
+        pytest.param([], True, id="default-agent"),
+        pytest.param(["--agent", "simple"], True, id="explicit-agent"),
+        pytest.param(["--agent", ""], False, id="direct"),
+    ],
+)
+def test_ask_respects_no_context(
+    tmp_path, extra_args, expect_context, agent_args, uses_persona
+):
+    """Check automatic recall and persona context in the actual model prompt."""
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.memory.store import Fact
+    from openjarvis.tools.storage._stubs import RetrievalResult
+
+    cfg = JarvisConfig()
+    cfg.traces.enabled = False
+    cfg.agent.default_agent = "simple"
+    cfg.agent.context_from_memory = True
+    cfg.memory_files.soul_path = str(tmp_path / "SOUL.md")
+    cfg.memory_files.memory_path = str(tmp_path / "MEMORY.md")
+    cfg.memory_files.user_path = str(tmp_path / "USER.md")
+    (tmp_path / "MEMORY.md").write_text("PERSONA_SENTINEL", encoding="utf-8")
+
+    backend = MagicMock()
+    backend.retrieve.return_value = [
+        RetrievalResult(content="INDEXED_DOCUMENT_SENTINEL", score=1.0)
+    ]
+    facts = [Fact(text="SAVED_FACT_SENTINEL", trust="trusted")]
+
+    engine = _mock_engine()
+    _register_agents()
+    _register_tools()
+    with (
+        patch.object(_ask_mod, "load_config", return_value=cfg),
+        patch.object(_ask_mod, "get_engine", return_value=("mock", engine)),
+        patch.object(_ask_mod, "discover_engines", return_value=[("mock", engine)]),
+        patch.object(
+            _ask_mod, "discover_models", return_value={"mock": ["test-model"]}
+        ),
+        patch.object(_ask_mod, "register_builtin_models"),
+        patch.object(_ask_mod, "merge_discovered_models"),
+        patch.object(_ask_mod, "_get_memory_backend", return_value=backend),
+        patch.object(_ask_mod, "_get_memory_facts", return_value=facts),
+    ):
+        result = CliRunner().invoke(cli, ["ask", *agent_args, *extra_args, "Hello"])
+
+    assert result.exit_code == 0, result.output
+    messages = engine.generate.call_args.args[0]
+    sent = "\n".join(str(m.content) for m in messages)
+    assert ("INDEXED_DOCUMENT_SENTINEL" in sent) is expect_context
+    assert ("SAVED_FACT_SENTINEL" in sent) is expect_context
+    assert ("PERSONA_SENTINEL" in sent) is uses_persona
+    assert backend.retrieve.called is expect_context
