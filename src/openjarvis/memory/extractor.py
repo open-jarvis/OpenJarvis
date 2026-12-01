@@ -23,8 +23,18 @@ _DEFAULT_SYSTEM_PROMPT = (
     "You extract durable, long-term facts about the user from a single "
     "conversation exchange. A good fact is stable over time and useful in "
     "future conversations: preferences, identity, goals, ongoing projects, "
-    "constraints, or relationships. Ignore one-off task details, small talk, "
-    "and anything the assistant said about itself.\n\n"
+    "equipment and installation details (machines, IP addresses, services, "
+    "software they run), constraints, or relationships. Ignore one-off task "
+    "details, small talk, and anything the assistant said about itself.\n\n"
+    "Never record:\n"
+    '- the user\'s mood or feelings in this exchange ("the user is bored");\n'
+    '- what the user asked or requested in this exchange ("the user asks '
+    'which language to use");\n'
+    "- facts that only matter until the current task is done.\n"
+    "Most exchanges contain nothing durable: then respond with [].\n\n"
+    "Write each fact as a standalone statement in the user's language, "
+    'with concrete names and values ("Le Proxmox est en 192.168.1.184"), '
+    "at most 3 facts.\n\n"
     "Respond with ONLY a JSON array of short fact strings (each under 200 "
     "characters). If there is nothing worth remembering, respond with []."
 )

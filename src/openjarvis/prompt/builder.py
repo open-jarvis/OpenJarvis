@@ -232,6 +232,13 @@ class SystemPromptBuilder:
             path_str=self._mf_config.user_path,
             max_chars=self._sp_config.user_max_chars,
         )
+        self._append_file_section(
+            sections=sections,
+            name="infra",
+            heading="User Installation",
+            path_str=getattr(self._mf_config, "infra_path", ""),
+            max_chars=getattr(self._sp_config, "infra_max_chars", 3000),
+        )
         return sections
 
     def _append_file_section(
