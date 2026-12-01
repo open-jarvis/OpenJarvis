@@ -6,7 +6,7 @@
   "packageManager": "npm@11.19.0",
   "engines": {
     "node": ">=22.22",
-    "npm": ">=11.19.0 <12"
+    "npm": ">=11.19.0 <13"
   },
   "scripts": {
     "dev": "vite",
