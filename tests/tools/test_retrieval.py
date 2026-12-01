@@ -108,3 +108,29 @@ class TestRetrievalTool:
         tool = RetrievalTool()
         fn = tool.to_openai_function()
         assert fn["function"]["name"] == "retrieval"
+
+
+def test_retrieval_caps_dedupes_and_shortens() -> None:
+    from openjarvis.tools.retrieval import MAX_RESULT_CHARS, MAX_TOP_K
+
+    dup = RetrievalResult(content="contenu en double", source="C:/a/copie.md")
+    results = [
+        dup,
+        RetrievalResult(content="contenu en double", source="C:/b/original.md"),
+        RetrievalResult(content="x" * (MAX_RESULT_CHARS * 3), source="C:/c/long.md"),
+    ] + [RetrievalResult(content=f"doc {i}", source=f"d{i}.md") for i in range(20)]
+    tool = RetrievalTool(backend=_FakeBackend(results))
+
+    out = tool.execute(query="q", top_k=50)
+
+    assert out.metadata["num_results"] == MAX_TOP_K
+    assert out.content.count("contenu en double") == 1
+    assert "C:/a/" not in out.content and "copie.md" in out.content
+    assert "x" * (MAX_RESULT_CHARS + 1) not in out.content
+
+
+def test_retrieval_bad_top_k_falls_back_to_default() -> None:
+    results = [RetrievalResult(content=f"doc {i}") for i in range(10)]
+    tool = RetrievalTool(backend=_FakeBackend(results))
+    out = tool.execute(query="q", top_k="beaucoup")
+    assert out.metadata["num_results"] == 3
