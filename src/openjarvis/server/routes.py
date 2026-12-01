@@ -428,6 +428,36 @@ def _remember_exchange(
     )
 
 
+def _find_ollama_engine(engine: Any) -> Any | None:
+    """Locate an Ollama engine through wrapper layers and MultiEngine."""
+    from openjarvis.engine.multi import MultiEngine
+    from openjarvis.security.guardrails import GuardrailsEngine
+    from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+    visited: set[int] = set()
+
+    def _walk(current: Any, *, key_hint: str | None = None) -> Any | None:
+        if current is None or id(current) in visited:
+            return None
+        visited.add(id(current))
+
+        if isinstance(current, InstrumentedEngine):
+            return _walk(current._inner, key_hint=key_hint)
+        if isinstance(current, GuardrailsEngine):
+            return _walk(current._engine, key_hint=key_hint)
+        if isinstance(current, MultiEngine):
+            for key, sub_engine in current._engines:
+                found = _walk(sub_engine, key_hint=key)
+                if found is not None:
+                    return found
+            return None
+        if key_hint == "ollama" or getattr(current, "engine_id", "") == "ollama":
+            return current
+        return None
+
+    return _walk(engine)
+
+
 def _engine_key_for_model(engine: Any, model: str) -> str | None:
     """Resolve the engine that advertised *model* through wrapper layers."""
     from openjarvis.engine.multi import MultiEngine
@@ -1235,7 +1265,8 @@ async def pull_model(request: Request):
     engine = request.app.state.engine
     engine_name = getattr(request.app.state, "engine_name", "")
     # Only Ollama supports pulling
-    if engine_name != "ollama" and getattr(engine, "engine_id", "") != "ollama":
+    ollama_engine = _find_ollama_engine(engine)
+    if ollama_engine is None and engine_name != "ollama":
         raise HTTPException(
             status_code=501,
             detail="Model pulling is only supported with the Ollama engine",
@@ -1243,7 +1274,7 @@ async def pull_model(request: Request):
 
     import httpx as _httpx
 
-    host = getattr(engine, "_host", "http://localhost:11434")
+    host = getattr(ollama_engine or engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=600.0) as client:
             resp = await client.post(
@@ -1267,12 +1298,13 @@ async def delete_model(model_name: str, request: Request):
     """Delete a model from Ollama."""
     engine = request.app.state.engine
     engine_name = getattr(request.app.state, "engine_name", "")
-    if engine_name != "ollama" and getattr(engine, "engine_id", "") != "ollama":
+    ollama_engine = _find_ollama_engine(engine)
+    if ollama_engine is None and engine_name != "ollama":
         raise HTTPException(status_code=501, detail="Only supported with Ollama engine")
 
     import httpx as _httpx
 
-    host = getattr(engine, "_host", "http://localhost:11434")
+    host = getattr(ollama_engine or engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=30.0) as client:
             resp = await client.request(
