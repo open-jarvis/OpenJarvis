@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, List
 
+import tomlkit
+
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
@@ -82,21 +84,23 @@ class SkillManageTool(BaseTool):
             )
         self._skills_dir.mkdir(parents=True, exist_ok=True)
         path = self._skills_dir / f"{name}.toml"
-        lines = [
-            "[skill]",
-            f'name = "{name}"',
-            f'description = "{description}"',
-            "",
-        ]
+        skill = tomlkit.table()
+        skill.add("name", str(name))
+        skill.add("description", str(description))
+        steps_array = tomlkit.aot()
         for step in steps:
-            lines.append("[[skill.steps]]")
-            lines.append(f'tool_name = "{step.get("tool_name", "")}"')
+            step_table = tomlkit.table()
+            step_table.add("tool_name", str(step.get("tool_name", "")))
             if "arguments_template" in step:
-                lines.append(f"arguments_template = '{step['arguments_template']}'")
+                step_table.add("arguments_template", str(step["arguments_template"]))
             if "output_key" in step:
-                lines.append(f'output_key = "{step["output_key"]}"')
-            lines.append("")
-        path.write_text("\n".join(lines), encoding="utf-8")
+                step_table.add("output_key", str(step["output_key"]))
+            steps_array.append(step_table)
+        if steps:
+            skill.add("steps", steps_array)
+        doc = tomlkit.document()
+        doc.add("skill", skill)
+        path.write_text(tomlkit.dumps(doc), encoding="utf-8")
         return ToolResult(
             tool_name=self.spec.name,
             success=True,
