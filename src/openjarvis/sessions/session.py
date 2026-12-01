@@ -236,32 +236,51 @@ class SessionStore:
 
     def consolidate(self, session_id: str) -> None:
         """Consolidate old messages: summarize oldest half, keep recent half."""
-        messages = self._load_messages(session_id)
-        if len(messages) <= self._consolidation_threshold // 2:
+        rows = self._conn.execute(
+            "SELECT id, role, content, timestamp "
+            "FROM session_messages WHERE session_id = ? "
+            "ORDER BY timestamp ASC, id ASC",
+            (session_id,),
+        ).fetchall()
+        if len(rows) <= self._consolidation_threshold // 2:
             return
 
-        split = len(messages) // 2
-        old_messages = messages[:split]
+        split = len(rows) // 2
+        old_rows = rows[:split]
+        kept_rows = rows[split:]
+        if not old_rows:
+            return
 
-        # Create summary of old messages
         summary_parts = []
-        for msg in old_messages[:10]:  # summarize first 10 of old batch
-            summary_parts.append(f"[{msg.role}] {msg.content[:100]}")
+        for _, role, content, _ in old_rows[:10]:
+            summary_parts.append(f"[{role}] {content[:100]}")
         summary = "Session history summary:\n" + "\n".join(summary_parts)
 
-        # Delete old messages
-        oldest_ts = old_messages[-1].timestamp if old_messages else 0
-        self._conn.execute(
-            "DELETE FROM session_messages WHERE session_id = ? AND timestamp <= ?",
-            (session_id, oldest_ts),
+        old_ids = [row[0] for row in old_rows]
+        for start in range(0, len(old_ids), 500):
+            batch = old_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            self._conn.execute(
+                f"DELETE FROM session_messages WHERE id IN ({placeholders})",
+                batch,
+            )
+
+        first_old_ts = old_rows[0][3] or 0.0
+        first_kept_ts = (kept_rows[0][3] or 0.0) if kept_rows else first_old_ts
+        summary_ts = (
+            min(
+                first_old_ts,
+                first_kept_ts - max(1e-6, abs(first_kept_ts) * 1e-12),
+            )
+            if kept_rows
+            else first_old_ts
         )
-        # Insert summary as system message
         self._conn.execute(
             "INSERT INTO session_messages"
             " (session_id, role, content,"
             " channel, timestamp) "
             "VALUES (?, 'system', ?, '', ?)",
-            (session_id, summary, time.time()),
+            (session_id, summary, summary_ts),
         )
         self._conn.commit()
 
@@ -342,7 +361,7 @@ class SessionStore:
     def _load_messages(self, session_id: str) -> List[SessionMessage]:
         rows = self._conn.execute(
             "SELECT role, content, channel, timestamp, metadata "
-            "FROM session_messages WHERE session_id = ? ORDER BY timestamp",
+            "FROM session_messages WHERE session_id = ? ORDER BY timestamp ASC, id ASC",
             (session_id,),
         ).fetchall()
         return [

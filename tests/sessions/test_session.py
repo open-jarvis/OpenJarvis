@@ -105,14 +105,62 @@ class TestSessionStore:
         store.close()
 
     def test_consolidation(self, tmp_path):
-        store = self._make_store(tmp_path, consolidation_threshold=5)
-        session = store.get_or_create("user1")
-        for i in range(10):
-            store.save_message(session.session_id, "user", f"msg {i}")
-        # After saving 10 messages with threshold=5, consolidation should trigger
+        from unittest.mock import patch
+
+        now = time.time()
+        with patch("openjarvis.sessions.session.time.time", return_value=now):
+            store = self._make_store(tmp_path, consolidation_threshold=5)
+            session = store.get_or_create("user1")
+            for i in range(6):
+                store.save_message(session.session_id, "user", f"msg {i}")
+
         reloaded = store.get_or_create("user1")
-        # Messages should be fewer after consolidation
-        assert len(reloaded.messages) < 10
+        assert len(reloaded.messages) == 4
+        assert reloaded.messages[0].role == "system"
+        assert "msg 0" in reloaded.messages[0].content
+        assert "msg 2" in reloaded.messages[0].content
+        assert [m.content for m in reloaded.messages[1:]] == [
+            "msg 3",
+            "msg 4",
+            "msg 5",
+        ]
+        store.close()
+
+    def test_consolidation_places_summary_before_kept_messages_and_repeats(
+        self, tmp_path
+    ):
+        from unittest.mock import patch
+
+        base = time.time() - 100.0
+        ts = iter([base + i for i in range(30)])
+        with patch(
+            "openjarvis.sessions.session.time.time", side_effect=lambda: next(ts)
+        ):
+            store = self._make_store(tmp_path, consolidation_threshold=4)
+            session = store.get_or_create("user1")
+            for i in range(5):
+                store.save_message(session.session_id, "user", f"msg {i}")
+
+            reloaded = store.get_or_create("user1")
+            assert len(reloaded.messages) == 4
+            assert reloaded.messages[0].role == "system"
+            assert reloaded.messages[0].timestamp < reloaded.messages[1].timestamp
+            assert [m.content for m in reloaded.messages[1:]] == [
+                "msg 2",
+                "msg 3",
+                "msg 4",
+            ]
+
+            store.save_message(session.session_id, "user", "msg 5")
+            reloaded2 = store.get_or_create("user1")
+            assert len(reloaded2.messages) == 4
+            assert reloaded2.messages[0].role == "system"
+            assert reloaded2.messages[0].timestamp < reloaded2.messages[1].timestamp
+            assert [m.content for m in reloaded2.messages[1:]] == [
+                "msg 3",
+                "msg 4",
+                "msg 5",
+            ]
         store.close()
 
     def test_cross_channel_session(self, tmp_path):
