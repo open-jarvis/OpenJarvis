@@ -76,7 +76,7 @@ To avoid wasted effort, note that PRs in these categories are unlikely to be mer
 
 | Requirement | Version | Notes |
 |---|---|---|
-| Python | 3.10+ | Required |
+| Python | 3.11–3.13 | Required |
 | [uv](https://docs.astral.sh/uv/) | Latest | Package manager |
 | Node.js | 22+ | Only needed for ClaudeCodeAgent and WhatsApp channel |
 
@@ -88,12 +88,15 @@ cd OpenJarvis
 uv sync --locked --extra dev
 ```
 
-When moving a checkout or linked worktree, keep its old `.venv` aside and
-recreate the environment at the destination. Console scripts and editable
+Use `git worktree move` to move a linked worktree. If you moved it manually,
+run `git worktree repair <destination>` from the main checkout.
+
+At the destination, set the old `.venv` aside. Console scripts and editable
 installs contain absolute paths. Run `uv sync --locked` with the same extras
-and groups used by that checkout, then repeat it with `--check`. Run a
-console script from the new environment. If the profile includes the
-`desktop-native` dependency group, check the native extension with `.venv/bin/python -c "import openjarvis_rust"`.
+and groups you used before the move, then repeat that command with `--check`.
+Run `uv run --no-sync jarvis --version` to check the installed CLI without
+changing those extras. If you use the `desktop-native` dependency group,
+also run `uv run --no-sync python -c "import openjarvis_rust"`.
 
 ### Pre-commit Hooks
 
