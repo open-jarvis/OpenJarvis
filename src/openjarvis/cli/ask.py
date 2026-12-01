@@ -377,6 +377,7 @@ def _run_agent(
     capability_policy=None,
     rate_limiter=None,
     memory_files_config=None,
+    no_context: bool = False,
 ):
     """Instantiate and run an agent, returning the AgentResult."""
     # Import agents to trigger registration
@@ -534,7 +535,7 @@ def _run_agent(
     ctx = AgentContext()
 
     # Inject memory context into conversation if available
-    if config.agent.context_from_memory:
+    if not no_context and config.agent.context_from_memory:
         try:
             from openjarvis.tools.storage.context import ContextConfig, inject_context
 
@@ -723,7 +724,7 @@ def _print_profile(
 @click.option(
     "--no-context",
     is_flag=True,
-    help="Disable memory context injection.",
+    help="Skip automatic recall of indexed documents and saved facts.",
 )
 @click.option(
     "-a",
@@ -1107,6 +1108,7 @@ def ask(
                 capability_policy=sec.capability_policy,
                 rate_limiter=getattr(sec, "rate_limiter", None),
                 memory_files_config=effective_mf,
+                no_context=no_context,
             )
         except EngineContextLengthError as exc:
             # Not a reachability problem — pointing the user at server/host
