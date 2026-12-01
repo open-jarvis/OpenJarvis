@@ -249,11 +249,14 @@ class SessionStore:
             (session_id,),
         ).fetchone()[0]
         if count > self._consolidation_threshold:
-            self.consolidate(session_id)
+            self._consolidate(session_id, threshold=self._consolidation_threshold)
 
     @_db_locked
     def consolidate(self, session_id: str) -> None:
         """Consolidate old messages: summarize oldest half, keep recent half."""
+        self._consolidate(session_id, threshold=self._consolidation_threshold // 2)
+
+    def _consolidate(self, session_id: str, *, threshold: int) -> None:
         with self._conn:
             # Reserve the writer slot before reading IDs so a separate store
             # cannot consolidate the same rows between selection and deletion.
@@ -264,7 +267,7 @@ class SessionStore:
                 "ORDER BY COALESCE(timestamp, 0) ASC, id ASC",
                 (session_id,),
             ).fetchall()
-            if len(rows) <= self._consolidation_threshold // 2 or len(rows) < 2:
+            if len(rows) <= threshold or len(rows) < 2:
                 return
 
             split = len(rows) // 2

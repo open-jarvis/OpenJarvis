@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 
@@ -206,6 +208,44 @@ class TestSessionStore:
         assert summary.role == "system"
         assert [m.content for m in kept] == ["message 3", "message 4", "message 5"]
         store.close()
+
+    def test_concurrent_saves_consolidate_only_once(self, tmp_path, monkeypatch):
+        path = tmp_path / "sessions.db"
+        first = SessionStore(path, consolidation_threshold=8)
+        second = SessionStore(path, consolidation_threshold=8)
+        session = first.get_or_create("test-user")
+        for i in range(8):
+            first.save_message(session.session_id, "user", f"message {i}")
+        barrier = Barrier(2, timeout=5)
+
+        def wait_for_both(consolidate):
+            def run(session_id, *, threshold):
+                barrier.wait()
+                consolidate(session_id, threshold=threshold)
+
+            return run
+
+        for store in (first, second):
+            monkeypatch.setattr(
+                store, "_consolidate", wait_for_both(store._consolidate)
+            )
+
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = [
+                    pool.submit(store.save_message, session.session_id, "user", text)
+                    for store, text in ((first, "new first"), (second, "new second"))
+                ]
+                for result in results:
+                    result.result()
+            summary, *kept = first.get_or_create("test-user").messages
+            assert summary.role == "system"
+            kept_text = [message.content for message in kept]
+            assert kept_text[:3] == ["message 5", "message 6", "message 7"]
+            assert set(kept_text[3:]) == {"new first", "new second"}
+        finally:
+            first.close()
+            second.close()
 
     def test_cross_channel_session(self, tmp_path):
         store = self._make_store(tmp_path)
