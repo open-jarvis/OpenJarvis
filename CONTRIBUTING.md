@@ -85,8 +85,15 @@ To avoid wasted effort, note that PRs in these categories are unlikely to be mer
 ```bash
 git clone https://github.com/open-jarvis/OpenJarvis.git
 cd OpenJarvis
-uv sync --extra dev
+uv sync --locked --extra dev
 ```
+
+When moving a checkout or linked worktree, keep its old `.venv` aside and
+recreate the environment at the destination. Console scripts and editable
+installs contain absolute paths. Run `uv sync --locked` with the same extras
+and groups used by that checkout, then repeat it with `--check`. Run a
+console script from the new environment. If the profile includes the
+`desktop-native` dependency group, check the native extension with `.venv/bin/python -c "import openjarvis_rust"`.
 
 ### Pre-commit Hooks
 
