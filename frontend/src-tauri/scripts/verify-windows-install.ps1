@@ -9,7 +9,8 @@
   installed app would leave them. The update installer must stop them, finish
   without requiring a reboot, and leave every runtime file identical to the
   expected stage. Build V2 from a stage whose Ollama binaries differ from V1
-  so that the replacement of locked files is observable.
+  so that the replacement of locked files is observable. Use a new install
+  folder and a new sibling folder for the similarly named stand-in processes.
 
   The install folder should contain a space, an apostrophe and brackets (the
   default does). An Ollama stand-in also runs from a "wildcard twin" folder,
@@ -45,6 +46,8 @@ $Sidecar = (Get-Item -LiteralPath $Sidecar).FullName
 $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
 $twinDir = Join-Path (Split-Path -Parent $InstallDir) ((Split-Path -Leaf $InstallDir) -replace '[\[\]]', '')
 if ($twinDir -eq $InstallDir) { $twinDir += ' twin' }
+if (Test-Path -LiteralPath $InstallDir) { throw "Smoke-test install directory already exists: $InstallDir" }
+if (Test-Path -LiteralPath $twinDir) { throw "Smoke-test twin directory already exists: $twinDir" }
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 function Step($message) { Write-Host "==> [$Format] $message" }
@@ -151,8 +154,8 @@ function Assert-RuntimeMatchesStage {
 
 function Start-StandIn($path) {
   # A copy of PING.EXE that keeps running (and keeps its file locked).
-  New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
-  Copy-Item -LiteralPath "$env:SystemRoot\System32\PING.EXE" -Destination $path -Force
+  [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path)) | Out-Null
+  [IO.File]::Copy("$env:SystemRoot\System32\PING.EXE", $path)
   Start-Literal $path '-n 900 127.0.0.1'
 }
 
@@ -180,19 +183,27 @@ function Assert-TwinsRunning {
 
 $script:RunnerStandIn = Join-Path $InstallDir 'lib\ollama\openjarvis-runner-standin.exe'
 
-if (Test-Path -LiteralPath (Join-Path $InstallDir 'ollama.exe')) { throw "$InstallDir already has an installation" }
 # Both installers resume a previous install location from this key, and the
 # MSI's AppSearch overrides INSTALLDIR with it, so require a clean machine.
 if (Test-Path -LiteralPath 'HKCU:\Software\openjarvis\OpenJarvis') {
   throw 'HKCU\Software\openjarvis\OpenJarvis exists; run on a machine without OpenJarvis install state'
 }
 
-$script:Twins = @(
-  Start-StandIn (Join-Path $twinDir 'ollama.exe')
-  Start-StandIn (Join-Path $twinDir 'lib\ollama\runner.exe')
-)
+# A rename claims the sibling only if it is still absent. This keeps cleanup
+# from removing another directory if it appeared since the checks above.
+$reservation = Join-Path (Split-Path -Parent $twinDir) ('.oj-install-test-' + [Guid]::NewGuid())
+[IO.Directory]::CreateDirectory($reservation) | Out-Null
+try {
+  [IO.Directory]::Move($reservation, $twinDir)
+} finally {
+  if ([IO.Directory]::Exists($reservation)) { [IO.Directory]::Delete($reservation) }
+}
+
+$script:Twins = @()
 $holders = @()
 try {
+  $script:Twins += Start-StandIn (Join-Path $twinDir 'ollama.exe')
+  $script:Twins += Start-StandIn (Join-Path $twinDir 'lib\ollama\runner.exe')
   Step "an unrelated Ollama runs from the wildcard twin $twinDir"
   Install-Fresh $V1
   Assert-RuntimePresent
