@@ -63,7 +63,8 @@ jarvis ask "What is the capital of France?"
 | `--max-tokens N`              | int     | `1024`     | Maximum tokens to generate                             |
 | `--json`                      | flag    | off        | Output raw JSON result instead of plain text           |
 | `--no-stream`                 | flag    | off        | Disable streaming (synchronous mode)                   |
-| `--no-context`                | flag    | off        | Disable memory context injection                       |
+| `--no-context`                | flag    | off        | Disable memory context injection (direct and agent mode) |
+| `-y`, `--yes` | flag | off | Auto-approve tools needing confirmation (agent mode); else ask on a TTY, deny if none |
 | `-a`, `--agent AGENT`         | string  | config (`simple`) | Agent to use; `""` selects direct mode            |
 | `--tools TOOLS`               | string  | none       | Comma-separated tool names to enable                   |
 | `-i`, `--image PATH`          | path    | none       | Image file for a vision model (e.g. `gemma3:4b`); repeatable |
@@ -110,6 +111,9 @@ jarvis ask --json "Hello"
 
 # Disable memory context injection
 jarvis ask --no-context "Tell me about Python"
+
+# Auto-approve tools that require confirmation (agent mode)
+jarvis ask --agent orchestrator --tools shell_exec --yes "List the files here"
 
 # Set maximum token generation
 jarvis ask --max-tokens 2048 "Write a detailed essay about AI"
