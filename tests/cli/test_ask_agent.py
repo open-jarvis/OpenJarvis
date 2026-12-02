@@ -130,6 +130,7 @@ def agent_setup():
         ),
         patch.object(_ask_mod, "register_builtin_models"),
         patch.object(_ask_mod, "merge_discovered_models"),
+        patch.object(_ask_mod, "_make_confirm_callback", return_value=lambda prompt: True),
     ):
         yield _EngineSetup(engine=engine, config=config)
 
@@ -576,3 +577,19 @@ def test_ask_resolves_mcp_servers_file_against_config_dir(tmp_path, monkeypatch)
         )
 
     assert seen["config_dir"] == tmp_path
+
+
+def test_confirm_callback_denies_without_tty_or_yes(monkeypatch):
+    """Without --yes and without a TTY, confirmation-required tools are denied."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    callback = _ask_mod._make_confirm_callback(False)
+
+    assert callback("Run dangerous tool?") is False
+
+
+def test_confirm_callback_approves_when_yes():
+    """With yes=True, confirmation-required tools are approved."""
+    callback = _ask_mod._make_confirm_callback(True)
+
+    assert callback("Run dangerous tool?") is True
