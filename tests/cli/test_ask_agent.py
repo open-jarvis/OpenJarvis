@@ -593,3 +593,23 @@ def test_confirm_callback_approves_when_yes():
     callback = _ask_mod._make_confirm_callback(True)
 
     assert callback("Run dangerous tool?") is True
+
+
+def test_yes_flag_is_forwarded_to_run_agent(runner, mock_setup):
+    """``jarvis ask --yes`` in agent mode passes yes=True to _run_agent."""
+    fake_result = AgentResult(content="ok", turns=1)
+    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
+        result = runner.invoke(cli, ["ask", "--agent", "simple", "--yes", "Hello"])
+
+    assert result.exit_code == 0
+    assert run_agent.call_args.kwargs["yes"] is True
+
+
+def test_yes_flag_defaults_to_false_in_run_agent(runner, mock_setup):
+    """Without --yes, _run_agent receives yes=False."""
+    fake_result = AgentResult(content="ok", turns=1)
+    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
+        result = runner.invoke(cli, ["ask", "--agent", "simple", "Hello"])
+
+    assert result.exit_code == 0
+    assert run_agent.call_args.kwargs["yes"] is False

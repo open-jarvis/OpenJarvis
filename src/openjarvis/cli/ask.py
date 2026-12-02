@@ -738,6 +738,13 @@ def _print_profile(
     help="Disable memory context injection.",
 )
 @click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Auto-approve tools that require confirmation in agent mode.",
+)
+@click.option(
     "-a",
     "--agent",
     "agent_name",
@@ -822,6 +829,7 @@ def ask(
     output_json: bool,
     no_stream: bool,
     no_context: bool,
+    yes: bool,
     agent_name: str | None,
     tool_names: str | None,
     enable_profile: bool,
@@ -1119,6 +1127,7 @@ def ask(
                 capability_policy=sec.capability_policy,
                 rate_limiter=getattr(sec, "rate_limiter", None),
                 memory_files_config=effective_mf,
+                yes=yes,
             )
         except EngineContextLengthError as exc:
             # Not a reachability problem — pointing the user at server/host
