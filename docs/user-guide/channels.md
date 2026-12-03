@@ -589,6 +589,59 @@ if not ok:
     print("Send failed -- check that the bridge is connected")
 ```
 
+### Voice Notes (opt-in)
+
+Voice notes are **off by default**. The bridge only ever downloads one if you give the channel three things: a directory for temporary files, an *approver* and a *transcriber*.
+
+```python title="whatsapp_voice.py"
+from pathlib import Path
+
+from openjarvis.channels.whatsapp_baileys import WhatsAppBaileysChannel
+from openjarvis.speech.faster_whisper import FasterWhisperBackend
+
+ALLOWED = {"15551234567"}  # phone numbers you trust
+stt = FasterWhisperBackend(model_size="small", device="cpu", compute_type="int8")
+
+
+def approve(jid: str, sender: str) -> bool:
+    # Called BEFORE anything is downloaded. Direct chats only, known senders only.
+    return jid == sender and sender.split("@")[0] in ALLOWED
+
+
+def transcribe(path: Path) -> str:
+    return stt.transcribe(path.read_bytes(), format="ogg").text
+
+
+channel = WhatsAppBaileysChannel(
+    audio_dir="/home/user/.openjarvis/audio_tmp",
+    audio_approver=approve,
+    audio_transcriber=transcribe,
+)
+channel.on_message(lambda msg: print(msg.content, msg.metadata))  # metadata["voice"] is True
+channel.connect()
+```
+
+How it works:
+
+1. The bridge reports a voice note as an `audio_offer` (sender, chat, duration) and downloads nothing.
+2. `audio_approver(jid, sender)` decides. Only on `True` does Python send `download_audio` back.
+3. The bridge downloads the file and reports `audio`. The file is written as `<uuid>.ogg` (mode `0600`) into `audio_dir` (mode `0700`).
+4. A single worker thread calls `audio_transcriber(path)`, **deletes the file** (also if the transcriber raises) and delivers the text to the `on_message` handlers as a normal message with `metadata={"voice": True, "seconds": ...}`.
+
+Safety properties of the bridge side (`WA_AUDIO_DIR` is only set when voice notes are enabled):
+
+- Only **direct chats**, only recorded voice notes (`ptt`): forwarded and view-once audio are ignored.
+- The download goes to Baileys' default media host using the validated `directPath` and never uses the `url` carried in the message, so a sender cannot point the bridge at another host.
+- Limits: 180 s, 1.5 MB (counted while streaming, not only from the message metadata), 30 s timeout, at most 2 parallel downloads, and a bounded list of pending offers that expire after 2 minutes.
+- File names are random UUIDs, never derived from sender input, and the channel only touches `<uuid>.ogg` files directly inside `audio_dir`.
+- Leftover files in `audio_dir` are removed on `connect()`.
+
+!!! note "Duration check"
+    The limits above use sender-supplied metadata for an early reject and the real byte count for the hard limit. If you transcribe long audio on a small machine, also check the actual duration inside your transcriber (for example with PyAV) before decoding.
+
+!!! warning "Treat transcripts as untrusted input"
+    A transcript is text spoken by whoever recorded the audio. If you pass it to an agent with tools, apply the same care as for any message from an untrusted source.
+
 ### Disconnecting
 
 ```python title="whatsapp_disconnect.py"
@@ -604,6 +657,9 @@ channel.disconnect()
 | `assistant_name`           | `str`      | `"Jarvis"`  | Display name for the assistant                         |
 | `assistant_has_own_number` | `bool`     | `False`     | Whether the assistant has a dedicated WhatsApp number  |
 | `bus`                      | `EventBus` | `None`      | Event bus for publishing channel events                |
+| `audio_dir`                | `str`      | `""`        | Temp directory for voice notes (disabled when empty)   |
+| `audio_approver`           | `callable` | `None`      | `(jid, sender) -> bool`, called before any download    |
+| `audio_transcriber`        | `callable` | `None`      | `(Path) -> str`, speech-to-text for a downloaded file  |
 
 ### Bridge Events
 
@@ -614,6 +670,9 @@ The Node.js bridge communicates with Python via JSON lines on stdio. Python inte
 | `status`          | Updates `ChannelStatus` (`connected` / `disconnected`)      |
 | `qr`              | Logs "QR code received -- scan to authenticate"             |
 | `message`         | Dispatches to all registered `on_message` handlers          |
+| `audio_offer`     | Asks `audio_approver`; on approval sends `download_audio`   |
+| `audio`           | Validates the file, transcribes it, dispatches the text     |
+| `audio_error`     | Logs a short error code (does not change the status)        |
 | `error`           | Logs the error and sets status to `ChannelStatus.ERROR`     |
 
 ### Event Bus Integration
