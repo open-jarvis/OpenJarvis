@@ -22,7 +22,12 @@ def file_tool_kwargs(name: str, config: Any = None) -> dict[str, List[str]]:
     """Bind native file tools to the caller's config when one was supplied."""
     if name not in {"file_read", "file_write"} or config is None:
         return {}
-    return {"allowed_dirs": validate_allowed_dirs(config.security.allowed_dirs)}
+    kwargs = {"allowed_dirs": validate_allowed_dirs(config.security.allowed_dirs)}
+    if name == "file_read":
+        kwargs["read_only_dirs"] = validate_allowed_dirs(
+            getattr(config.security, "read_only_dirs", [])
+        )
+    return kwargs
 
 
 def resolve_allowed_dirs(allowed_dirs: Optional[List[str]]) -> List[str]:

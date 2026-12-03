@@ -140,3 +140,24 @@ class TestPropagate:
         result = propagate_taint(input_taint, "Key: sk-abc123def456ghi789jkl012mno")
         assert result.has(TaintLabel.EXTERNAL)
         assert result.has(TaintLabel.SECRET)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ggml_backend_cuda_buffer_type_alloc_buffer: allocating 4294967296 bytes failed",
+        "failed to allocate buffer of size 8589934592",
+        "created_at=1796330967",
+        "PS4 firmware 14.04, IP 192.168.1.184",
+    ],
+)
+def test_bare_numbers_are_not_phone_numbers(text):
+    assert not auto_detect_taint(text).has(TaintLabel.PII)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["call 555-123-4567", "(555) 123-4567", "+1 555.123.4567", "555 123 4567"],
+)
+def test_written_phone_numbers_are_pii(text):
+    assert auto_detect_taint(text).has(TaintLabel.PII)

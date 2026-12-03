@@ -1466,6 +1466,9 @@ class SecurityConfig:
     profile: str = ""
     # Directories file_read/file_write may touch; empty means unrestricted.
     allowed_dirs: List[str] = field(default_factory=list)
+    # Extra directories file_read may read (never file_write). Only used when
+    # allowed_dirs restricts access; an unrestricted policy reads anywhere.
+    read_only_dirs: List[str] = field(default_factory=list)
     vault_key_path: str = field(
         default_factory=lambda: str(get_config_dir() / ".vault_key")
     )

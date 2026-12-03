@@ -125,7 +125,8 @@ def test_retrieval_caps_dedupes_and_shortens() -> None:
 
     assert out.metadata["num_results"] == MAX_TOP_K
     assert out.content.count("contenu en double") == 1
-    assert "C:/a/" not in out.content and "copie.md" in out.content
+    # Full path kept so the model can open the document with file_read.
+    assert "[Source: C:/a/copie.md]" in out.content
     assert "x" * (MAX_RESULT_CHARS + 1) not in out.content
 
 

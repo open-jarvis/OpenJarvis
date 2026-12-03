@@ -63,7 +63,14 @@ _PII_PATTERNS = [
     re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),  # SSN
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b"),  # email
     re.compile(r"\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b"),  # credit card
-    re.compile(r"\b\+?1?\s*\(?[2-9]\d{2}\)?\s*[-.\s]?\d{3}\s*[-.\s]?\d{4}\b"),  # phone
+    # Phone: the groups must be written apart ("555-123-4567", "(555) 123 4567",
+    # "+1 555.123.4567"). A bare run of digits is not a phone number: byte
+    # counts and timestamps in pasted logs ("allocating 4294967296 bytes")
+    # used to taint the whole conversation and block web_search for good.
+    re.compile(
+        r"(?<![\w.])(?:\+?1[\s.-]?)?(?:\([2-9]\d{2}\)\s?|[2-9]\d{2}[\s.-])"
+        r"\d{3}[\s.-]\d{4}\b"
+    ),
 ]
 
 _SECRET_PATTERNS = [

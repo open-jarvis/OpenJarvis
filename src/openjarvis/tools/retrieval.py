@@ -39,8 +39,9 @@ def _compact(results: List[Any], top_k: int) -> List[Any]:
         content = r.content or ""
         if len(content) > MAX_RESULT_CHARS:
             content = content[:MAX_RESULT_CHARS].rstrip() + " [...]"
-        source = PurePath(r.source).name if r.source else r.source
-        kept.append(dataclasses.replace(r, content=content, source=source))
+        # Keep the full source path: the model passes it to file_read to open
+        # the whole document. With only the file name it guessed folders.
+        kept.append(dataclasses.replace(r, content=content))
         if len(kept) >= top_k:
             break
     return kept
@@ -68,8 +69,9 @@ class RetrievalTool(BaseTool):
             description=(
                 "Search the knowledge base (indexed documents and past"
                 " conversations) for relevant information. Returns short"
-                " excerpts with their source file. One well-phrased search"
-                " is usually enough."
+                " excerpts with the full path of their source file. One"
+                " well-phrased search is usually enough; to read a whole"
+                " document, pass that exact path to file_read."
             ),
             parameters={
                 "type": "object",

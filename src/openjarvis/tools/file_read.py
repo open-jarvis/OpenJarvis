@@ -7,7 +7,7 @@ from typing import Any, List, Optional
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
-from openjarvis.tools._paths import resolve_allowed_dirs
+from openjarvis.tools._paths import resolve_allowed_dirs, validate_allowed_dirs
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 # Maximum file size to read (1 MB)
@@ -23,9 +23,24 @@ class FileReadTool(BaseTool):
     def __init__(
         self,
         allowed_dirs: Optional[List[str]] = None,
+        read_only_dirs: Optional[List[str]] = None,
     ) -> None:
         self._allowed_dirs = [
             Path(d).expanduser().resolve() for d in resolve_allowed_dirs(allowed_dirs)
+        ]
+        if read_only_dirs is None:
+            # Like allowed_dirs: an explicit policy from the caller is complete,
+            # otherwise both come from the [security] config.
+            read_only_dirs = []
+            if allowed_dirs is None:
+                from openjarvis.core.config import load_config
+
+                read_only_dirs = getattr(load_config().security, "read_only_dirs", [])
+        # Readable on top of allowed_dirs. Relative paths still resolve inside
+        # the first allowed dir, the working folder file_write also uses.
+        self._read_only_dirs = [
+            Path(d).expanduser().resolve()
+            for d in validate_allowed_dirs(read_only_dirs)
         ]
 
     @property
@@ -56,7 +71,8 @@ class FileReadTool(BaseTool):
             return True
         resolved = path.resolve()
         return any(
-            resolved == d or resolved.is_relative_to(d) for d in self._allowed_dirs
+            resolved == d or resolved.is_relative_to(d)
+            for d in [*self._allowed_dirs, *self._read_only_dirs]
         )
 
     def execute(self, **params: Any) -> ToolResult:

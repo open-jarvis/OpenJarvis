@@ -115,3 +115,31 @@ class TestFileReadTool:
         tool = FileReadTool()
         result = tool.execute(path=str(f))
         assert result.success is True
+
+
+def test_read_only_dirs_can_be_read(tmp_path):
+    work = tmp_path / "work"
+    archive = tmp_path / "archive"
+    other = tmp_path / "other"
+    for d in (work, archive, other):
+        d.mkdir()
+    (archive / "conv.md").write_text("souvenir", encoding="utf-8")
+    (other / "x.md").write_text("non", encoding="utf-8")
+    tool = FileReadTool(allowed_dirs=[str(work)], read_only_dirs=[str(archive)])
+
+    assert tool.execute(path=str(archive / "conv.md")).content == "souvenir"
+    assert not tool.execute(path=str(other / "x.md")).success
+
+
+def test_file_tool_kwargs_gives_read_only_dirs_to_file_read_only(tmp_path):
+    from types import SimpleNamespace
+
+    from openjarvis.tools._paths import file_tool_kwargs
+
+    cfg = SimpleNamespace(
+        security=SimpleNamespace(
+            allowed_dirs=[str(tmp_path / "w")], read_only_dirs=[str(tmp_path / "r")]
+        )
+    )
+    assert file_tool_kwargs("file_read", cfg)["read_only_dirs"] == [str(tmp_path / "r")]
+    assert "read_only_dirs" not in file_tool_kwargs("file_write", cfg)
