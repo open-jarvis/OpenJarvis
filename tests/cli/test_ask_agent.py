@@ -617,42 +617,65 @@ def test_yes_flag_defaults_to_false_in_run_agent(runner, mock_setup):
     assert run_agent.call_args.kwargs["yes"] is False
 
 
-def _run_confirming_agent_with_memory(agent_setup, **kwargs):
-    """Run _run_agent with memory context on; return the inject_context mock."""
-    from openjarvis.core.events import EventBus
+@pytest.mark.parametrize(
+    ("extra_args", "expect_context"),
+    [
+        pytest.param([], True, id="recall"),
+        pytest.param(["--no-context"], False, id="skip"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("agent_args", "uses_persona"),
+    [
+        pytest.param([], True, id="default-agent"),
+        pytest.param(["--agent", "simple"], True, id="explicit-agent"),
+        pytest.param(["--agent", ""], False, id="direct"),
+    ],
+)
+def test_ask_respects_no_context(
+    tmp_path, extra_args, expect_context, agent_args, uses_persona
+):
+    """Check automatic recall and persona context in the actual model prompt."""
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.memory.store import Fact
+    from openjarvis.tools.storage._stubs import RetrievalResult
 
-    agent_setup.config.agent.context_from_memory = True
+    cfg = JarvisConfig()
+    cfg.traces.enabled = False
+    cfg.agent.default_agent = "simple"
+    cfg.agent.context_from_memory = True
+    cfg.memory_files.soul_path = str(tmp_path / "SOUL.md")
+    cfg.memory_files.memory_path = str(tmp_path / "MEMORY.md")
+    cfg.memory_files.user_path = str(tmp_path / "USER.md")
+    (tmp_path / "MEMORY.md").write_text("PERSONA_SENTINEL", encoding="utf-8")
+
+    backend = MagicMock()
+    backend.retrieve.return_value = [
+        RetrievalResult(content="INDEXED_DOCUMENT_SENTINEL", score=1.0)
+    ]
+    facts = [Fact(text="SAVED_FACT_SENTINEL", trust="trusted")]
+
+    engine = _mock_engine()
+    _register_agents()
+    _register_tools()
     with (
-        patch.object(_ask_mod, "_get_memory_backend", return_value=MagicMock()),
-        patch.object(_ask_mod, "_get_memory_facts", return_value=[]),
-        patch(
-            "openjarvis.tools.storage.context.inject_context", return_value=[]
-        ) as inject,
+        patch.object(_ask_mod, "load_config", return_value=cfg),
+        patch.object(_ask_mod, "get_engine", return_value=("mock", engine)),
+        patch.object(_ask_mod, "discover_engines", return_value=[("mock", engine)]),
+        patch.object(
+            _ask_mod, "discover_models", return_value={"mock": ["test-model"]}
+        ),
+        patch.object(_ask_mod, "register_builtin_models"),
+        patch.object(_ask_mod, "merge_discovered_models"),
+        patch.object(_ask_mod, "_get_memory_backend", return_value=backend),
+        patch.object(_ask_mod, "_get_memory_facts", return_value=facts),
     ):
-        _ask_mod._run_agent(
-            "confirming_agent",
-            "hi",
-            agent_setup.engine,
-            "test-model",
-            ["dangerous"],
-            agent_setup.config,
-            EventBus(),
-            0.1,
-            32,
-            **kwargs,
-        )
-    return inject
+        result = CliRunner().invoke(cli, ["ask", *agent_args, *extra_args, "Hello"])
 
-
-def test_run_agent_skips_memory_injection_when_no_context(agent_setup):
-    """no_context=True suppresses memory injection despite context_from_memory."""
-    inject = _run_confirming_agent_with_memory(agent_setup, no_context=True)
-
-    inject.assert_not_called()
-
-
-def test_run_agent_injects_memory_when_context_allowed(agent_setup):
-    """no_context=False with context_from_memory true still injects memory context."""
-    inject = _run_confirming_agent_with_memory(agent_setup, no_context=False)
-
-    inject.assert_called_once()
+    assert result.exit_code == 0, result.output
+    messages = engine.generate.call_args.args[0]
+    sent = "\n".join(str(m.content) for m in messages)
+    assert ("INDEXED_DOCUMENT_SENTINEL" in sent) is expect_context
+    assert ("SAVED_FACT_SENTINEL" in sent) is expect_context
+    assert ("PERSONA_SENTINEL" in sent) is uses_persona
+    assert backend.retrieve.called is expect_context

@@ -386,9 +386,9 @@ def _run_agent(
     capability_policy=None,
     rate_limiter=None,
     memory_files_config=None,
+    no_context: bool = False,
     *,
     yes: bool = False,
-    no_context: bool = False,
 ):
     """Instantiate and run an agent, returning the AgentResult."""
     # Import agents to trigger registration
@@ -736,7 +736,7 @@ def _print_profile(
 @click.option(
     "--no-context",
     is_flag=True,
-    help="Disable memory context injection.",
+    help="Skip automatic recall of indexed documents and saved facts.",
 )
 @click.option(
     "--yes",
@@ -1128,8 +1128,8 @@ def ask(
                 capability_policy=sec.capability_policy,
                 rate_limiter=getattr(sec, "rate_limiter", None),
                 memory_files_config=effective_mf,
-                yes=yes,
                 no_context=no_context,
+                yes=yes,
             )
         except EngineContextLengthError as exc:
             # Not a reachability problem — pointing the user at server/host

@@ -63,8 +63,8 @@ jarvis ask "What is the capital of France?"
 | `--max-tokens N`              | int     | `1024`     | Maximum tokens to generate                             |
 | `--json`                      | flag    | off        | Output raw JSON result instead of plain text           |
 | `--no-stream`                 | flag    | off        | Disable streaming (synchronous mode)                   |
-| `--no-context`                | flag    | off        | Disable memory context injection (direct and agent mode) |
-| `-y`, `--yes` | flag | off | Auto-approve tools needing confirmation (agent mode); else ask on a TTY, deny if none |
+| `--no-context`                | flag    | off        | Skip automatic recall of indexed documents and saved facts |
+| `-y`, `--yes`                 | flag    | off        | Auto-approve tools needing confirmation (agent mode); else ask on a TTY, deny if none |
 | `-a`, `--agent AGENT`         | string  | config (`simple`) | Agent to use; `""` selects direct mode            |
 | `--tools TOOLS`               | string  | none       | Comma-separated tool names to enable                   |
 | `-i`, `--image PATH`          | path    | none       | Image file for a vision model (e.g. `gemma3:4b`); repeatable |
@@ -73,6 +73,9 @@ jarvis ask "What is the capital of France?"
 ### Direct Mode vs Agent Mode
 
 **Agent mode** is the default for text queries. When `--agent` is omitted, the CLI uses `agent.default_agent` from configuration, which defaults to `simple`. `SimpleAgent` makes a single inference call without a tool loop, while applying the configured system prompt and persona files (`SOUL.md`, `MEMORY.md`, and `USER.md`).
+
+`--no-context` skips automatic recall in both agent and direct mode. In agent
+mode, the configured system prompt, persona files, and enabled tools still apply.
 
 ```bash
 jarvis ask "Explain quantum computing"
