@@ -365,7 +365,7 @@ def _build_tools(
 
 
 def _make_confirm_callback(yes: bool):
-    """Return a tool-confirmation callback: approve if ``yes``, prompt on a TTY, else deny."""
+    """Return a confirm callback: approve if ``yes``, ask on a TTY, else deny."""
     if yes:
         return lambda prompt: True
     if sys.stdin.isatty():

@@ -130,7 +130,9 @@ def agent_setup():
         ),
         patch.object(_ask_mod, "register_builtin_models"),
         patch.object(_ask_mod, "merge_discovered_models"),
-        patch.object(_ask_mod, "_make_confirm_callback", return_value=lambda prompt: True),
+        patch.object(
+            _ask_mod, "_make_confirm_callback", return_value=lambda prompt: True
+        ),
     ):
         yield _EngineSetup(engine=engine, config=config)
 
@@ -616,14 +618,16 @@ def test_yes_flag_defaults_to_false_in_run_agent(runner, mock_setup):
 
 
 def _run_confirming_agent_with_memory(agent_setup, **kwargs):
-    """Run _run_agent with memory context enabled; return the patched inject_context mock."""
+    """Run _run_agent with memory context on; return the inject_context mock."""
     from openjarvis.core.events import EventBus
 
     agent_setup.config.agent.context_from_memory = True
     with (
         patch.object(_ask_mod, "_get_memory_backend", return_value=MagicMock()),
         patch.object(_ask_mod, "_get_memory_facts", return_value=[]),
-        patch("openjarvis.tools.storage.context.inject_context", return_value=[]) as inject,
+        patch(
+            "openjarvis.tools.storage.context.inject_context", return_value=[]
+        ) as inject,
     ):
         _ask_mod._run_agent(
             "confirming_agent",
@@ -641,7 +645,7 @@ def _run_confirming_agent_with_memory(agent_setup, **kwargs):
 
 
 def test_run_agent_skips_memory_injection_when_no_context(agent_setup):
-    """no_context=True suppresses memory injection even if context_from_memory is true."""
+    """no_context=True suppresses memory injection despite context_from_memory."""
     inject = _run_confirming_agent_with_memory(agent_setup, no_context=True)
 
     inject.assert_not_called()
