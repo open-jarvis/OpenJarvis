@@ -7,6 +7,7 @@ import logging
 import threading
 import uuid
 import weakref
+from collections.abc import Iterator
 from dataclasses import replace
 from typing import Any
 
@@ -428,6 +429,47 @@ def _remember_exchange(
     )
 
 
+def _ollama_model_host(engine: Any, *, model_name: str | None = None) -> str | None:
+    """Resolve the configured Ollama host, respecting known ownership on delete."""
+    from openjarvis.engine.multi import MultiEngine
+    from openjarvis.security.guardrails import GuardrailsEngine
+    from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+    visited: set[int] = set()
+
+    def _walk(current: Any) -> Iterator[str]:
+        if current is None or id(current) in visited:
+            return
+        visited.add(id(current))
+
+        if isinstance(current, InstrumentedEngine):
+            yield from _walk(current._inner)
+        elif isinstance(current, GuardrailsEngine):
+            yield from _walk(current._engine)
+        elif isinstance(current, MultiEngine):
+            if model_name is not None:
+                # Use the same ownership as inference without refreshing
+                # other engines on the async model-management route.
+                owner = current._model_map.get(model_name)
+                if owner is not None:
+                    yield from _walk(owner)
+                    return
+            for _, sub_engine in current._engines:
+                yield from _walk(sub_engine)
+        elif getattr(current, "engine_id", "") == "ollama":
+            host = getattr(current, "_host", None)
+            if isinstance(host, str) and host.strip():
+                yield host
+
+    hosts = _walk(engine)
+    host = next(hosts, None)
+    # Pulls still use the first configured Ollama. A delete without a
+    # cached owner must never guess between distinct Ollama hosts.
+    if model_name is not None and any(other != host for other in hosts):
+        return None
+    return host
+
+
 def _engine_key_for_model(engine: Any, model: str) -> str | None:
     """Resolve the engine that advertised *model* through wrapper layers."""
     from openjarvis.engine.multi import MultiEngine
@@ -449,11 +491,69 @@ def _engine_key_for_model(engine: Any, model: str) -> str | None:
     return None
 
 
+def _local_engine_advertises(
+    engine: Any, model: str, *, known_models: set[str] | None = None
+) -> bool:
+    """Whether a non-cloud engine behind *engine* lists *model* verbatim.
+
+    Local OpenAI-compatible servers such as LM Studio advertise
+    ``publisher/model`` IDs (e.g. ``qwen/qwen3-4b-2507``) that look like
+    OpenRouter IDs to :func:`~openjarvis.server.cloud_router.is_cloud_model`.
+    When a local engine lists the exact ID, it owns the model.
+    """
+    from openjarvis.engine.multi import MultiEngine
+    from openjarvis.security.guardrails import GuardrailsEngine
+    from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+    current = engine
+    mapped_owner = False
+    while True:
+        if isinstance(current, InstrumentedEngine):
+            current = current._inner
+        elif isinstance(current, GuardrailsEngine):
+            current = current._engine
+        elif isinstance(current, MultiEngine):
+            key = current.engine_key_for(model)
+            current = next((eng for k, eng in current._engines if k == key), None)
+            if current is None:
+                return False
+            mapped_owner = True
+        else:
+            break
+    if getattr(current, "is_cloud", False) is True:
+        return False
+    if mapped_owner:
+        return True
+    if known_models is not None:
+        return model in known_models
+    try:
+        return model in current.list_models()
+    except Exception:
+        logging.getLogger("openjarvis.server").debug(
+            "Local model discovery failed; keeping ambiguous provider IDs local"
+        )
+        return "/" in model
+
+
 def _uses_direct_cloud_router(engine: Any, model: str) -> bool:
     """Whether *model* should bypass the configured engine for direct cloud."""
-    from openjarvis.server.cloud_router import is_cloud_model
+    from openjarvis.server.cloud_router import get_provider, is_cloud_model
 
-    return is_cloud_model(model) and _engine_key_for_model(engine, model) != "litellm"
+    if not is_cloud_model(model):
+        return False
+    engine_key = _engine_key_for_model(engine, model)
+    if engine_key == "litellm":
+        return False
+    if engine_key == "nim":
+        # Bare org/model IDs belong to the configured NIM backend. Explicit
+        # cloud-provider namespaces and native cloud IDs retain their route.
+        # Do not make a blocking model-list HTTP request on every chat turn.
+        provider = get_provider(model)
+        return "/" not in model or model.startswith(f"{provider}/")
+    provider = get_provider(model)
+    if model.startswith(f"{provider}/"):
+        return True
+    return not _local_engine_advertises(engine, model)
 
 
 def _handle_direct(
@@ -761,6 +861,14 @@ async def _handle_agent_stream(
         finish_data["usage"] = response.usage.model_dump()
         if complexity_info is not None:
             finish_data["complexity"] = complexity_info.model_dump()
+        # ``_handle_agent`` already decided whether THIS run produced audio.
+        # Streaming used to drop that, leaving clients no way to tell a digest
+        # reply from any other, so the desktop UI asked /api/digest instead --
+        # a global question that says a digest exists, not that this answer is
+        # one. Carry the per-response answer here, like usage and complexity.
+        audio_meta = response.choices[0].message.audio if response.choices else None
+        if audio_meta is not None:
+            finish_data["audio"] = audio_meta.model_dump()
         yield f"data: {_json.dumps(finish_data)}\n\n"
 
         _record_completed_exchange(
@@ -805,7 +913,7 @@ async def _handle_stream_tools(
     messages = _to_messages(req.messages)
     messages = _ensure_identity_prompt(messages, app_config)
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-    use_cloud = _uses_direct_cloud_router(engine, model)
+    use_cloud = await asyncio.to_thread(_uses_direct_cloud_router, engine, model)
     telemetry_engine = (
         "cloud" if use_cloud else (_engine_key_for_model(engine, model) or "ollama")
     )
@@ -944,7 +1052,7 @@ async def _handle_stream(
 
     # Route directly to the right backend — bypasses engine routing entirely
     # so broken MultiEngine state can never misdirect requests.
-    use_cloud = _uses_direct_cloud_router(engine, model)
+    use_cloud = await asyncio.to_thread(_uses_direct_cloud_router, engine, model)
     telemetry_engine = (
         "cloud" if use_cloud else (_engine_key_for_model(engine, model) or "ollama")
     )
@@ -1115,14 +1223,17 @@ async def list_models(request: Request) -> ModelListResponse:
 
     # Prefer engine.list_models() so mock engines work in tests.
     # Filter out direct-cloud model IDs that may appear via MultiEngine, but
-    # retain provider-qualified IDs owned by the configured LiteLLM engine.
+    # retain provider-qualified IDs owned by configured engines like LiteLLM or NIM.
     # Fall back to direct Ollama query only when the engine returns nothing.
     engine = request.app.state.engine
     all_ids = await asyncio.to_thread(engine.list_models)
+    known_models = set(all_ids)
     model_ids = [
         m
         for m in all_ids
-        if not is_cloud_model(m) or _engine_key_for_model(engine, m) == "litellm"
+        if not is_cloud_model(m)
+        or _engine_key_for_model(engine, m) in ("litellm", "nim")
+        or _local_engine_advertises(engine, m, known_models=known_models)
     ]
     if not model_ids:
         model_ids = await list_local_models()
@@ -1132,13 +1243,21 @@ async def list_models(request: Request) -> ModelListResponse:
     # the UI auto-select nomic-embed-text and fail every generation with 400.
     model_ids = [m for m in model_ids if not is_embed_only_model(m)]
 
+    # Put the server's configured model first. The web UI auto-selects
+    # chatModels[0] when it has no stored preference, so without this the
+    # picker lands on whatever the engine happens to list first (e.g. a 1B
+    # model) instead of [intelligence] default_model.
+    active_model = getattr(request.app.state, "model", "")
+    if active_model and active_model in model_ids:
+        model_ids = [active_model] + [m for m in model_ids if m != active_model]
+
     return ModelListResponse(
         data=[
             ModelObject(
                 id=mid,
                 owned_by=(
-                    "litellm"
-                    if _engine_key_for_model(engine, mid) == "litellm"
+                    _engine_key_for_model(engine, mid)
+                    if _engine_key_for_model(engine, mid) in ("litellm", "nim")
                     else "openjarvis"
                 ),
             )
@@ -1155,10 +1274,8 @@ async def pull_model(request: Request):
     if not model_name:
         raise HTTPException(status_code=400, detail="'model' field is required")
 
-    engine = request.app.state.engine
-    engine_name = getattr(request.app.state, "engine_name", "")
-    # Only Ollama supports pulling
-    if engine_name != "ollama" and getattr(engine, "engine_id", "") != "ollama":
+    host = _ollama_model_host(request.app.state.engine)
+    if host is None:
         raise HTTPException(
             status_code=501,
             detail="Model pulling is only supported with the Ollama engine",
@@ -1166,7 +1283,6 @@ async def pull_model(request: Request):
 
     import httpx as _httpx
 
-    host = getattr(engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=600.0) as client:
             resp = await client.post(
@@ -1188,14 +1304,15 @@ async def pull_model(request: Request):
 @router.delete("/v1/models/{model_name:path}")
 async def delete_model(model_name: str, request: Request):
     """Delete a model from Ollama."""
-    engine = request.app.state.engine
-    engine_name = getattr(request.app.state, "engine_name", "")
-    if engine_name != "ollama" and getattr(engine, "engine_id", "") != "ollama":
-        raise HTTPException(status_code=501, detail="Only supported with Ollama engine")
+    host = _ollama_model_host(request.app.state.engine, model_name=model_name)
+    if host is None:
+        raise HTTPException(
+            status_code=501,
+            detail="Model deletion requires an unambiguous Ollama host",
+        )
 
     import httpx as _httpx
 
-    host = getattr(engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=30.0) as client:
             resp = await client.request(
@@ -1247,11 +1364,17 @@ async def reload_cloud_engine(request: Request):
         # Compatibility fallback for non-desktop/manual configurations.
         keys_path = get_config_dir() / "cloud-keys.env"
         if keys_path.exists():
-            for raw_line in keys_path.read_text().splitlines():
+            for raw_line in keys_path.read_text(encoding="utf-8").splitlines():
                 line = raw_line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
-                    os.environ[k.strip()] = v.strip()
+                    val = v.strip()
+                    if (val.startswith('"') and val.endswith('"')) or (
+                        val.startswith("'") and val.endswith("'")
+                    ):
+                        if len(val) >= 2:
+                            val = val[1:-1]
+                    os.environ[k.strip()] = val
 
     # Try to build a fresh CloudEngine.
     try:
