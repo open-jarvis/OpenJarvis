@@ -130,6 +130,9 @@ def agent_setup():
         ),
         patch.object(_ask_mod, "register_builtin_models"),
         patch.object(_ask_mod, "merge_discovered_models"),
+        patch.object(
+            _ask_mod, "_make_confirm_callback", return_value=lambda prompt: True
+        ),
     ):
         yield _EngineSetup(engine=engine, config=config)
 
@@ -576,6 +579,42 @@ def test_ask_resolves_mcp_servers_file_against_config_dir(tmp_path, monkeypatch)
         )
 
     assert seen["config_dir"] == tmp_path
+
+
+def test_confirm_callback_denies_without_tty_or_yes(monkeypatch):
+    """Without --yes and without a TTY, confirmation-required tools are denied."""
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+
+    callback = _ask_mod._make_confirm_callback(False)
+
+    assert callback("Run dangerous tool?") is False
+
+
+def test_confirm_callback_approves_when_yes():
+    """With yes=True, confirmation-required tools are approved."""
+    callback = _ask_mod._make_confirm_callback(True)
+
+    assert callback("Run dangerous tool?") is True
+
+
+def test_yes_flag_is_forwarded_to_run_agent(runner, mock_setup):
+    """``jarvis ask --yes`` in agent mode passes yes=True to _run_agent."""
+    fake_result = AgentResult(content="ok", turns=1)
+    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
+        result = runner.invoke(cli, ["ask", "--agent", "simple", "--yes", "Hello"])
+
+    assert result.exit_code == 0
+    assert run_agent.call_args.kwargs["yes"] is True
+
+
+def test_yes_flag_defaults_to_false_in_run_agent(runner, mock_setup):
+    """Without --yes, _run_agent receives yes=False."""
+    fake_result = AgentResult(content="ok", turns=1)
+    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
+        result = runner.invoke(cli, ["ask", "--agent", "simple", "Hello"])
+
+    assert result.exit_code == 0
+    assert run_agent.call_args.kwargs["yes"] is False
 
 
 @pytest.mark.parametrize(
