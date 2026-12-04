@@ -152,6 +152,34 @@ Ctrl+C interrupts playback and discards queued speech. A backend request already
 in progress may finish after the interrupt; the session waits for it before
 starting another synthesis request.
 
+### Choosing a voice
+
+Kokoro is the default local voice. For more choice of voices, including
+several French ones, install Piper and select it in `config.toml`:
+
+```bash
+uv sync --extra speech --extra voice-piper
+```
+
+```toml
+[speech]
+tts_backend = "piper"
+voice_id = "fr_FR-tom-medium"   # downloaded on first use
+```
+
+Other French Piper voices include `fr_FR-gilles-low`, `fr_FR-upmc-medium`,
+`fr_FR-mls-medium` and `fr_FR-siwis-medium`.
+
+### Fixing pronunciations
+
+If a name is read wrongly, map it to a respelling the voice gets right. Only
+the audio changes, not the text shown in the chat:
+
+```toml
+[speech]
+pronunciations = { "Régis" = "Réjisse" }
+```
+
 ## Troubleshooting
 
 **"No running engine found"** -- Make sure Ollama is running. Start it with `ollama serve` or open the Ollama desktop app.
