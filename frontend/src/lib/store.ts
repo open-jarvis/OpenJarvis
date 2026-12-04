@@ -17,6 +17,12 @@ import type {
 import type { ManagedAgent } from './api';
 import { isEmbedOnlyModel } from './model-capabilities';
 import { serializeToolCallArguments } from './tool-call';
+import {
+  fetchConversationBackup,
+  flushConversationBackup,
+  scheduleConversationBackup,
+  wasClearedOnPurpose,
+} from './conversation-backup';
 
 export interface CachedConnector {
   connector_id: string;
@@ -89,6 +95,7 @@ function loadConversations(): ConversationStore {
 
 function saveConversations(store: ConversationStore): void {
   localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(store));
+  scheduleConversationBackup(store);
 }
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -604,4 +611,33 @@ export const useAppStore = create<AppState>((set, get) => {
   };
 });
 
-export { generateId };
+// ── Server backup of the conversation list ────────────────────────────
+// Conversations live in this browser's localStorage only. Keep a copy on the
+// local server and, when this browser starts with no conversations (site data
+// cleared, other address or profile), put the server's copy back.
+async function syncConversationsWithServer(): Promise<void> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  const local = loadConversations();
+  if (Object.keys(local.conversations).length > 0) {
+    scheduleConversationBackup(local);
+    return;
+  }
+  if (wasClearedOnPurpose()) return;
+  const backup = await fetchConversationBackup();
+  if (!backup || Object.keys(backup.conversations).length === 0) return;
+  // Something may have been written while we waited: never overwrite it.
+  if (Object.keys(loadConversations().conversations).length > 0) return;
+  try {
+    localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(backup));
+  } catch {
+    return;
+  }
+  useAppStore.getState().loadConversations();
+}
+
+if (typeof window !== 'undefined' && !import.meta.env?.VITEST) {
+  void syncConversationsWithServer();
+  window.addEventListener('pagehide', flushConversationBackup);
+}
+
+export { generateId, syncConversationsWithServer };

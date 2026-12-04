@@ -480,6 +480,11 @@ def create_app(
     app.include_router(create_connectors_router())
     app.include_router(create_digest_router())
     app.include_router(upload_router)
+    from openjarvis.server.conversation_backup import (
+        router as conversation_backup_router,
+    )
+
+    app.include_router(conversation_backup_router)
     app.include_router(research_router)
     app.include_router(analytics_router)
     include_all_routes(app)

@@ -19,6 +19,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useAppStore, type ThemeMode } from '../lib/store';
+import { markClearedOnPurpose } from '../lib/conversation-backup';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
 import {
   checkHealth,
@@ -450,6 +451,9 @@ export function SettingsPage() {
       return;
     }
     localStorage.removeItem('openjarvis-conversations');
+    // Emptied on purpose: do not refill from the server backup on next load.
+    // The server still keeps the daily history in ~/.openjarvis/discussions.
+    markClearedOnPurpose();
     useAppStore.getState().loadConversations();
     setConfirmClear(false);
     showSaved();
