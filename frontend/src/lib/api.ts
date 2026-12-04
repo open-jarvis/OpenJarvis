@@ -305,6 +305,18 @@ export async function fetchServerInfo(): Promise<ServerInfo> {
   return res.json();
 }
 
+export interface InternetConnectivityResult {
+  status: 'ok' | 'warn';
+  message: string;
+  details: string;
+}
+
+export async function checkInternetConnectivity(): Promise<InternetConnectivityResult> {
+  const res = await apiFetch('/v1/diagnostics/internet');
+  if (!res.ok) throw new Error(`Failed to check internet connectivity: ${res.status}`);
+  return res.json();
+}
+
 export async function checkHealth(): Promise<boolean> {
   if (isTauri()) {
     try {
