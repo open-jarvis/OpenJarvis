@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 from openjarvis.connectors._stubs import Document
 from openjarvis.core.registry import ConnectorRegistry
@@ -148,6 +148,33 @@ def test_sync_with_since_filter(tmp_path):
     # All sample data is from 2024-03-15; filtering after that should yield nothing
     docs = list(connector.sync(since=datetime(2025, 1, 1)))
     assert len(docs) == 0
+
+
+def test_sync_with_since_compares_aware_instants(tmp_path):
+    """A record's ZonedDateTime must be compared with `since` as an instant."""
+    from openjarvis.connectors.apple_health import AppleHealthConnector
+
+    export_file = tmp_path / "export.xml"
+    export_file.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<HealthData>
+  <Record type="HKQuantityTypeIdentifierStepCount" \
+startDate="2024-03-15 08:00:00 -0700" \
+endDate="2024-03-15 08:30:00 -0700" \
+value="1234" sourceName="iPhone" unit="count"/>
+</HealthData>""",
+        encoding="utf-8",
+    )
+    connector = AppleHealthConnector(
+        export_path=str(export_file),
+        healthkit_db_path=str(tmp_path / "nope.sqlite"),
+    )
+
+    # The record is 2024-03-15T15:00:00Z, after this UTC cutoff.
+    docs = list(connector.sync(since=datetime(2024, 3, 15, 12, 0, tzinfo=timezone.utc)))
+
+    assert len(docs) == 1
+    assert docs[0].doc_type == "steps"
 
 
 def test_disconnect_is_noop(tmp_path):

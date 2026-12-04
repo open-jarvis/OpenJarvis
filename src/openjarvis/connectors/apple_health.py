@@ -60,6 +60,15 @@ def _day_key(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
+def _is_before_since(start: datetime, since: datetime | None) -> bool:
+    """Compare two datetimes as instants, treating a naive ``since`` as UTC."""
+    if since is None:
+        return False
+    since_utc = since if since.tzinfo else since.replace(tzinfo=timezone.utc)
+    start_utc = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
+    return start_utc < since_utc
+
+
 def _format_duration(seconds: float) -> str:
     """Return a human-readable duration like ``7h 23m``."""
     hours = int(seconds // 3600)
@@ -218,7 +227,7 @@ class AppleHealthConnector(BaseConnector):
                     elem.clear()
                     continue
 
-                if since and start_dt.replace(tzinfo=None) < since.replace(tzinfo=None):
+                if _is_before_since(start_dt, since):
                     elem.clear()
                     continue
 
@@ -269,7 +278,7 @@ class AppleHealthConnector(BaseConnector):
                     elem.clear()
                     continue
 
-                if since and start_dt.replace(tzinfo=None) < since.replace(tzinfo=None):
+                if _is_before_since(start_dt, since):
                     elem.clear()
                     continue
 
