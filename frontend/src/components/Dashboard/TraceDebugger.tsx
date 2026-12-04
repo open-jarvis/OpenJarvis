@@ -24,6 +24,33 @@ interface TraceSummary {
   created_at: string;
 }
 
+// /v1/traces sends steps as {step_type, duration_seconds, input, output,
+// metadata}. Map them to the shape this panel renders; opening a trace used to
+// crash on Object.entries(undefined) ("Cannot convert undefined or null to
+// object") because `data` and `duration_ms` were never sent.
+function normalizeStep(raw: Record<string, unknown>): TraceStep {
+  const seconds = typeof raw.duration_seconds === 'number' ? raw.duration_seconds : 0;
+  const data: TraceStepData =
+    raw.data && typeof raw.data === 'object'
+      ? (raw.data as TraceStepData)
+      : { input: raw.input as never, output: raw.output as never, metadata: raw.metadata };
+  return {
+    step_type: String(raw.step_type ?? 'step'),
+    duration_ms: typeof raw.duration_ms === 'number' ? raw.duration_ms : seconds * 1000,
+    data,
+  };
+}
+
+function normalizeTrace(raw: Record<string, unknown>): TraceSummary {
+  const steps = Array.isArray(raw.steps) ? raw.steps : [];
+  return {
+    id: String(raw.id ?? raw.trace_id ?? ''),
+    query: String(raw.query ?? ''),
+    created_at: String(raw.created_at ?? ''),
+    steps: steps.map((s) => normalizeStep((s ?? {}) as Record<string, unknown>)),
+  };
+}
+
 const STEP_COLORS: Record<string, string> = {
   route: 'var(--color-accent)',
   retrieve: 'var(--color-success)',
@@ -75,7 +102,7 @@ function TraceCard({ trace, isActive, onClick }: { trace: TraceSummary; isActive
 
 function StepDetail({ step, index }: { step: TraceStep; index: number }) {
   const [expanded, setExpanded] = useState(false);
-  const dataEntries = Object.entries(step.data).filter(([_, v]) => v != null);
+  const dataEntries = Object.entries(step.data ?? {}).filter(([_, v]) => v != null);
 
   return (
     <div
@@ -129,7 +156,7 @@ export function TraceDebugger() {
       const res = await fetch(`${base}/v1/traces?limit=50`, { headers: authHeaders() });
       if (!res.ok) throw new Error();
       const data = await res.json();
-      setTraces(data.traces || []);
+      setTraces((data.traces || []).map(normalizeTrace));
       setError(null);
     } catch {
       setError('Cannot load traces');
