@@ -428,31 +428,39 @@ def _remember_exchange(
     )
 
 
-def _find_ollama_engine(engine: Any) -> Any | None:
-    """Locate an Ollama engine through wrapper layers and MultiEngine."""
+def _ollama_model_host(engine: Any, *, model_name: str | None = None) -> str | None:
+    """Resolve the configured Ollama host, respecting known ownership on delete."""
     from openjarvis.engine.multi import MultiEngine
     from openjarvis.security.guardrails import GuardrailsEngine
     from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
 
     visited: set[int] = set()
 
-    def _walk(current: Any, *, key_hint: str | None = None) -> Any | None:
+    def _walk(current: Any) -> str | None:
         if current is None or id(current) in visited:
             return None
         visited.add(id(current))
 
         if isinstance(current, InstrumentedEngine):
-            return _walk(current._inner, key_hint=key_hint)
+            return _walk(current._inner)
         if isinstance(current, GuardrailsEngine):
-            return _walk(current._engine, key_hint=key_hint)
+            return _walk(current._engine)
         if isinstance(current, MultiEngine):
-            for key, sub_engine in current._engines:
-                found = _walk(sub_engine, key_hint=key)
+            if model_name is not None:
+                # Use the same ownership as inference without refreshing
+                # other engines on the async model-management route.
+                owner = current._model_map.get(model_name)
+                if owner is not None:
+                    return _walk(owner)
+            for _, sub_engine in current._engines:
+                found = _walk(sub_engine)
                 if found is not None:
                     return found
             return None
-        if key_hint == "ollama" or getattr(current, "engine_id", "") == "ollama":
-            return current
+        if getattr(current, "engine_id", "") == "ollama":
+            host = getattr(current, "_host", None)
+            if isinstance(host, str) and host.strip():
+                return host
         return None
 
     return _walk(engine)
@@ -1262,11 +1270,8 @@ async def pull_model(request: Request):
     if not model_name:
         raise HTTPException(status_code=400, detail="'model' field is required")
 
-    engine = request.app.state.engine
-    engine_name = getattr(request.app.state, "engine_name", "")
-    # Only Ollama supports pulling
-    ollama_engine = _find_ollama_engine(engine)
-    if ollama_engine is None and engine_name != "ollama":
+    host = _ollama_model_host(request.app.state.engine)
+    if host is None:
         raise HTTPException(
             status_code=501,
             detail="Model pulling is only supported with the Ollama engine",
@@ -1274,7 +1279,6 @@ async def pull_model(request: Request):
 
     import httpx as _httpx
 
-    host = getattr(ollama_engine or engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=600.0) as client:
             resp = await client.post(
@@ -1296,15 +1300,12 @@ async def pull_model(request: Request):
 @router.delete("/v1/models/{model_name:path}")
 async def delete_model(model_name: str, request: Request):
     """Delete a model from Ollama."""
-    engine = request.app.state.engine
-    engine_name = getattr(request.app.state, "engine_name", "")
-    ollama_engine = _find_ollama_engine(engine)
-    if ollama_engine is None and engine_name != "ollama":
+    host = _ollama_model_host(request.app.state.engine, model_name=model_name)
+    if host is None:
         raise HTTPException(status_code=501, detail="Only supported with Ollama engine")
 
     import httpx as _httpx
 
-    host = getattr(ollama_engine or engine, "_host", "http://localhost:11434")
     try:
         async with _httpx.AsyncClient(base_url=host, timeout=30.0) as client:
             resp = await client.request(
