@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, List
 
 import tomlkit
@@ -56,19 +56,23 @@ class SkillManageTool(BaseTool):
             category="skill",
         )
 
-    def _skill_path(self, name: str) -> Path | None:
-        """Return the managed path for *name*, or None if it escapes the directory."""
+    def _skill_path(self, name: object) -> Path | None:
+        """Return a path for a portable skill filename in the managed directory."""
         if (
-            not name
+            not isinstance(name, str)
+            or not name.strip()
             or name in (".", "..")
-            or "/" in name
-            or "\\" in name
-            or Path(name).name != name
+            or name.endswith((".", " "))
+            or any(ord(char) < 32 or char in '/\\:*?"<>|' for char in name)
+            or PureWindowsPath(f"{name}.toml").is_reserved()
         ):
             return None
-        root = self._skills_dir.resolve()
-        path = (self._skills_dir / f"{name}.toml").resolve()
-        if path.parent != root:
+        try:
+            root = self._skills_dir.resolve()
+            path = root / f"{name}.toml"
+            if path.is_symlink() or path.resolve().parent != root:
+                return None
+        except (OSError, RuntimeError):
             return None
         return path
 

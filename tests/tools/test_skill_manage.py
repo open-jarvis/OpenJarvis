@@ -12,6 +12,30 @@ def skills_dir(tmp_path: Path) -> Path:
     return d
 
 
+@pytest.mark.parametrize("name", [None, 42, "CON", "draft."])
+def test_invalid_or_nonportable_name_is_a_tool_error(skills_dir: Path, name):
+    from openjarvis.tools.skill_manage import SkillManageTool
+
+    tool = SkillManageTool(skills_dir=skills_dir)
+    result = tool.execute(action="create", name=name)
+    assert not result.success
+    assert list(skills_dir.iterdir()) == []
+
+
+def test_skill_alias_never_deletes_the_named_target(skills_dir: Path):
+    from openjarvis.tools.skill_manage import SkillManageTool
+
+    tool = SkillManageTool(skills_dir=skills_dir)
+    assert tool.execute(action="create", name="résumé.daily").success
+    target = skills_dir / "résumé.daily.toml"
+    try:
+        (skills_dir / "alias.toml").symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+    assert not tool.execute(action="delete", name="alias").success
+    assert tool.execute(action="load", name="résumé.daily").success
+
+
 def test_skill_create(skills_dir: Path):
     from openjarvis.tools.skill_manage import SkillManageTool
 
