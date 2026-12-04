@@ -296,6 +296,14 @@ def create_app(
     app.state.memory_backend = memory_backend
     app.state._owns_memory_backend = bool(own_memory_backend)
     app.state.memory_service = memory_service
+    try:
+        # W2: subscriber for the explicit "lembre nos meus apps" command. It does nothing unless the
+        # registry AND capture were both turned on in shared-memory.json (default: off).
+        from openjarvis.server.shared_memory_capture import install as _install_shared_capture
+
+        _install_shared_capture(bus)
+    except Exception:  # noqa: BLE001 - optional, never blocks the server
+        pass
     app.state.speech_backend = speech_backend
     app.state.agent_manager = agent_manager
     app.state.agent_scheduler = agent_scheduler
