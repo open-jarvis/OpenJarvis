@@ -93,6 +93,7 @@ export function InputArea() {
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
   const maxTokens = useAppStore((s) => s.settings.maxTokens);
   const temperature = useAppStore((s) => s.settings.temperature);
+  const reasoningEffort = useAppStore((s) => s.settings.reasoningEffort ?? 'none');
   const createConversation = useAppStore((s) => s.createConversation);
   const addMessage = useAppStore((s) => s.addMessage);
   const updateLastAssistant = useAppStore((s) => s.updateLastAssistant);
@@ -378,7 +379,14 @@ export function InputArea() {
         }
       } else {
       for await (const sseEvent of streamChat(
-        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
+        {
+          model: selectedModel,
+          messages: apiMessages,
+          stream: true,
+          temperature,
+          max_tokens: maxTokens,
+          reasoning_effort: reasoningEffort,
+        },
         controller.signal,
       )) {
         const eventName = sseEvent.event;
@@ -544,6 +552,7 @@ export function InputArea() {
     deepResearch,
     temperature,
     maxTokens,
+    reasoningEffort,
   ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {

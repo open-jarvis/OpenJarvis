@@ -525,7 +525,12 @@ def _handle_direct(
     """Direct engine call without agent."""
     messages = _to_messages(req.messages)
     messages = _ensure_identity_prompt(messages, app_config)
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {
+        "think": bool(
+            req.reasoning_effort
+            and req.reasoning_effort.strip().lower() not in ("none", "off", "false", "0")
+        )
+    }
     if req.tools:
         kwargs["tools"] = req.tools
     if bus:
@@ -1061,10 +1066,19 @@ async def _handle_stream(
                             _use_local_fallback = True
                 except Exception:
                     pass
+                think_enabled = bool(
+                    req.reasoning_effort
+                    and req.reasoning_effort.strip().lower()
+                    not in ("none", "off", "false", "0")
+                )
                 if _use_local_fallback:
                     actual_telemetry_engine = "ollama"
                     token_iter = stream_local(
-                        model, messages, req.temperature, req.max_tokens
+                        model,
+                        messages,
+                        req.temperature,
+                        req.max_tokens,
+                        think=think_enabled,
                     )
                 else:
                     token_iter = engine.stream(
@@ -1072,6 +1086,7 @@ async def _handle_stream(
                         model=model,
                         temperature=req.temperature,
                         max_tokens=req.max_tokens,
+                        think=think_enabled,
                     )
             async for token in token_iter:
                 full_content += token

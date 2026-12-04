@@ -320,15 +320,16 @@ async def stream_local(
     messages: Sequence[Message],
     temperature: float = 0.7,
     max_tokens: int = 1024,
+    think: bool = False,
 ) -> AsyncIterator[str]:
     """Stream tokens directly from Ollama, bypassing the engine system."""
     payload = {
         "model": model,
         "messages": _to_openai_msgs(messages),
         "stream": True,
-        # Disable extended thinking (Qwen3.5 etc.) — when enabled all tokens
-        # go into the 'thinking' field and 'content' stays empty.
-        "think": False,
+        # Disable extended thinking (Qwen3.5 etc.) by default — when enabled
+        # all tokens go into the 'thinking' field and 'content' stays empty.
+        "think": think,
         "options": {
             "temperature": temperature,
             "num_predict": max_tokens,
