@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, List
 
 import tomlkit
@@ -56,6 +56,26 @@ class SkillManageTool(BaseTool):
             category="skill",
         )
 
+    def _skill_path(self, name: object) -> Path | None:
+        """Return a path for a portable skill filename in the managed directory."""
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name in (".", "..")
+            or name.endswith((".", " "))
+            or any(ord(char) < 32 or char in '/\\:*?"<>|' for char in name)
+            or PureWindowsPath(f"{name}.toml").is_reserved()
+        ):
+            return None
+        try:
+            root = self._skills_dir.resolve()
+            path = root / f"{name}.toml"
+            if path.is_symlink() or path.resolve().parent != root:
+                return None
+        except (OSError, RuntimeError):
+            return None
+        return path
+
     def execute(self, **params: Any) -> ToolResult:
         action = params.get("action", "list")
         name = params.get("name", "")
@@ -76,14 +96,14 @@ class SkillManageTool(BaseTool):
         )
 
     def _create(self, name: str, description: str, steps: List[dict]) -> ToolResult:
-        if not name:
+        path = self._skill_path(name)
+        if path is None:
             return ToolResult(
                 tool_name=self.spec.name,
                 success=False,
-                content="Skill name is required.",
+                content=f"Invalid skill name: {name!r}",
             )
         self._skills_dir.mkdir(parents=True, exist_ok=True)
-        path = self._skills_dir / f"{name}.toml"
         skill = tomlkit.table()
         skill.add("name", str(name))
         skill.add("description", str(description))
@@ -130,7 +150,13 @@ class SkillManageTool(BaseTool):
         )
 
     def _load(self, name: str) -> ToolResult:
-        path = self._skills_dir / f"{name}.toml"
+        path = self._skill_path(name)
+        if path is None:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=f"Invalid skill name: {name!r}",
+            )
         if not path.exists():
             return ToolResult(
                 tool_name=self.spec.name,
@@ -144,7 +170,13 @@ class SkillManageTool(BaseTool):
         )
 
     def _delete(self, name: str) -> ToolResult:
-        path = self._skills_dir / f"{name}.toml"
+        path = self._skill_path(name)
+        if path is None:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=f"Invalid skill name: {name!r}",
+            )
         if not path.exists():
             return ToolResult(
                 tool_name=self.spec.name,
