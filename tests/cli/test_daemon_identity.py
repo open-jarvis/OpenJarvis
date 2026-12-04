@@ -267,3 +267,26 @@ def test_corrupt_identity_uses_legacy_verification(linux_process, identity):
     linux_process["argv"] = ["/usr/bin/sleep", "100"]
 
     assert daemon_cmd._read_pid() is None
+
+
+def test_windows_pid_reused_after_reboot_is_not_the_server(tmp_path, monkeypatch):
+    """A stale server.pid must not block `start` once Windows reuses the PID."""
+    import psutil
+
+    pid_file = tmp_path / "server.pid"
+    monkeypatch.setattr(daemon_cmd, "_PID_FILE", pid_file)
+    monkeypatch.setattr(daemon_cmd, "_STATE_FILE", tmp_path / "server.json")
+    monkeypatch.setattr(daemon_cmd.sys, "platform", "win32")
+    me = os.getpid()
+    born = psutil.Process(me).create_time()
+    pid_file.write_text(str(me))
+
+    # Registered yesterday, before this process existed: a reused PID.
+    os.utime(pid_file, (born - 86400, born - 86400))
+    assert daemon_cmd._registered_pid_alive(me) is False
+    assert daemon_cmd._read_pid() is None
+    assert not pid_file.exists()
+
+    # Registered after this process started: it really is the server.
+    pid_file.write_text(str(me))
+    assert daemon_cmd._registered_pid_alive(me) is True

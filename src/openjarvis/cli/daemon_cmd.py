@@ -150,12 +150,35 @@ def _legacy_linux_daemon(pid: int) -> bool | None:
     return bool(command) and command[0] == "serve"
 
 
+# The PID file is written after the process it names exists (the launcher
+# writes it after spawning, the server rewrites it once bound). A process
+# created later than that is a different program that got the same PID.
+_PID_REUSE_SLACK_SECONDS = 2.0
+
+
+def _pid_reused_since_registration(pid: int) -> bool:
+    """True when *pid* now belongs to a process born after it was registered.
+
+    Windows hands out PIDs again after a reboot: without this check, a stale
+    server.pid naming e.g. a GPU service kept `jarvis start` and `jarvis serve`
+    refusing to run ("Another server is already registered") on every boot.
+    """
+    try:
+        import psutil
+
+        created = psutil.Process(pid).create_time()
+        registered = _PID_FILE.stat().st_mtime
+    except Exception:  # noqa: BLE001 — unknown means "assume it is ours"
+        return False
+    return created > registered + _PID_REUSE_SLACK_SECONDS
+
+
 def _registered_pid_alive(pid: int) -> bool:
     """Reject reused Linux PIDs without comparing mutable wall-clock times."""
     if not _pid_alive(pid):
         return False
     if sys.platform != "linux":
-        return True
+        return not _pid_reused_since_registration(pid)
     current = _linux_process_identity(pid)
     if current is None:
         # Restricted or unmounted procfs must not orphan a live daemon.
