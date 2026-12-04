@@ -100,15 +100,20 @@ class SkillImporter:
 
         # 1. Parse source SKILL.md
         source_md = resolved.path / "SKILL.md"
-        if not source_md.exists():
+        if not source_md.exists() and not source_md.is_symlink():
             source_md = resolved.path / "skill.md"
-            if not source_md.exists():
-                result.success = False
-                result.warnings.append(f"No SKILL.md found in {resolved.path}")
-                return result
+        if source_md.is_symlink():
+            result.success = False
+            result.warnings.append("Refusing to install a symlinked SKILL.md.")
+            return result
+        if not source_md.exists():
+            result.success = False
+            result.warnings.append(f"No SKILL.md found in {resolved.path}")
+            return result
 
         try:
-            frontmatter, body = self._read_skill_md(source_md)
+            source_text = source_md.read_text(encoding="utf-8")
+            frontmatter, body = self._parse_skill_md(source_text)
             manifest = self._parser.parse_frontmatter(
                 frontmatter, markdown_content=body
             )
@@ -151,7 +156,7 @@ class SkillImporter:
         # 1b. Scan inbound SKILL.md for prompt-injection patterns before
         # writing anything to disk.
         if not self._check_injection(
-            source_md, result, confirm_dangerous=confirm_dangerous
+            source_text, result, confirm_dangerous=confirm_dangerous
         ):
             return result
 
@@ -223,7 +228,7 @@ class SkillImporter:
 
     def _check_injection(
         self,
-        source_md: Path,
+        source_text: str,
         result: ImportResult,
         *,
         confirm_dangerous: bool,
@@ -233,9 +238,14 @@ class SkillImporter:
         Returns ``False`` when installation should be refused (unreviewed skill
         with HIGH/CRITICAL findings and ``confirm_dangerous=False``).
         """
-        scan_result = self._injection_scanner.scan(
-            source_md.read_text(encoding="utf-8")
-        )
+        try:
+            scan_result = self._injection_scanner.scan(source_text)
+        except Exception as exc:
+            result.success = False
+            result.warnings.append(
+                f"Refusing to install: skill scan failed ({type(exc).__name__})."
+            )
+            return False
         if scan_result.is_clean:
             return True
 
@@ -283,9 +293,8 @@ class SkillImporter:
             return [root]
         return [path for path in root.rglob("*") if path.is_symlink()]
 
-    def _read_skill_md(self, path: Path) -> tuple[dict, str]:
-        """Parse a SKILL.md file into (frontmatter dict, markdown body)."""
-        raw = path.read_text(encoding="utf-8")
+    def _parse_skill_md(self, raw: str) -> tuple[dict, str]:
+        """Parse the same SKILL.md text snapshot used by the scanner."""
         if not raw.startswith("---"):
             return {}, raw
         rest = raw[3:].lstrip("\n")
