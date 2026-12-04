@@ -104,6 +104,75 @@ class TestModelPull:
 
         assert resp.status_code == 502
 
+    def test_pull_unwraps_multi_engine_and_wrappers(self):
+        from openjarvis.core.events import EventBus
+        from openjarvis.engine.multi import MultiEngine
+        from openjarvis.security.guardrails import GuardrailsEngine
+        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+        bus = EventBus()
+        ollama = _make_ollama_engine(models=["qwen3.5:2b"])
+        ollama._host = "http://127.0.0.1:11435"
+        nim = _make_engine(engine_id="nim", models=["meta/llama-3.1-8b"])
+        multi = MultiEngine([("ollama", InstrumentedEngine(ollama, bus)), ("nim", nim)])
+        wrapped = GuardrailsEngine(InstrumentedEngine(multi, bus))
+        client = TestClient(_app(wrapped, engine_name="multi"))
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("httpx.AsyncClient") as MockClient:
+            instance = MockClient.return_value.__aenter__.return_value
+            instance.post = AsyncMock(return_value=mock_resp)
+
+            resp = client.post("/v1/models/pull", json={"model": "qwen3.5:2b"})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "ok", "model": "qwen3.5:2b"}
+        MockClient.assert_called_once_with(
+            base_url="http://127.0.0.1:11435", timeout=600.0
+        )
+        instance.post.assert_awaited_once_with(
+            "/api/pull",
+            json={"name": "qwen3.5:2b", "stream": False},
+        )
+
+    def test_pull_uses_custom_host_through_instrumented_engine(self):
+        from openjarvis.core.events import EventBus
+        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+        ollama = _make_ollama_engine(models=["qwen3.5:2b"])
+        ollama._host = "http://127.0.0.1:11435"
+        wrapped = InstrumentedEngine(ollama, EventBus())
+        client = TestClient(_app(wrapped, engine_name="ollama"))
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("httpx.AsyncClient") as MockClient:
+            instance = MockClient.return_value.__aenter__.return_value
+            instance.post = AsyncMock(return_value=mock_resp)
+
+            resp = client.post("/v1/models/pull", json={"model": "qwen3.5:2b"})
+
+        assert resp.status_code == 200
+        MockClient.assert_called_once_with(
+            base_url="http://127.0.0.1:11435", timeout=600.0
+        )
+
+    def test_pull_rejects_multi_engine_without_ollama(self):
+        from openjarvis.engine.multi import MultiEngine
+
+        vllm = _make_engine(engine_id="vllm", models=["llama"])
+        nim = _make_engine(engine_id="nim", models=["meta/llama"])
+        multi = MultiEngine([("vllm", vllm), ("nim", nim)])
+        client = TestClient(_app(multi, engine_name="multi"))
+
+        resp = client.post("/v1/models/pull", json={"model": "qwen3.5:2b"})
+        assert resp.status_code == 501
+
 
 # ---------------------------------------------------------------------------
 # Model delete endpoint
@@ -140,6 +209,52 @@ class TestModelDelete:
             "/api/delete",
             json={"name": "qwen3:0.6b"},
         )
+
+    def test_delete_unwraps_multi_engine_and_wrappers(self):
+        from openjarvis.core.events import EventBus
+        from openjarvis.engine.multi import MultiEngine
+        from openjarvis.security.guardrails import GuardrailsEngine
+        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+        bus = EventBus()
+        ollama = _make_ollama_engine(models=["qwen3:0.6b"])
+        ollama._host = "http://127.0.0.1:11435"
+        nim = _make_engine(engine_id="nim", models=["meta/llama-3.1-8b"])
+        multi = MultiEngine([("ollama", InstrumentedEngine(ollama, bus)), ("nim", nim)])
+        wrapped = GuardrailsEngine(InstrumentedEngine(multi, bus))
+        client = TestClient(_app(wrapped, engine_name="multi"))
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+
+        with patch("httpx.AsyncClient") as MockClient:
+            instance = MockClient.return_value.__aenter__.return_value
+            instance.request = AsyncMock(return_value=mock_resp)
+
+            resp = client.delete("/v1/models/qwen3:0.6b")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"status": "deleted", "model": "qwen3:0.6b"}
+        MockClient.assert_called_once_with(
+            base_url="http://127.0.0.1:11435", timeout=30.0
+        )
+        instance.request.assert_awaited_once_with(
+            "DELETE",
+            "/api/delete",
+            json={"name": "qwen3:0.6b"},
+        )
+
+    def test_delete_rejects_multi_engine_without_ollama(self):
+        from openjarvis.engine.multi import MultiEngine
+
+        vllm = _make_engine(engine_id="vllm", models=["llama"])
+        nim = _make_engine(engine_id="nim", models=["meta/llama"])
+        multi = MultiEngine([("vllm", vllm), ("nim", nim)])
+        client = TestClient(_app(multi, engine_name="multi"))
+
+        resp = client.delete("/v1/models/qwen3:0.6b")
+        assert resp.status_code == 501
 
 
 # ---------------------------------------------------------------------------
