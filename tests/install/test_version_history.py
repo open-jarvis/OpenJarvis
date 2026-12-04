@@ -17,6 +17,20 @@ ROOT = Path(__file__).resolve().parents[2]
 _RUN = subprocess.run
 
 
+def _file_uri(path: Path) -> str:
+    """Return a Git-compatible file URL for a local path.
+
+    ``Path.as_uri()`` emits ``file:///C:/...`` on Windows, but Git for Windows
+    expects ``file://C:/...`` for local clones; the extra slash is interpreted
+    as a UNC-style path and fails with ``'/C:/...' does not appear to be a git
+    repository``.
+    """
+    uri = path.as_uri()
+    if sys.platform == "win32" and uri.startswith("file:///"):
+        return "file://" + uri.removeprefix("file:///")
+    return uri
+
+
 def _git(repo: Path, *args: str) -> str:
     return _RUN(
         ["git", "-C", str(repo), *args],
@@ -110,7 +124,7 @@ def test_installer_clone_retains_reachable_release_tag(
     source_kind: str,
 ) -> None:
     clone = tmp_path / "fresh install"
-    source = str(tagged_repo) if source_kind == "path" else tagged_repo.as_uri()
+    source = str(tagged_repo) if source_kind == "path" else _file_uri(tagged_repo)
     env_extra = {}
     if source_kind == "remote-url":
         # Exercise remote argument selection without network access. This full
@@ -119,7 +133,7 @@ def test_installer_clone_retains_reachable_release_tag(
         source = "https://example.invalid/openjarvis.git"
         env_extra = {
             "GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": f"url.{tagged_repo.as_uri()}.insteadOf",
+            "GIT_CONFIG_KEY_0": f"url.{_file_uri(tagged_repo)}.insteadOf",
             "GIT_CONFIG_VALUE_0": source,
         }
     _installer_clone(installer, source, clone, tmp_path, env_extra=env_extra)
@@ -138,12 +152,12 @@ def test_installer_clones_shallow_local_source_without_lazy_fetch_recursion(
     source_kind: str,
 ) -> None:
     source_repo = tmp_path / "shallow [local] source"
-    _git(tmp_path, "clone", "--depth", "1", tagged_repo.as_uri(), str(source_repo))
+    _git(tmp_path, "clone", "--depth", "1", _file_uri(tagged_repo), str(source_repo))
     assert _git(source_repo, "rev-parse", "--is-shallow-repository") == "true"
     source = {
         "path": str(source_repo),
         "relative-path": source_repo.name,
-        "file-url": source_repo.as_uri(),
+        "file-url": _file_uri(source_repo),
     }[source_kind]
     clone = tmp_path / "installed from shallow source"
     trace_path = tmp_path / "clone-trace.jsonl"
@@ -188,7 +202,7 @@ def test_update_recovers_version_before_reinstall_and_preserves_user_files(
 ) -> None:
     clone = tmp_path / "installed repo with spaces"
     flags = ["--depth", "1"] if shallow else ["--no-tags"]
-    _git(tmp_path, "clone", *flags, tagged_repo.as_uri(), str(clone))
+    _git(tmp_path, "clone", *flags, _file_uri(tagged_repo), str(clone))
     assert _git(clone, "tag") == ""
     user_file = clone / "my settings.txt"
     user_file.write_text("preserve this\n")
@@ -228,7 +242,7 @@ def test_update_does_not_merge_or_reinstall_diverged_checkout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clone = tmp_path / "diverged"
-    _git(tmp_path, "clone", tagged_repo.as_uri(), str(clone))
+    _git(tmp_path, "clone", _file_uri(tagged_repo), str(clone))
     _git(clone, "config", "user.name", "Version Test")
     _git(clone, "config", "user.email", "test@example.invalid")
     _commit(clone, "local.txt", "local work\n")
