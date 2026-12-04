@@ -7,6 +7,8 @@ import json as json_mod
 import logging
 import sys
 import time
+from collections.abc import Callable
+from threading import Lock
 
 import click
 from rich.console import Console
@@ -364,13 +366,21 @@ def _build_tools(
     return tools
 
 
-def _make_confirm_callback(yes: bool):
-    """Return a confirm callback: approve if ``yes``, ask on a TTY, else deny."""
+def _make_confirm_callback(yes: bool) -> Callable[[str], bool] | None:
+    """Return an approval callback only for explicit approval or a terminal."""
     if yes:
         return lambda prompt: True
-    if sys.stdin.isatty():
-        return lambda prompt: click.confirm(prompt, default=False, err=True)
-    return lambda prompt: False
+    if not (sys.stdin and sys.stdin.isatty() and sys.stderr and sys.stderr.isatty()):
+        return None
+
+    prompt_lock = Lock()
+
+    def confirm(prompt: str) -> bool:
+        # Parallel agent calls and nested skill steps share this terminal.
+        with prompt_lock:
+            return click.confirm(prompt, default=False, err=True)
+
+    return confirm
 
 
 def _run_agent(
@@ -452,7 +462,7 @@ def _run_agent(
                 bus,
                 capability_policy=capability_policy,
                 agent_id=getattr(agent_cls, "agent_id", agent_name),
-                interactive=True,
+                interactive=confirm_callback is not None,
                 confirm_callback=confirm_callback,
             )
             skill_manager = SkillManager(
@@ -490,7 +500,7 @@ def _run_agent(
     if accepts_tools:
         agent_kwargs["tools"] = tools
         agent_kwargs["max_turns"] = config.agent.max_turns
-        agent_kwargs["interactive"] = True
+        agent_kwargs["interactive"] = confirm_callback is not None
         agent_kwargs["confirm_callback"] = confirm_callback
         agent_kwargs["agent_id"] = agent_name
         if capability_policy is not None:

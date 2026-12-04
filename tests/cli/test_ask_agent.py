@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -89,8 +92,9 @@ class _ConfirmingAgent(ToolUsingAgent):
     agent_id = "confirming_agent"
 
     def run(self, input, context: AgentContext | None = None, **kwargs):
+        tool_name = "skill_confirmation_probe" if input == "Use skill" else "dangerous"
         result = self._executor.execute(
-            ToolCall(id="confirm", name="dangerous", arguments="{}")
+            ToolCall(id="confirm", name=tool_name, arguments="{}")
         )
         return AgentResult(
             content=result.content,
@@ -130,9 +134,6 @@ def agent_setup():
         ),
         patch.object(_ask_mod, "register_builtin_models"),
         patch.object(_ask_mod, "merge_discovered_models"),
-        patch.object(
-            _ask_mod, "_make_confirm_callback", return_value=lambda prompt: True
-        ),
     ):
         yield _EngineSetup(engine=engine, config=config)
 
@@ -286,7 +287,7 @@ class TestAskAgentOption:
 
         result = runner.invoke(
             cli,
-            ["ask", "--agent", "confirming_agent", "Hello"],
+            ["ask", "--agent", "confirming_agent", "--yes", "Hello"],
         )
 
         assert result.exit_code == 0
@@ -581,40 +582,88 @@ def test_ask_resolves_mcp_servers_file_against_config_dir(tmp_path, monkeypatch)
     assert seen["config_dir"] == tmp_path
 
 
-def test_confirm_callback_denies_without_tty_or_yes(monkeypatch):
-    """Without --yes and without a TTY, confirmation-required tools are denied."""
-    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+@pytest.mark.parametrize("use_skill", [False, True], ids=["agent-tool", "skill-step"])
+@pytest.mark.parametrize(
+    ("ttys", "flags", "answer", "approved", "prompted"),
+    [
+        pytest.param(set(), [], "yes\n", False, False, id="piped-input"),
+        pytest.param({"<stdin>"}, [], "yes\n", False, False, id="hidden-prompt"),
+        pytest.param(set(), ["--yes"], "", True, False, id="explicit-yes"),
+        pytest.param({"<stdin>", "<stderr>"}, [], "y\n", True, True, id="terminal-yes"),
+        pytest.param(
+            {"<stdin>", "<stderr>"}, [], "\n", False, True, id="terminal-default-no"
+        ),
+    ],
+)
+def test_ask_confirms_before_running_tool(
+    runner,
+    agent_setup,
+    tmp_path,
+    monkeypatch,
+    use_skill,
+    ttys,
+    flags,
+    answer,
+    approved,
+    prompted,
+):
+    # The only dispatched tool is the harmless _DangerousTool test double.
+    config = agent_setup.config
+    config.skills.enabled = use_skill
+    config.skills.skills_dir = str(tmp_path)
+    if use_skill:
+        (tmp_path / "confirmation_probe.toml").write_text(
+            '[skill]\nname = "confirmation_probe"\n'
+            '[[skill.steps]]\ntool_name = "dangerous"\n',
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(
+        "click.testing._NamedTextIOWrapper.isatty", lambda stream: stream.name in ttys
+    )
+    args = ["ask", "--json", "--agent", "confirming_agent", "--tools", "dangerous"]
+    question = "Use skill" if use_skill else "Use tool"
 
+    result = runner.invoke(cli, [*args, *flags, question], input=answer)
+
+    assert result.exit_code == 0, result.output
+    [tool_result] = json.loads(result.stdout)["tool_results"]
+    assert tool_result["success"] is approved
+    assert ("executed!" in tool_result["content"]) is approved
+    assert ("Allow execution of tool 'dangerous'" in result.stderr) is prompted
+
+
+def test_parallel_confirmation_prompts_wait_for_previous_answer(monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+    first_prompt, first_answer, second_call, second_prompt = (Event() for _ in range(4))
+
+    def fake_confirm(prompt, **kwargs):
+        if prompt == "first":
+            first_prompt.set()
+            assert first_answer.wait(5)
+            return True
+        second_prompt.set()
+        return False
+
+    monkeypatch.setattr(_ask_mod.click, "confirm", fake_confirm)
     callback = _ask_mod._make_confirm_callback(False)
+    assert callback is not None
 
-    assert callback("Run dangerous tool?") is False
+    def confirm_second():
+        second_call.set()
+        return callback("second")
 
-
-def test_confirm_callback_approves_when_yes():
-    """With yes=True, confirmation-required tools are approved."""
-    callback = _ask_mod._make_confirm_callback(True)
-
-    assert callback("Run dangerous tool?") is True
-
-
-def test_yes_flag_is_forwarded_to_run_agent(runner, mock_setup):
-    """``jarvis ask --yes`` in agent mode passes yes=True to _run_agent."""
-    fake_result = AgentResult(content="ok", turns=1)
-    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
-        result = runner.invoke(cli, ["ask", "--agent", "simple", "--yes", "Hello"])
-
-    assert result.exit_code == 0
-    assert run_agent.call_args.kwargs["yes"] is True
-
-
-def test_yes_flag_defaults_to_false_in_run_agent(runner, mock_setup):
-    """Without --yes, _run_agent receives yes=False."""
-    fake_result = AgentResult(content="ok", turns=1)
-    with patch.object(_ask_mod, "_run_agent", return_value=fake_result) as run_agent:
-        result = runner.invoke(cli, ["ask", "--agent", "simple", "Hello"])
-
-    assert result.exit_code == 0
-    assert run_agent.call_args.kwargs["yes"] is False
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(callback, "first")
+        try:
+            assert first_prompt.wait(5)
+            second = pool.submit(confirm_second)
+            assert second_call.wait(5)
+            assert not second_prompt.wait(0.1)
+        finally:
+            first_answer.set()
+        assert first.result(5) is True
+        assert second.result(5) is False
 
 
 @pytest.mark.parametrize(
