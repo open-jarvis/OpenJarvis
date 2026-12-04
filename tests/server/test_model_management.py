@@ -323,6 +323,41 @@ class TestModelDelete:
             assert client.delete(f"/v1/models/{model}").status_code == 501
             mock_client.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("other_port", "owner_known", "expected_port"),
+        [(11435, False, None), (11434, False, 11434), (11435, True, 11435)],
+        ids=["ambiguous-hosts", "shared-host", "known-owner"],
+    )
+    def test_delete_uses_only_an_unambiguous_ollama_host(
+        self, other_port, owner_known, expected_port
+    ):
+        from openjarvis.engine.multi import MultiEngine
+
+        model = "qwen3:0.6b"
+        first = _make_ollama_engine(models=["first-model"])
+        first._host = "http://127.0.0.1:11434"
+        second = _make_ollama_engine(models=[model if owner_known else "second-model"])
+        second._host = f"http://127.0.0.1:{other_port}"
+        multi = MultiEngine([("first", first), ("second", second)])
+        client = TestClient(_app(multi, engine_name="multi"))
+
+        with patch("httpx.AsyncClient") as mock_client:
+            instance = mock_client.return_value.__aenter__.return_value
+            instance.request = AsyncMock(return_value=MagicMock())
+            response = client.delete(f"/v1/models/{model}")
+
+        if expected_port is None:
+            assert response.status_code == 501
+            mock_client.assert_not_called()
+        else:
+            assert response.status_code == 200
+            mock_client.assert_called_once_with(
+                base_url=f"http://127.0.0.1:{expected_port}", timeout=30.0
+            )
+            instance.request.assert_awaited_once_with(
+                "DELETE", "/api/delete", json={"name": model}
+            )
+
 
 # ---------------------------------------------------------------------------
 # Streaming resilience
