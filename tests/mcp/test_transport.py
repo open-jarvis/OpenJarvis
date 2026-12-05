@@ -74,6 +74,35 @@ class TestInProcessTransport:
 
 
 class TestStdioTransport:
+    def test_subprocess_receives_custom_environment(self, tmp_path):
+        script = tmp_path / "env_server.py"
+        script.write_text(
+            textwrap.dedent("""\
+            import json
+            import os
+            import sys
+            for line in sys.stdin:
+                req = json.loads(line)
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req.get("id", 0),
+                    "result": {"value": os.environ.get("MCP_TEST_VALUE", "")},
+                }
+                sys.stdout.write(json.dumps(resp) + "\\n")
+                sys.stdout.flush()
+        """)
+        )
+
+        transport = StdioTransport(
+            [sys.executable, str(script)],
+            env={"MCP_TEST_VALUE": "home-assistant"},
+        )
+        try:
+            resp = transport.send(MCPRequest(method="test/env", id=1))
+            assert resp.result["value"] == "home-assistant"
+        finally:
+            transport.close()
+
     def test_send_receive(self, tmp_path):
         """Use a simple Python echo script as the subprocess."""
         script = tmp_path / "echo_server.py"

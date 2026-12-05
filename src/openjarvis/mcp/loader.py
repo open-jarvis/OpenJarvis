@@ -102,11 +102,18 @@ def load_mcp_tools_from_config(
             token = cfg.get("token")
             command = cfg.get("command", "")
             args = cfg.get("args", [])
+            env = cfg.get("env")
 
             if url:
                 transport = StreamableHTTPTransport(url=url, token=token)
             elif command:
-                transport = StdioTransport(command=[command] + args)
+                if isinstance(env, dict):
+                    transport = StdioTransport(
+                        command=[command] + args,
+                        env={str(k): str(v) for k, v in env.items()},
+                    )
+                else:
+                    transport = StdioTransport(command=[command] + args)
             else:
                 logger.warning(
                     "MCP server '%s' has neither 'url' nor 'command' — skipping",

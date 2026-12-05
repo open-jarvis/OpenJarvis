@@ -59,6 +59,34 @@ server objects. Each object defines one external MCP server.
     An inline value must be a JSON string (with single-quote TOML delimiters
     around it), not a native TOML array. A file path is a normal TOML string.
 
+### Secure Environment Values
+
+Keep private MCP URLs and tokens outside source-controlled JSON. Use an owner-only
+environment file or process environment variables:
+
+```bash
+# ~/.openjarvis/ha-mcp.env (chmod 600)
+HA_MCP_URL=http://127.0.0.1:9584/private_abc123
+HA_MCP_TOKEN=replace-only-for-servers-that-require-bearer-auth
+```
+
+```json
+[
+  {
+    "name": "homeassistant",
+    "env_file": "~/.openjarvis/ha-mcp.env",
+    "url_env": "HA_MCP_URL",
+    "token_env": "HA_MCP_TOKEN"
+  }
+]
+```
+
+Process environment variables override matching values loaded from `env_file`.
+Relative `env_file` paths must stay under the directory containing `config.toml`;
+absolute paths are allowed. Environment files must be owner-readable only
+(`chmod 600`) and smaller than 64 KiB. `${VARIABLE}` placeholders are also
+supported in server fields and arrays.
+
 ## Server Config Schema
 
 Each server object supports the following fields:
@@ -72,6 +100,11 @@ Each server object supports the following fields:
 | `args`           | list of strings| No       | Arguments passed to the stdio command.                   |
 | `include_tools`  | list of strings| No       | Whitelist of tool names to import. Only these tools are loaded. |
 | `exclude_tools`  | list of strings| No       | Blacklist of tool names to skip. All other tools are loaded. |
+| `env_file`       | string         | No       | Owner-only environment file (JSON config directory or absolute path). |
+| `url_env`        | string         | No       | Name of an environment variable containing the Streamable HTTP URL. |
+| `token_env`      | string         | No       | Name of an environment variable containing the bearer token. |
+| `command_env`    | string         | No       | Name of an environment variable containing the stdio command. |
+| `env`            | object         | No       | Environment variables passed only to a stdio MCP subprocess. |
 
 *Either `url` or `command` must be provided. If neither is set, the server is skipped with a warning.
 

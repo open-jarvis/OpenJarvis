@@ -84,6 +84,28 @@ class TestDiscoverStdioServer:
         assert len(result) == 1
         assert result[0].spec.name == "read_file"
 
+    @patch(_PATCH_PROVIDER)
+    @patch(_PATCH_CLIENT)
+    @patch(_PATCH_STDIO)
+    def test_stdio_server_passes_environment(
+        self, mock_transport_cls, mock_client_cls, mock_provider_cls, builder
+    ):
+        mock_provider_cls.return_value.discover.return_value = []
+        cfg = {
+            "name": "hanlp",
+            "command": "/opt/venv/bin/python",
+            "args": ["/opt/hanlp/server.py"],
+            "env": {"HANLP_MODEL": "https://example.invalid/model.zip"},
+        }
+
+        result = builder._discover_external_mcp(cfg)
+
+        mock_transport_cls.assert_called_once_with(
+            command=["/opt/venv/bin/python", "/opt/hanlp/server.py"],
+            env={"HANLP_MODEL": "https://example.invalid/model.zip"},
+        )
+        assert result == []
+
 
 class TestDiscoverInvalidConfig:
     @patch(_PATCH_LOGGER)

@@ -107,6 +107,39 @@ def test_returns_tools_from_external_mcp_file(
 
 
 @patch("openjarvis.core.config.load_config")
+def test_stdio_server_passes_environment(mock_load_config: MagicMock, tmp_path: Path):
+    from openjarvis.server.agent_manager_routes import _get_mcp_tools
+
+    server_cfg = [
+        {
+            "name": "hanlp",
+            "command": "/opt/venv/bin/python",
+            "args": ["/opt/hanlp/server.py"],
+            "env": {"HANLP_MODEL": "https://example.invalid/model.zip"},
+        }
+    ]
+    config = _make_config(servers_json=json.dumps(server_cfg))
+    config._config_dir = tmp_path
+    mock_load_config.return_value = config
+    mock_adapter = _make_adapter("hanlp_propose_home_action")
+
+    with (
+        patch("openjarvis.mcp.transport.StdioTransport") as mock_stdio,
+        patch("openjarvis.mcp.client.MCPClient"),
+        patch("openjarvis.tools.mcp_adapter.MCPToolProvider") as provider,
+    ):
+        provider.return_value.discover.return_value = [mock_adapter]
+        tools, adapters = _get_mcp_tools(_FakeAppState())
+
+    mock_stdio.assert_called_once_with(
+        command=["/opt/venv/bin/python", "/opt/hanlp/server.py"],
+        env={"HANLP_MODEL": "https://example.invalid/model.zip"},
+    )
+    assert tools[0]["function"]["name"] == "hanlp_propose_home_action"
+    assert "hanlp_propose_home_action" in adapters
+
+
+@patch("openjarvis.core.config.load_config")
 def test_caches_successful_discovery(mock_load_config: MagicMock):
     """Second call returns cached result without re-discovering."""
     from openjarvis.server.agent_manager_routes import _get_mcp_tools

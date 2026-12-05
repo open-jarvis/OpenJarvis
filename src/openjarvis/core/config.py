@@ -1070,6 +1070,8 @@ def resolve_mcp_servers(raw: str, config_dir: Path) -> list[dict[str, Any]]:
     and the result must be a ``list``.
     """
     import json
+    import re
+    import stat
 
     result = resolve_json_or_file(raw, config_dir)
     if result is None:
@@ -1093,6 +1095,106 @@ def resolve_mcp_servers(raw: str, config_dir: Path) -> list[dict[str, Any]]:
                 ) from exc
         if not isinstance(server, dict):
             raise ValueError(f"MCP server entry {index} must be a JSON object")
+
+        env: dict[str, str] = {}
+        env_file = server.pop("env_file", None)
+        if env_file is not None:
+            if not isinstance(env_file, str) or not env_file.strip():
+                raise ValueError(
+                    f"MCP server entry {index} env_file must be a non-empty string"
+                )
+
+            env_path = Path(env_file).expanduser()
+            was_relative = not env_path.is_absolute()
+            if was_relative:
+                env_path = config_dir / env_path
+            resolved_env = env_path.resolve()
+
+            if was_relative:
+                config_resolved = config_dir.expanduser().resolve()
+                try:
+                    resolved_env.relative_to(config_resolved)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"MCP env_file '{env_file}' resolves outside "
+                        f"the config directory '{config_resolved}'"
+                    ) from exc
+
+            if not resolved_env.exists():
+                raise FileNotFoundError(f"MCP env_file not found: {resolved_env}")
+            if not resolved_env.is_file():
+                raise ValueError(f"MCP env_file is not a regular file: {resolved_env}")
+            if resolved_env.stat().st_size > 64 * 1024:
+                raise ValueError(f"MCP env_file exceeds 64 KiB: {resolved_env}")
+            if os.name != "nt" and stat.S_IMODE(resolved_env.stat().st_mode) & 0o077:
+                raise ValueError(
+                    f"MCP env_file must be owner-readable only: {resolved_env}"
+                )
+
+            for raw_line in resolved_env.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    raise ValueError(
+                        f"MCP env_file contains a malformed line: {resolved_env}"
+                    )
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                    raise ValueError(
+                        f"MCP env_file contains an invalid variable name: {key}"
+                    )
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                    value = value[1:-1]
+                env[key] = value
+
+        # Process environment has explicit precedence over env_file values.
+        env.update(os.environ)
+
+        for field_name in ("url", "token", "command"):
+            env_field = f"{field_name}_env"
+            if env_field in server:
+                variable = server.pop(env_field)
+                if not isinstance(variable, str) or not variable.strip():
+                    raise ValueError(
+                        f"MCP server entry {index} {env_field} must be "
+                        "a non-empty string"
+                    )
+                variable = variable.strip()
+                if variable not in env or not env[variable]:
+                    raise ValueError(
+                        f"MCP server entry {index} requires environment "
+                        f"variable '{variable}'"
+                    )
+                server[field_name] = env[variable]
+
+        def expand(value: Any) -> Any:
+            if isinstance(value, str):
+                pattern = re.compile(
+                    r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})"
+                )
+
+                def replace(match: re.Match[str]) -> str:
+                    variable = match.group(1) or match.group(2)
+                    if variable not in env or not env[variable]:
+                        raise ValueError(
+                            f"MCP server entry {index} requires environment "
+                            f"variable '{variable}'"
+                        )
+                    return env[variable]
+
+                return pattern.sub(replace, value)
+            if isinstance(value, list):
+                return [expand(item) for item in value]
+            if isinstance(value, dict):
+                return {key: expand(item) for key, item in value.items()}
+            return value
+
+        server = expand(server)
         servers.append(server)
     return servers
 

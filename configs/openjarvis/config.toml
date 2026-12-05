@@ -35,6 +35,7 @@ db_path = "~/.openjarvis/memory.db"
 
 [tools.mcp]
 enabled = true
+servers = "mcp-servers.json"
 
 # ═══════════════════════════════════════════════════════════════
 # PILLAR 4: Engine — The Inference Runtime

@@ -130,6 +130,26 @@ class TestLoaderTokenPlumbing:
             command=["mcp-server-foo", "--flag"]
         )
 
+    def test_stdio_server_passes_environment(self, _mock_mcp_stack):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {
+                    "name": "hanlp",
+                    "command": "/opt/venv/bin/python",
+                    "args": ["/opt/hanlp/server.py"],
+                    "env": {"HANLP_MODEL": "https://example.invalid/model.zip"},
+                }
+            ],
+        )
+        load_mcp_tools_from_config(cfg)
+        _mock_mcp_stack["stdio"].assert_called_once_with(
+            command=["/opt/venv/bin/python", "/opt/hanlp/server.py"],
+            env={"HANLP_MODEL": "https://example.invalid/model.zip"},
+        )
+
 
 class TestLoaderFiltering:
     def test_allowed_names_filter_applied(self, _mock_mcp_stack):
