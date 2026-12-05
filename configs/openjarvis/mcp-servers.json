@@ -1,0 +1,16 @@
+[
+  {
+    "name": "homeassistant",
+    "env_file": "~/.openjarvis/ha-mcp.env",
+    "url_env": "HA_MCP_URL"
+  },
+  {
+    "name": "hanlp-home",
+    "env_file": "~/.openjarvis/ha-mcp.env",
+    "command_env": "HANLP_PYTHON",
+    "args": ["${HANLP_SERVER}"],
+    "env": {
+      "HANLP_MODEL": "${HANLP_MODEL}"
+    }
+  }
+]
