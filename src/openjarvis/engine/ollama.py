@@ -125,6 +125,11 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         if host is None:
             env_host = os.environ.get("OLLAMA_HOST")
             host = env_host or self._DEFAULT_HOST
+        # OLLAMA_HOST is often written in Ollama's own form ("0.0.0.0:11434"),
+        # which has no scheme. httpx rejects such a base URL on every request,
+        # so add http:// when it is missing.
+        if host and "://" not in host:
+            host = f"http://{host}"
         self._host = host.rstrip("/")
         # Used by the shared async streaming plumbing (AsyncHTTPEngineMixin) so a
         # wedged token read is bounded by ``timeout`` instead of hanging the
