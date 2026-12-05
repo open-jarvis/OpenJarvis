@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, List, Optional
 
 import requests
 
+from openjarvis.core.ollama_host import normalize_ollama_host
+
 # numpy is imported lazily inside the functions that use it (not at module
 # load). The CLI imports this module eagerly via the deep-research command
 # chain, so a module-level `import numpy` makes a broken/slow numpy on Windows
@@ -57,7 +59,7 @@ class OllamaEmbedder:
         self._model = model
         if host is None:
             host = os.environ.get("OLLAMA_HOST") or DEFAULT_OLLAMA_HOST
-        self._host = host.rstrip("/")
+        self._host = normalize_ollama_host(host)
         self._timeout = timeout
         self._dim: Optional[int] = None
 

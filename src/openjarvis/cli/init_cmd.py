@@ -28,6 +28,7 @@ from openjarvis.core.config import (
     recommend_engine,
     recommend_model,
 )
+from openjarvis.core.ollama_host import normalize_ollama_host
 
 # Engines supported by ``jarvis init --engine``.
 _SUPPORTED_ENGINES = [
@@ -200,7 +201,9 @@ def _do_download(engine: str, model: str, spec, console: Console) -> None:
     import os
 
     if engine == "ollama":
-        host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+        host = normalize_ollama_host(
+            os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        )
         ollama_pull(host, model, console)
     elif engine == "llamacpp":
         repo = spec.metadata.get("hf_repo", "")
