@@ -14,7 +14,12 @@ collected, where the data goes, and how to enable or disable it.
 - **Installation ID** — one random UUID links install and usage events.
   A random identifier is not a guarantee of legal anonymity.
 - **No chat content, ever.** Only counts, timings, and feature names.
-- **Destination** — the configured PostHog endpoint; see below.
+- **Destination** — the configured PostHog endpoint; see below. No endpoint
+  and no write key are baked into the source tree or the installer: set
+  `[analytics] host` / `[analytics] key` in `config.toml`, or the
+  `OPENJARVIS_ANALYTICS_HOST` / `OPENJARVIS_ANALYTICS_KEY` environment
+  variables. With no destination configured, analytics stays off even if
+  consent was recorded.
 - **Documented retention policy: 365 days.** Enforcement is configured on
   the receiving service, rather than in the client.
 
@@ -135,12 +140,14 @@ recording are disabled. Installer beacons use fixed fields assembled separately.
 
 ## Where the data goes
 
-- The default runtime and Bash installer endpoint is
-  `https://34.231.106.201.sslip.io`, configured for the OpenJarvis team's
-  PostHog project.
-- Runtime deployments can override `[analytics] host`; installer deployments
-  can override `OPENJARVIS_ANALYTICS_HOST`. A configured endpoint alone does
-  not establish its hosting provider or server logging settings.
+- No endpoint is configured by default, in the runtime or in the Bash
+  installer: the destination has to be set explicitly, so a fork or a
+  downstream package never reports usage to somebody else's project.
+- Runtime deployments set `[analytics] host` and `[analytics] key` (or the
+  `OPENJARVIS_ANALYTICS_HOST` / `OPENJARVIS_ANALYTICS_KEY` environment
+  variables); installer deployments use the same environment variables.
+  A configured endpoint alone does not establish its hosting provider or
+  server logging settings.
 - **Never** sold, shared with advertisers, or used for anything other
   than improving OpenJarvis.
 
