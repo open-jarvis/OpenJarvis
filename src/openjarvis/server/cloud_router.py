@@ -14,6 +14,7 @@ from typing import Any, Sequence
 
 import httpx
 
+from openjarvis.core.ollama_host import normalize_ollama_host
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message
 
@@ -312,7 +313,9 @@ async def _stream_google(
 
 
 def _ollama_host() -> str:
-    return os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+    return normalize_ollama_host(
+        os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    )
 
 
 async def stream_local(

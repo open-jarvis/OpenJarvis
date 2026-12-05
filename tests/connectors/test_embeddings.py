@@ -33,3 +33,27 @@ def test_embedder_host_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
 
     explicit = embeddings.OllamaEmbedder(host="http://gpu-box:11434")
     assert explicit._host == "http://gpu-box:11434"
+
+
+def test_embedder_is_available_with_scheme_less_ollama_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scheme-less OLLAMA_HOST must not silently disable embeddings."""
+    seen: dict[str, str] = {}
+
+    class _Resp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"models": [{"name": "nomic-embed-text:latest"}]}
+
+    def fake_get(url: str, timeout: float) -> _Resp:
+        seen["url"] = url
+        return _Resp()
+
+    monkeypatch.setattr(embeddings.requests, "get", fake_get)
+    monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
+    emb = embeddings.OllamaEmbedder(model="nomic-embed-text")
+    assert emb.is_available() is True
+    assert seen["url"] == "http://127.0.0.1:11434/api/tags"
