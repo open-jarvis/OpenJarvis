@@ -175,3 +175,31 @@ def test_sync_handles_failure(connector):
 def test_disconnect_is_noop(connector):
     """disconnect() does nothing (local connector)."""
     connector.disconnect()  # should not raise
+
+
+# ---------------------------------------------------------------------------
+# Locale independence
+# ---------------------------------------------------------------------------
+
+
+def test_scripts_are_locale_independent():
+    """No localized names or dates, and no per-track loop."""
+    from openjarvis.connectors import apple_music as am
+
+    assert 'playlist "Library"' not in am._LIBRARY_CHECK_SCRIPT + am._TRACKS_SCRIPT
+    assert "played date of t as string" not in am._TRACKS_SCRIPT
+    assert "repeat with t in" not in am._TRACKS_SCRIPT
+
+
+def test_sync_since_accepts_timezone_aware_checkpoint(connector):
+    """A timezone-aware ``since`` must not raise against naive played dates."""
+    from datetime import timezone
+
+    rows = (
+        "Old|||A|||X|||100|||Rock|||1|||2020-01-01 10:00:00\n"
+        "New|||A|||X|||100|||Rock|||1|||2999-01-01 10:00:00\n"
+    )
+    since = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    with patch("openjarvis.connectors.apple_music._run_osascript", return_value=rows):
+        titles = " ".join(d.title for d in connector.sync(since=since))
+    assert "New" in titles and "Old" not in titles

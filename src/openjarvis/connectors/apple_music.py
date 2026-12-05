@@ -28,39 +28,56 @@ logger = logging.getLogger(__name__)
 
 _LIBRARY_CHECK_SCRIPT = """
 if application "Music" is running then
-    tell application "Music" to get name of playlist "Library"
+    tell application "Music" to get name of library playlist 1
 else
     error "Music is not running"
 end if
 """
 
 _TRACKS_SCRIPT = """
+-- ``as string`` dates are localized: build an ISO date from the components.
+-- Outside ``tell`` so ``time`` is not read as a Music property.
+on isoDate(d)
+    set secs to time of d
+    set pd to (year of d as string) & "-"
+    set pd to pd & text -2 thru -1 of ("0" & ((month of d) as integer))
+    set pd to pd & "-" & text -2 thru -1 of ("0" & (day of d))
+    set pd to pd & " " & text -2 thru -1 of ("0" & (secs div 3600))
+    set pd to pd & ":" & text -2 thru -1 of ("0" & ((secs mod 3600) div 60))
+    set pd to pd & ":" & text -2 thru -1 of ("0" & (secs mod 60))
+    return pd
+end isoDate
+
 if not (application "Music" is running) then
     error "Music is not running"
 end if
 tell application "Music"
-    set output to ""
-    set allTracks to every track of playlist "Library"
-    repeat with t in allTracks
-        set trackName to name of t
-        set trackArtist to artist of t
-        set trackAlbum to album of t
-        set trackDuration to duration of t
-        set trackGenre to genre of t
-        set trackPlayCount to played count of t
-        try
-            set pd to played date of t as string
-        on error
-            set pd to "never"
-        end try
-        set sep to "|||"
-        set row to trackName & sep & trackArtist & sep & trackAlbum
-        set row to row & sep & trackDuration & sep & trackGenre
-        set row to row & sep & trackPlayCount & sep & pd
-        set output to output & row & linefeed
-    end repeat
-    return output
+    -- One Apple event per property: a per-track loop times out on big libraries.
+    set p to library playlist 1
+    set ns to name of every track of p
+    set ars to artist of every track of p
+    set als to album of every track of p
+    set dus to duration of every track of p
+    set ges to genre of every track of p
+    set pcs to played count of every track of p
+    set pds to played date of every track of p
 end tell
+set output to ""
+set sep to "|||"
+repeat with i from 1 to count of ns
+    set pd to "never"
+    set d to item i of pds
+    if d is not missing value then
+        try
+            set pd to my isoDate(d)
+        end try
+    end if
+    set row to (item i of ns) & sep & (item i of ars) & sep & (item i of als)
+    set row to row & sep & (item i of dus) & sep & (item i of ges)
+    set row to row & sep & (item i of pcs) & sep & pd
+    set output to output & row & linefeed
+end repeat
+return output
 """
 
 
@@ -209,8 +226,9 @@ class AppleMusicConnector(BaseConnector):
             timestamp = played_date if played_date else datetime.now()
 
             # Apply since filter
+            # played_date is naive local time, since is timezone-aware
             if since is not None and played_date is not None:
-                if played_date <= since:
+                if played_date.astimezone() <= since.astimezone():
                     continue
 
             track_data = {
