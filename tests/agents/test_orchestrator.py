@@ -1040,3 +1040,75 @@ class TestOrchestratorLoopGuardPerRun:
             result = agent.run("What is 2+2?")
             assert result.tool_results[0].success is True
             assert result.tool_results[0].content == "4"
+
+
+class TestMaxTurnsFinalAnswer:
+    """On max_turns, synthesize a complete reply instead of a dangling fragment."""
+
+    def _engine(self, responses):
+        from tests.agents.fake_engine import FakeEngine
+
+        return FakeEngine(responses)
+
+    def test_max_turns_returns_clean_final_answer_not_fragment(self):
+        """The last turn's mid-sentence preamble must never be the reply.
+
+        Regression: the assistant used to "stop mid-sentence" (e.g. end on
+        "Ouvre ton explorateur de fichiers sur ") because the max_turns
+        fall-through returned the final turn's raw content verbatim.
+        """
+        responses = [
+            # Turn 1: preamble + a real tool call -> executes, loop continues.
+            {
+                "content": "Je vais vérifier.",
+                "tool_calls": [
+                    {"id": "c1", "name": "calculator",
+                     "arguments": '{"expression":"1+1"}'},
+                ],
+            },
+            # Turn 2 (last): a mid-sentence fragment + another tool call.
+            {
+                "content": "Ouvre ton explorateur de fichiers sur ",
+                "tool_calls": [
+                    {"id": "c2", "name": "calculator",
+                     "arguments": '{"expression":"2+2"}'},
+                ],
+            },
+            # The tool-free finalize generation: a complete answer.
+            {"content": "Voici la réponse complète : le résultat est 4."},
+        ]
+        agent = OrchestratorAgent(
+            self._engine(responses),
+            "test-model",
+            tools=[_CalculatorStub()],
+            max_turns=2,
+        )
+        result = agent.run("fais un truc")
+
+        assert result.metadata.get("max_turns_exceeded") is True
+        assert result.content == "Voici la réponse complète : le résultat est 4."
+        assert "Ouvre ton explorateur" not in result.content
+
+    def test_max_turns_falls_back_when_finalize_empty(self):
+        """If the closing generation yields nothing, don't crash or hang."""
+        responses = [
+            {
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "name": "calculator",
+                     "arguments": '{"expression":"1+1"}'},
+                ],
+            },
+            # Finalize call returns empty content.
+            {"content": ""},
+        ]
+        agent = OrchestratorAgent(
+            self._engine(responses),
+            "test-model",
+            tools=[_CalculatorStub()],
+            max_turns=1,
+        )
+        result = agent.run("fais un truc")
+
+        assert result.metadata.get("max_turns_exceeded") is True
+        assert result.content == "Maximum turns reached without a final answer."

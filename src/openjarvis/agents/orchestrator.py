@@ -620,8 +620,18 @@ class OrchestratorAgent(ToolUsingAgent):
                         )
                     )
 
-        # Max turns exceeded
-        final_content = self._strip_think_tags(content) if content else ""
+        # Max turns exceeded. `content` here is the LAST turn's raw output,
+        # which is almost always unusable as a reply: either empty (the turn
+        # ended on a tool call) or a mid-sentence preamble left over after a
+        # tool call was stripped from it ("Ouvre ton explorateur de fichiers
+        # sur "). Returning it verbatim is what made the assistant "stop
+        # mid-sentence". Instead, ask the model once more — with NO tools —
+        # for a complete final answer that wraps up what it has gathered.
+        final_content = self._finalize_after_max_turns(messages, content)
+        if final_content is not None:
+            total_completion_tokens += self._last_finalize_completion_tokens
+        else:
+            final_content = self._strip_think_tags(content) if content else ""
         self._emit_turn_end(turns=turns, max_turns_exceeded=True)
         return AgentResult(
             content=final_content or "Maximum turns reached without a final answer.",
@@ -634,6 +644,47 @@ class OrchestratorAgent(ToolUsingAgent):
                 "total_tokens": total_prompt_tokens + total_completion_tokens,
             },
         )
+
+    def _finalize_after_max_turns(
+        self,
+        messages: List[Message],
+        last_content: str,
+    ) -> Optional[str]:
+        """Generate one clean, tool-free closing answer after max_turns.
+
+        Returns the finalized text, or ``None`` if the extra generation
+        produced nothing usable (caller then falls back to ``last_content``).
+        Records the completion tokens of this call on
+        ``self._last_finalize_completion_tokens`` so the caller can account
+        for them.
+        """
+        self._last_finalize_completion_tokens = 0
+        try:
+            nudge = (
+                "Tu as atteint la limite d'étapes avec tes outils. Donne "
+                "maintenant ta réponse finale complète à l'utilisateur, en "
+                "texte clair et en phrases terminées, sans appeler d'outil et "
+                "sans balise. Appuie-toi sur ce que tu as déjà trouvé."
+            )
+            # Keep the partial preamble in context so the model can finish the
+            # thought it started, but never show that fragment on its own.
+            convo = list(messages)
+            if last_content and last_content.strip():
+                convo.append(Message(role=Role.ASSISTANT, content=last_content))
+            convo.append(Message(role=Role.USER, content=nudge))
+
+            result = self._generate(convo)  # no tools -> no tool calls
+            self._last_finalize_completion_tokens = result.get("usage", {}).get(
+                "completion_tokens", 0
+            )
+            # Honour finish_reason == "length" so the closing answer itself is
+            # never cut off mid-sentence.
+            text = self._check_continuation(result, convo)
+            text = self._strip_think_tags(text)
+            return text.strip() or None
+        except Exception:
+            logger.debug("Final answer synthesis failed", exc_info=True)
+            return None
 
 
 __all__ = ["OrchestratorAgent"]
