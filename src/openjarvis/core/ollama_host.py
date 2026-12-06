@@ -8,6 +8,10 @@ host through this one function.
 
 from __future__ import annotations
 
+import os
+
+DEFAULT_OLLAMA_HOST = "http://localhost:11434"
+
 
 def normalize_ollama_host(host: str) -> str:
     """Return ``host`` as an HTTP base URL with no trailing slash.
@@ -16,7 +20,12 @@ def normalize_ollama_host(host: str) -> str:
     ``http://127.0.0.1:11434``. An empty string is returned unchanged so the
     caller can apply its own default.
     """
-    host = host.rstrip("/")
+    host = host.strip().rstrip("/")
     if host and "://" not in host:
         host = f"http://{host}"
     return host
+
+
+def ollama_host_from_env(default: str = DEFAULT_OLLAMA_HOST) -> str:
+    """Resolve the environment setting, using the default when it is blank."""
+    return normalize_ollama_host(os.environ.get("OLLAMA_HOST", "")) or default

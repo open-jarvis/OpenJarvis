@@ -19,7 +19,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from openjarvis.core.config import DEFAULT_CONFIG_DIR, load_config
-from openjarvis.core.ollama_host import normalize_ollama_host
+from openjarvis.core.ollama_host import normalize_ollama_host, ollama_host_from_env
 from openjarvis.core.registry import ModelRegistry
 from openjarvis.engine import discover_engines, discover_models
 from openjarvis.intelligence import merge_discovered_models, register_builtin_models
@@ -234,11 +234,8 @@ def pull(model_name: str, engine: str | None) -> None:
     engine = engine or config.engine.default or "ollama"
 
     if engine == "ollama":
-        host = normalize_ollama_host(
-            config.engine.ollama_host
-            or os.environ.get("OLLAMA_HOST")
-            or "http://localhost:11434"
-        )
+        host = normalize_ollama_host(config.engine.ollama_host or "")
+        host = host or ollama_host_from_env()
         if not ollama_pull(host, model_name, console):
             sys.exit(1)
     elif engine in ("llamacpp", "mlx"):

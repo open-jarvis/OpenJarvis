@@ -10,7 +10,7 @@ from typing import Any, Dict, List
 
 import httpx
 
-from openjarvis.core.ollama_host import normalize_ollama_host
+from openjarvis.core.ollama_host import normalize_ollama_host, ollama_host_from_env
 from openjarvis.core.registry import EngineRegistry
 from openjarvis.core.types import Message
 from openjarvis.engine._base import (
@@ -123,10 +123,9 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         timeout: float = 1800.0,
     ) -> None:
         # Priority: explicit host (from config.toml) > OLLAMA_HOST env var > default
-        if host is None:
-            env_host = os.environ.get("OLLAMA_HOST")
-            host = env_host or self._DEFAULT_HOST
-        self._host = normalize_ollama_host(host)
+        self._host = normalize_ollama_host(host or "") or ollama_host_from_env(
+            self._DEFAULT_HOST
+        )
         # Used by the shared async streaming plumbing (AsyncHTTPEngineMixin) so a
         # wedged token read is bounded by ``timeout`` instead of hanging the
         # single event loop for the httpx default.
