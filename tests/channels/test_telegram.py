@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from openjarvis.channels._stubs import ChannelStatus
+from openjarvis.channels._stubs import ChannelStatus, OutboundDocument
 from openjarvis.channels.telegram import TelegramChannel
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.registry import ChannelRegistry
@@ -269,6 +269,55 @@ class TestSend:
             # When channel is empty, conversation_id is the chat id, so it must
             # not also be used as a self-referential reply id.
             assert "reply_to_message_id" not in payload
+
+
+class TestSendDocument:
+    def test_uploads_multipart_document_with_caption_and_reply(self, tmp_path):
+        path = tmp_path / "report.pdf"
+        path.write_bytes(b"report")
+        document = OutboundDocument(path, "report.pdf", "Monthly report", 6)
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"ok": True}
+        channel = TelegramChannel(bot_token="123:ABC")
+
+        with patch("httpx.post", return_value=response) as post:
+            assert channel.send_document(
+                "12345678", document, conversation_id="55"
+            )
+
+        call = post.call_args
+        assert call[0][0].endswith("/sendDocument")
+        assert call[1]["data"] == {
+            "chat_id": "12345678",
+            "caption": "Monthly report",
+            "reply_to_message_id": "55",
+        }
+        filename, handle, mime = call[1]["files"]["document"]
+        assert filename == "report.pdf"
+        assert mime == "application/pdf"
+        assert handle.closed
+
+    def test_rejects_oversized_document_without_request(self, tmp_path):
+        path = tmp_path / "large.bin"
+        path.write_bytes(b"12345")
+        document = OutboundDocument(path, "large.bin", "", 5)
+        channel = TelegramChannel(bot_token="123:ABC", max_document_size_bytes=4)
+
+        with patch("httpx.post") as post:
+            assert channel.send_document("123", document) is False
+            post.assert_not_called()
+
+    def test_api_failure_does_not_expose_response(self, tmp_path, caplog):
+        path = tmp_path / "report.pdf"
+        path.write_bytes(b"report")
+        document = OutboundDocument(path, "report.pdf", "", 6)
+        response = MagicMock(status_code=400, text="token=secret")
+        channel = TelegramChannel(bot_token="123:ABC")
+
+        with patch("httpx.post", return_value=response):
+            assert channel.send_document("123", document) is False
+
+        assert "token=secret" not in caplog.text
 
 
 class TestStatus:

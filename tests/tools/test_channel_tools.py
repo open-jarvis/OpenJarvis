@@ -7,11 +7,17 @@ import pytest
 from openjarvis.channels._stubs import (
     BaseChannel,
     ChannelHandler,
+    OutboundDocument,
     ChannelStatus,
+)
+from openjarvis.channels.delivery_context import (
+    ChannelDeliveryContext,
+    bind_delivery_context,
 )
 from openjarvis.mcp.server import MCPServer
 from openjarvis.tools.channel_tools import (
     ChannelListTool,
+    ChannelSendDocumentTool,
     ChannelSendTool,
     ChannelStatusTool,
 )
@@ -38,6 +44,18 @@ class _MockChannel(BaseChannel):
             {
                 "channel": channel,
                 "content": content,
+                "conversation_id": conversation_id,
+            }
+        )
+        return True
+
+    def send_document(
+        self, channel, document: OutboundDocument, *, conversation_id=""
+    ) -> bool:
+        self._sent.append(
+            {
+                "channel": channel,
+                "document": document,
                 "conversation_id": conversation_id,
             }
         )
@@ -135,6 +153,69 @@ class TestChannelSendTool:
 
     def test_tool_id(self):
         assert ChannelSendTool.tool_id == "channel_send"
+
+
+class TestChannelSendDocumentTool:
+    def test_schema_does_not_expose_destination(self):
+        spec = ChannelSendDocumentTool().spec
+        assert spec.parameters["required"] == ["path"]
+        assert set(spec.parameters["properties"]) == {"path", "caption"}
+
+    def test_requires_current_channel_context(self, channel, tmp_path):
+        document = tmp_path / "report.pdf"
+        document.write_bytes(b"report")
+        result = ChannelSendDocumentTool(channel, [str(tmp_path)]).execute(
+            path=str(document)
+        )
+        assert result.success is False
+        assert "current channel conversation" in result.content.lower()
+
+    def test_sends_allowed_document_to_current_chat(self, channel, tmp_path):
+        document = tmp_path / "report.pdf"
+        document.write_bytes(b"report")
+        tool = ChannelSendDocumentTool(channel, [str(tmp_path)])
+
+        with bind_delivery_context(
+            ChannelDeliveryContext("mock", "chat-123", "message-9")
+        ):
+            result = tool.execute(path="report.pdf", caption="Monthly report")
+
+        assert result.success is True
+        sent = channel._sent[0]
+        assert sent["channel"] == "chat-123"
+        assert sent["conversation_id"] == "message-9"
+        assert sent["document"].path == document.resolve()
+        assert sent["document"].filename == "report.pdf"
+        assert sent["document"].caption == "Monthly report"
+
+    def test_rejects_empty_allowed_dirs(self, channel, tmp_path):
+        document = tmp_path / "report.pdf"
+        document.write_bytes(b"report")
+        with bind_delivery_context(ChannelDeliveryContext("mock", "chat", "msg")):
+            result = ChannelSendDocumentTool(channel, []).execute(path=str(document))
+        assert result.success is False
+
+    def test_rejects_path_outside_allowed_dirs(self, channel, tmp_path):
+        allowed = tmp_path / "allowed"
+        allowed.mkdir()
+        document = tmp_path / "secret.pdf"
+        document.write_bytes(b"secret")
+        with bind_delivery_context(ChannelDeliveryContext("mock", "chat", "msg")):
+            result = ChannelSendDocumentTool(channel, [str(allowed)]).execute(
+                path=str(document)
+            )
+        assert result.success is False
+        assert str(document) not in result.content
+
+    def test_rejects_sensitive_file(self, channel, tmp_path):
+        document = tmp_path / ".env"
+        document.write_text("TOKEN=secret")
+        with bind_delivery_context(ChannelDeliveryContext("mock", "chat", "msg")):
+            result = ChannelSendDocumentTool(channel, [str(tmp_path)]).execute(
+                path=str(document)
+            )
+        assert result.success is False
+        assert "TOKEN" not in result.content
 
 
 class TestChannelListTool:
