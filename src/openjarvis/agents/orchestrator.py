@@ -456,6 +456,31 @@ class OrchestratorAgent(ToolUsingAgent):
             content = result.get("content", "")
             raw_tool_calls = result.get("tool_calls", [])
 
+            # Local models sometimes write a tool call as text in their answer
+            # (<use_mcp_tool>, <tool_call>) instead of calling the tool; that
+            # text then reached the user as markup to copy by hand.
+            if not raw_tool_calls and content and self._tools:
+                from openjarvis.agents.text_tool_calls import (
+                    broken_call_feedback,
+                    extract_text_tool_calls,
+                )
+
+                found = extract_text_tool_calls(
+                    content, (t.spec.name for t in self._tools)
+                )
+                if found.calls:
+                    raw_tool_calls = found.calls
+                    content = found.content
+                elif found.broken and _turn < self._max_turns - 1:
+                    messages.append(Message(role=Role.ASSISTANT, content=content))
+                    messages.append(
+                        Message(
+                            role=Role.USER,
+                            content=broken_call_feedback(found.broken),
+                        )
+                    )
+                    continue
+
             # No tool calls -> check continuation, then final answer
             if not raw_tool_calls:
                 content = self._check_continuation(result, messages)
