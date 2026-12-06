@@ -1130,6 +1130,39 @@ class ProxmoxToolConfig:
 
 
 @dataclass(slots=True)
+class SshHostConfig:
+    """One machine the ssh_exec tool is allowed to reach.
+
+    The point is a *uniform, reliable* connection: ``dest`` is an SSH
+    destination the user's own ``~/.ssh/config`` already resolves (an alias
+    such as ``vm100``) or a plain ``user@host``. The tool reuses exactly the
+    same ``ssh`` invocation that already works from the terminal, so there is
+    nothing new to break.
+    """
+
+    name: str = ""  # alias the model/user uses, e.g. "vm100"
+    dest: str = ""  # ssh destination; empty = same as name
+    port: int = 0  # 0 = ssh default / ~/.ssh/config
+    identity_file: str = ""  # empty = ssh default / ~/.ssh/config
+    description: str = ""  # one line shown to the model (OS, role)
+
+
+@dataclass(slots=True)
+class SshExecToolConfig:
+    """Run shell commands on the user's own machines over SSH.
+
+    Deliberately the opposite of the proxmox tool: free-form commands, so the
+    assistant can actually work on the user's hardware. Safety comes from a
+    fixed host allowlist, a catastrophic-command guard (``guard``), and a full
+    action log — not from crippling what can be run.
+    """
+
+    hosts: List[SshHostConfig] = field(default_factory=list)
+    guard: bool = True  # block obviously destructive commands (rm -rf /, mkfs…)
+    timeout: int = 60  # seconds per command
+
+
+@dataclass(slots=True)
 class ToolsConfig:
     """Tools primitive settings — wraps storage and MCP configuration."""
 
@@ -1138,6 +1171,7 @@ class ToolsConfig:
     browser: BrowserConfig = field(default_factory=BrowserConfig)
     weather: WeatherToolConfig = field(default_factory=WeatherToolConfig)
     proxmox: ProxmoxToolConfig = field(default_factory=ProxmoxToolConfig)
+    ssh_exec: SshExecToolConfig = field(default_factory=SshExecToolConfig)
     enabled: str = ""  # comma-separated default tools
 
 
@@ -2590,6 +2624,8 @@ __all__ = [
     "WebhookChannelConfig",
     "WeatherToolConfig",
     "ProxmoxToolConfig",
+    "SshHostConfig",
+    "SshExecToolConfig",
     "WhatsAppBaileysChannelConfig",
     "WhatsAppChannelConfig",
     "WorkflowConfig",

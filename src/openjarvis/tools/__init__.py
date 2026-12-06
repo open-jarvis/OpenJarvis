@@ -21,6 +21,7 @@ _BUILTIN_TOOL_MODULES = (
     "web_search",
     "weather",
     "proxmox",
+    "ssh_exec",
     "fx_macro",
     "code_interpreter",
     "code_interpreter_docker",

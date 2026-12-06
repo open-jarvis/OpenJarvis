@@ -296,6 +296,12 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
         Capability.FILE_WRITE,
     ],
     "queue_action": [Capability.MEMORY_WRITE],
+    # Free-form shell commands on the user's own machines over SSH.
+    "ssh_exec": [
+        Capability.NETWORK_FETCH,
+        Capability.SYSTEM_ADMIN,
+        Capability.CODE_EXECUTE,
+    ],
     "record_decision": [Capability.SYSTEM_ADMIN, Capability.MEMORY_WRITE],
     "repl": [Capability.CODE_EXECUTE],
     "resume_scheduled_task": [Capability.SCHEDULE_CREATE],
