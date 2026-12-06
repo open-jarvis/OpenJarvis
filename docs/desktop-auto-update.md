@@ -34,6 +34,26 @@ Windows ARM64 releases use an NSIS `arm64-setup.exe` installer, with a separate
 Release verification requires both entries and their matching signature assets,
 so an ARM64 app cannot be offered an x64 package by the release manifest.
 
+On Windows the updater launches the installer and exits the app immediately,
+and the installer replaces the bundled `ollama.exe` and `lib\ollama` runtime.
+The app therefore downloads first, stops its own Ollama process tree
+(`prepare_update_install`), and only then installs. The NSIS and MSI installers
+also run
+[`stop-bundled-ollama.ps1`](../frontend/src-tauri/windows/stop-bundled-ollama.ps1),
+which stops any `ollama.exe` or `lib\ollama` process running from the install
+folder; this covers updates started by releases without that step. The folder
+is passed as the script's working directory, never as script text, and paths
+are compared literally, so names with spaces, apostrophes or brackets are safe
+and a separately installed Ollama is never touched. If a process cannot be
+stopped, the installer stops before replacing any file: MSI fails the
+installation, NSIS offers Retry/Cancel, or aborts when silent. PR CI
+(`test-windows-x64-install`) runs
+[`verify-windows-install.ps1`](../frontend/src-tauri/scripts/verify-windows-install.ps1)
+to check a fresh install, an update while the installed Ollama is running, and
+an uninstall for both x64 formats, in a folder named `Open Jarvis [nsis] O'Brien`
+(or `[msi]`), and checks that an Ollama in the same path without brackets keeps
+running.
+
 ## How releases reach the update endpoint
 
 The `Desktop Build & Release` GitHub Action
