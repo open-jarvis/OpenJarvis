@@ -24,6 +24,7 @@ class PPCResult:
     stages: list[str]
     rollouts: list[str]
     adopted_tree: dict[str, Any]
+    selected_label: str
 
 
 def run_parallel_ppc(
@@ -151,6 +152,7 @@ def run_parallel_ppc(
         stages=stages,
         rollouts=rollouts,
         adopted_tree=adopted_tree,
+        selected_label=selected,
     )
 
 
