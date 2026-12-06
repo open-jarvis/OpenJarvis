@@ -13,7 +13,7 @@ import json
 import socket
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
@@ -338,6 +338,10 @@ class NewsRSSConnector(BaseConnector):
     ) -> Iterator[Document]:
         """Yield Documents for recent items across all configured feeds."""
         feeds = self._load_config()
+        if since is not None:
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=timezone.utc)
+            since = since.astimezone(timezone.utc)
 
         for feed in feeds:
             feed_name = feed.get("name", "Unknown Feed")
@@ -355,8 +359,12 @@ class NewsRSSConnector(BaseConnector):
                 pub_dt = _parse_pub_date(item["pubDate"])
 
                 # Filter by since if the date is parseable
-                if since and pub_dt and pub_dt.replace(tzinfo=None) < since:
-                    continue
+                if since and pub_dt:
+                    pub_utc = pub_dt
+                    if pub_utc.tzinfo is None:
+                        pub_utc = pub_utc.replace(tzinfo=timezone.utc)
+                    if pub_utc.astimezone(timezone.utc) < since:
+                        continue
 
                 title = item["title"] or "Untitled"
                 doc_id = f"rss-{feed_name}-{title[:40]}"
