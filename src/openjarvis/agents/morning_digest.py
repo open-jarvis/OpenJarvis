@@ -171,19 +171,29 @@ class MorningDigestAgent(ToolUsingAgent):
         **kwargs: Any,
     ) -> AgentResult:
         self._emit_turn_start(input)
+        frozen_collect = kwargs.get("frozen_collect")
+        delivery = kwargs.get("delivery", True)
 
         # Step 1: Collect data from connectors. WhatsApp desktop messages
         # are classified locally below; the collect tool must not see them
         # without an engine, and it cannot receive the engine over JSON.
         sources = self._resolve_sources()
-        collect_sources = [source for source in sources if source != "whatsapp_desktop"]
-        collect_call = ToolCall(
-            id="digest-collect-1",
-            name="digest_collect",
-            arguments=json.dumps({"sources": collect_sources, "hours_back": 24}),
-        )
-        collect_result = self._executor.execute(collect_call)
-        collected_data = self._merge_whatsapp(collect_result.content)
+        collect_result = None
+        if frozen_collect is not None:
+            collected_data = frozen_collect
+        else:
+            collect_sources = [
+                source for source in sources if source != "whatsapp_desktop"
+            ]
+            collect_call = ToolCall(
+                id="digest-collect-1",
+                name="digest_collect",
+                arguments=json.dumps(
+                    {"sources": collect_sources, "hours_back": 24}
+                ),
+            )
+            collect_result = self._executor.execute(collect_call)
+            collected_data = self._merge_whatsapp(collect_result.content)
 
         # Step 2: Synthesize narrative via LLM
         system_prompt = self._build_system_prompt()
@@ -232,6 +242,19 @@ class MorningDigestAgent(ToolUsingAgent):
                 narrative = self._strip_think_tags(result.get("content", ""))
         except Exception:  # noqa: BLE001
             pass  # Evaluator failure shouldn't block digest delivery
+
+        if not delivery:
+            tool_results = [collect_result] if collect_result is not None else []
+            self._emit_turn_end(turns=1)
+            return AgentResult(
+                content=narrative,
+                tool_results=tool_results,
+                turns=1,
+                metadata={
+                    "audio_path": "",
+                    "sources_used": sources,
+                },
+            )
 
         # Step 3: Generate audio via TTS
         # Strip any markdown that slipped through (##, *, -, etc.)
