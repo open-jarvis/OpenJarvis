@@ -128,7 +128,7 @@ class Harness2NightRunner:
                     reference_artifact_text=reference_text,
                     library_dir=library_dir,
                 )
-            except (ImproverValidationError, AssertionError) as exc:
+            except (ImproverValidationError, AssertionError, ValueError, TypeError) as exc:
                 append_audit(
                     {"op": "kept_base", "reason": "ppc_failed", "detail": str(exc), "night_id": night_id},
                     self._root,

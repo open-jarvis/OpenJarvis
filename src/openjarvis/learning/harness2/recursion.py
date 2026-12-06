@@ -173,8 +173,16 @@ def _stage_tree(
     cap: int,
 ) -> dict[str, Any]:
     """Validate improver output; retry produce once; else inherit base harness."""
+    from openjarvis.learning.harness2.improver import ImproverValidationError
+
     for _ in range(2):
-        candidate = produce()
+        try:
+            candidate = produce()
+        except ImproverValidationError:
+            raise
+        except (ValueError, TypeError):
+            # Malformed model JSON mid-stage → retry / fall back to base.
+            continue
         if not validate_tree(candidate, always_on_char_cap=cap):
             return candidate
     return copy.deepcopy(base_tree)

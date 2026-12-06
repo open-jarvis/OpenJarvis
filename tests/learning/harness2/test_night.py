@@ -219,6 +219,49 @@ def test_ppc_failure_kept_base_without_crash(tmp_path, monkeypatch):
     assert not active_tree_path().is_dir()
 
 
+def test_ppc_value_error_kept_base_without_crash(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    recent = datetime.now(timezone.utc) - timedelta(hours=1)
+    store = _seed_store(tmp_path / "digest.db", recent)
+
+    from openjarvis.learning.harness2.improver import ImproverValidationError
+
+    class _BadJsonImprover(FakeImprover):
+        def compose(self, evidence_dir, base_tree, inv_tree, dom_tree):  # type: ignore[override]
+            raise ImproverValidationError("tree field must be an object")
+
+    runner = Harness2NightRunner(
+        store=store,
+        collect_fn=lambda: "payload",
+        improver=_BadJsonImprover(),
+        solver=_stub_solver,
+    )
+    result = runner.run_night(force=True)
+    assert result.outcome == "kept_base"
+    assert "tree field must be an object" in result.detail
+
+
+def test_stage_value_error_falls_back_inside_ppc(tmp_path, monkeypatch):
+    """Malformed compose replies are inherited as base; night still completes."""
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    recent = datetime.now(timezone.utc) - timedelta(hours=1)
+    store = _seed_store(tmp_path / "digest.db", recent)
+
+    class _BadCompose(FakeImprover):
+        def compose(self, evidence_dir, base_tree, inv_tree, dom_tree):  # type: ignore[override]
+            raise ValueError("tree field must be an object")
+
+    runner = Harness2NightRunner(
+        store=store,
+        collect_fn=lambda: "payload",
+        improver=_BadCompose(),
+        solver=_stub_solver,
+    )
+    result = runner.run_night(dry_night=True, force=True)
+    assert result.outcome == "completed"
+    assert result.adopted is False
+
+
 def test_disabled_skips_unless_force(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
     result = Harness2NightRunner().run_night()

@@ -276,9 +276,17 @@ class LocalChatImprover:
     def _tree_with_retry(self, prompt: str, base_tree: dict[str, Any]) -> dict[str, Any]:
         last_errors: list[str] = []
         current = prompt
-        for attempt in range(2):
+        for _attempt in range(2):
             raw = self._complete(current)
-            tree = _parse_tree_response(raw, base_tree)
+            try:
+                tree = _parse_tree_response(raw, base_tree)
+            except ValueError as exc:
+                last_errors = [str(exc)]
+                current = (
+                    f"{prompt}\n\nPrevious reply was invalid: {exc}. "
+                    'Return JSON {"tree": {<object>}} or {"action":"KEEP_BASE"}.'
+                )
+                continue
             if tree is None:
                 return copy.deepcopy(base_tree)
             errors = validate_tree(tree, always_on_char_cap=self._cap)
@@ -287,7 +295,7 @@ class LocalChatImprover:
             last_errors = errors
             current = (
                 f"{prompt}\n\nPrevious JSON was invalid: {errors}. "
-                "Return corrected full tree JSON or {\"action\":\"KEEP_BASE\"}."
+                'Return corrected full tree JSON or {"action":"KEEP_BASE"}.'
             )
         raise ImproverValidationError(
             f"improver tree failed validation after retry: {last_errors}"
@@ -342,13 +350,30 @@ def _parse_tree_response(raw: str, base_tree: dict[str, Any]) -> dict[str, Any] 
     if isinstance(data, dict) and data.get("action") == KEEP_BASE:
         return None
     if isinstance(data, dict) and "tree" in data:
-        tree = data["tree"]
-        if not isinstance(tree, dict):
+        tree = _coerce_tree_object(data["tree"])
+        if tree is None:
             raise ValueError("tree field must be an object")
         return _normalize_tree(tree, base_tree)
     if isinstance(data, dict):
         return _normalize_tree(data, base_tree)
     raise ValueError("unrecognized improver JSON shape")
+
+
+def _coerce_tree_object(value: Any) -> dict[str, Any] | None:
+    """Accept a dict, or a JSON string that decodes to a dict (common LLM slip)."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
 
 
 def _normalize_tree(tree: dict[str, Any], base_tree: dict[str, Any]) -> dict[str, Any]:

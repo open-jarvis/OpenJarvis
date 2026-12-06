@@ -174,6 +174,37 @@ def test_local_chat_improver_raises_after_failed_retry(tmp_path: Path) -> None:
         LocalChatImprover(complete=complete).propose("inv", ev, tree)
 
 
+def test_local_chat_improver_retries_then_raises_on_non_object_tree(
+    tmp_path: Path,
+) -> None:
+    """Live models sometimes return {"tree": "..."} or {"tree": []}; must not crash."""
+    ev = _evidence_with_collect(tmp_path, "c")
+    tree = _minimal_tree()
+    attempts = 0
+
+    def complete(_prompt: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        return json.dumps({"tree": "not-an-object"})
+
+    with pytest.raises(ImproverValidationError):
+        LocalChatImprover(complete=complete).compose(ev, tree, tree, tree)
+    assert attempts == 2
+
+
+def test_local_chat_improver_coerces_tree_json_string(tmp_path: Path) -> None:
+    ev = _evidence_with_collect(tmp_path, "c")
+    tree = _minimal_tree()
+    edited = copy.deepcopy(tree)
+    edited["guardrails.md"] = "from nested string"
+
+    def complete(_prompt: str) -> str:
+        return json.dumps({"tree": json.dumps(edited)})
+
+    out = LocalChatImprover(complete=complete).compose(ev, tree, tree, tree)
+    assert out["guardrails.md"] == "from nested string"
+
+
 def test_compose_merges_inv_and_dom(tmp_path: Path) -> None:
     ev = _evidence_with_collect(tmp_path, "c")
     base = _minimal_tree()
