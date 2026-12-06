@@ -89,6 +89,40 @@ def test_obs_truncation_default_limit(tmp_path: Path) -> None:
     assert parsed["obs"].endswith("x")
 
 
+def test_rejects_pass_rate_in_trajectory(tmp_path: Path) -> None:
+    traj = tmp_path / "traj.jsonl"
+    traj.write_text(json.dumps({"pass_rate": 0.5}) + "\n", encoding="utf-8")
+    view = RunView(
+        label="base1",
+        run_dir=tmp_path,
+        delivered=False,
+        artifact_text="ok",
+        trajectory_path=traj,
+    )
+    with pytest.raises(EvidenceForbiddenError):
+        build_evidence_dir(
+            tmp_path / "ev",
+            task_text="t",
+            collect_payload="c",
+            run_views=[view],
+            library_dir=None,
+        )
+
+
+def test_rejects_grader_in_library(tmp_path: Path) -> None:
+    lib = tmp_path / "library"
+    lib.mkdir()
+    (lib / "EXPERIENCE.md").write_text("tune the grader threshold\n", encoding="utf-8")
+    with pytest.raises(EvidenceForbiddenError):
+        build_evidence_dir(
+            tmp_path / "ev",
+            task_text="t",
+            collect_payload="c",
+            run_views=[],
+            library_dir=lib,
+        )
+
+
 def test_library_dir_copied(tmp_path: Path) -> None:
     lib = tmp_path / "library"
     lib.mkdir()

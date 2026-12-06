@@ -45,6 +45,7 @@ def build_evidence_dir(
 
     if library_dir is not None:
         shutil.copytree(library_dir, context / "library", dirs_exist_ok=True)
+        _scan_library_for_forbidden(context / "library")
 
     for view in run_views:
         _reject_forbidden_text(view.artifact_text)
@@ -55,10 +56,9 @@ def build_evidence_dir(
         (run_dir / "artifact.md").write_text(view.artifact_text, encoding="utf-8")
         if view.trajectory_path is not None and view.trajectory_path.is_file():
             raw = view.trajectory_path.read_text(encoding="utf-8")
-            (run_dir / "trajectory.txt").write_text(
-                _truncate_obs_in_trajectory(raw, limit),
-                encoding="utf-8",
-            )
+            truncated = _truncate_obs_in_trajectory(raw, limit)
+            _reject_forbidden_text(truncated)
+            (run_dir / "trajectory.txt").write_text(truncated, encoding="utf-8")
 
     return dest
 
@@ -86,6 +86,13 @@ def redact_for_cloud(evidence_dir: Path) -> Path:
 def _reject_forbidden_text(text: str) -> None:
     if _FORBIDDEN_FIELD_RE.search(text):
         raise EvidenceForbiddenError("grader-like fields are forbidden in evidence")
+
+
+def _scan_library_for_forbidden(library_root: Path) -> None:
+    for path in sorted(library_root.rglob("*")):
+        if not path.is_file():
+            continue
+        _reject_forbidden_text(path.read_text(encoding="utf-8"))
 
 
 def _write_run_meta(path: Path, meta: dict) -> None:
