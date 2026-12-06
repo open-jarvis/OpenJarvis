@@ -506,3 +506,30 @@ class TestOllamaStreamHttpErrorMapping:
         # First request had tools (400), second retried without them (200).
         assert calls == [True, False]
         assert any(c.content == "recovered" for c in chunks)
+
+
+class TestOllamaHostNormalization:
+    """OLLAMA_HOST may be given without a scheme, as Ollama's own CLI accepts it."""
+
+    def test_env_host_without_scheme_gets_http(self, monkeypatch) -> None:
+        monkeypatch.setenv("OLLAMA_HOST", "0.0.0.0:11434")
+        assert OllamaEngine()._host == "http://0.0.0.0:11434"
+
+    def test_explicit_host_without_scheme_gets_http(self) -> None:
+        assert (
+            OllamaEngine(host="192.168.1.5:11434")._host == "http://192.168.1.5:11434"
+        )
+
+    def test_full_url_is_unchanged(self) -> None:
+        assert OllamaEngine(host="https://ollama.example.com/")._host == (
+            "https://ollama.example.com"
+        )
+
+    def test_health_works_with_scheme_less_env_host(self, monkeypatch) -> None:
+        monkeypatch.setenv("OLLAMA_HOST", "testhost:11434")
+        engine = OllamaEngine()
+        with respx.mock:
+            respx.get("http://testhost:11434/api/tags").mock(
+                return_value=httpx.Response(200, json={"models": []})
+            )
+            assert engine.health() is True
