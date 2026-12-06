@@ -5,16 +5,11 @@ from typing import Any
 from openjarvis.agents.digest_store import DigestArtifact, DigestStore
 from openjarvis.learning.harness2.adopt import active_tree_path
 from openjarvis.learning.harness2.audit import read_audit_events
-from openjarvis.learning.harness2.bootstrap import bootstrap_tree
 from openjarvis.learning.harness2.improver import Experience, FakeImprover
 from openjarvis.learning.harness2.lock import NightLock
 from openjarvis.learning.harness2.night import Harness2NightRunner
 from openjarvis.learning.harness2.paths import harness2_root
-from openjarvis.learning.harness2.tree import fingerprint, load_tree, write_tree
-
-
-def _minimal_tree() -> dict:
-    return bootstrap_tree("jarvis", ["calendar"], "sir")
+from openjarvis.learning.harness2.tree import load_tree
 
 
 def _stub_solver(_messages: list[dict[str, str]]) -> str:
@@ -67,7 +62,7 @@ def test_no_digests_in_lookback_skips_without_adopt(tmp_path, monkeypatch):
         solver=_stub_solver,
     )
 
-    result = runner.run_night()
+    result = runner.run_night(force=True)
 
     assert result.outcome == "skipped"
     assert result.detail == "skipped:no_task"
@@ -87,12 +82,12 @@ def test_happy_path_adopts_unless_dry_night(tmp_path, monkeypatch):
         solver=_stub_solver,
     )
 
-    dry = runner.run_night(dry_night=True)
+    dry = runner.run_night(dry_night=True, force=True)
     assert dry.outcome == "completed"
     assert dry.adopted is False
     assert not active_tree_path().is_dir()
 
-    live = runner.run_night(dry_night=False)
+    live = runner.run_night(dry_night=False, force=True)
     assert live.outcome == "completed"
     assert live.adopted is True
     assert active_tree_path().is_dir()
@@ -117,7 +112,7 @@ def test_lock_held_skips(tmp_path, monkeypatch):
         lock=lock,
     )
 
-    result = runner.run_night()
+    result = runner.run_night(force=True)
 
     assert result.outcome == "skipped"
     assert result.detail == "skipped:lock_held"
@@ -143,6 +138,7 @@ def test_sequential_mode_rejected(tmp_path, monkeypatch):
                             "H2",
                             (),
                             {
+                                "enabled": True,
                                 "mode": "sequential",
                                 "k": 1,
                                 "max_tasks": 1,
@@ -182,3 +178,61 @@ def test_sequential_mode_rejected(tmp_path, monkeypatch):
 
     with pytest.raises(NotImplementedError, match="parallel"):
         runner.run_night()
+
+
+def test_reference_artifact_in_ppc_evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    recent = datetime.now(timezone.utc) - timedelta(hours=1)
+    store = _seed_store(tmp_path / "digest.db", recent)
+    runner = Harness2NightRunner(
+        store=store,
+        collect_fn=lambda: "FROZEN_COLLECT",
+        improver=FakeImprover(),
+        solver=_stub_solver,
+    )
+    runner.run_night(dry_night=True, force=True)
+    nights = list((harness2_root() / "nights").iterdir())
+    evidence = nights[0] / "ppc" / "evidence" / "context"
+    assert (evidence / "reference_artifact.md").read_text(encoding="utf-8") == (
+        "Prior live digest."
+    )
+
+
+def test_ppc_failure_kept_base_without_crash(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    recent = datetime.now(timezone.utc) - timedelta(hours=1)
+    store = _seed_store(tmp_path / "digest.db", recent)
+
+    class _BrokenImprover(FakeImprover):
+        def compose(self, evidence_dir, base_tree, inv_tree, dom_tree):  # type: ignore[override]
+            raise AssertionError("ppc blew up")
+
+    runner = Harness2NightRunner(
+        store=store,
+        collect_fn=lambda: "payload",
+        improver=_BrokenImprover(),
+        solver=_stub_solver,
+    )
+    result = runner.run_night(force=True)
+    assert result.outcome == "kept_base"
+    assert read_audit_events()[-1]["op"] == "kept_base"
+    assert not active_tree_path().is_dir()
+
+
+def test_disabled_skips_unless_force(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    result = Harness2NightRunner().run_night()
+    assert result.outcome == "skipped"
+    assert result.detail == "skipped:disabled"
+    assert read_audit_events()[-1]["reason"] == "disabled"
+
+    recent = datetime.now(timezone.utc) - timedelta(hours=1)
+    store = _seed_store(tmp_path / "digest.db", recent)
+    runner = Harness2NightRunner(
+        store=store,
+        collect_fn=lambda: "payload",
+        improver=FakeImprover(),
+        solver=_stub_solver,
+    )
+    ok = runner.run_night(force=True, dry_night=True)
+    assert ok.outcome == "completed"

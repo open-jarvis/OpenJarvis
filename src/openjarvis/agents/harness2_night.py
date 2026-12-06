@@ -6,7 +6,10 @@ from typing import Any, Optional
 
 from openjarvis.agents._stubs import AgentContext, AgentResult, BaseAgent
 from openjarvis.core.registry import AgentRegistry
+from openjarvis.core.config import load_config
+from openjarvis.learning.harness2.audit import append_audit
 from openjarvis.learning.harness2.night import Harness2NightRunner, NightResult
+from openjarvis.learning.harness2.paths import harness2_root
 
 
 def _night_summary(result: NightResult) -> str:
@@ -35,8 +38,18 @@ class Harness2NightAgent(BaseAgent):
         **kwargs: Any,
     ) -> AgentResult:
         dry_night = bool(kwargs.get("dry_night", False))
+        force = bool(kwargs.get("force", False))
         self._emit_turn_start(input)
-        night = Harness2NightRunner().run_night(dry_night=dry_night)
+        cfg = load_config().learning.harness2
+        if not cfg.enabled and not force:
+            append_audit({"op": "skipped", "reason": "disabled"}, harness2_root())
+            night = NightResult(
+                outcome="skipped",
+                detail="skipped:disabled",
+                dry_night=dry_night,
+            )
+        else:
+            night = Harness2NightRunner().run_night(dry_night=dry_night, force=force)
         summary = _night_summary(night)
         self._emit_turn_end(outcome=night.outcome)
         return AgentResult(

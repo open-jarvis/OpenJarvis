@@ -99,7 +99,6 @@ def adopt_tree(
     write_tree(staging, tree)
     _fsync_dir(staging)
     _save_snapshot(staging, after_fp, base)
-    _atomic_swap(staging, active)
 
     append_audit(
         {
@@ -110,9 +109,12 @@ def adopt_tree(
             "night_id": night_id,
             "mode": mode,
             "k": k,
+            "staging_path": str(staging),
         },
         base,
+        durable=True,
     )
+    _atomic_swap(staging, active)
     return after_fp
 
 

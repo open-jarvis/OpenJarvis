@@ -80,6 +80,27 @@ def test_adopt_records_night_metadata(tmp_path, monkeypatch):
     assert row["k"] == 2
 
 
+def test_adopt_durable_audit_before_active_swap(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+    from openjarvis.learning.harness2 import adopt as adopt_mod
+
+    root = harness2_root()
+    src = _candidate(tmp_path, "sir")
+    audit_seen: list[int] = []
+    original = adopt_mod._atomic_swap
+
+    def _wrapped(staging, active):
+        events = read_audit_events(root)
+        assert any(e.get("op") == "adopt" for e in events)
+        assert events[-1].get("after_fp")
+        audit_seen.append(1)
+        return original(staging, active)
+
+    monkeypatch.setattr(adopt_mod, "_atomic_swap", _wrapped)
+    adopt_tree(src, reason="order_check", root=root)
+    assert audit_seen == [1]
+
+
 def test_append_audit_jsonl_append_only(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
     root = harness2_root()

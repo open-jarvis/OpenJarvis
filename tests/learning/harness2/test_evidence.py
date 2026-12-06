@@ -43,6 +43,20 @@ def test_build_evidence_layout_and_trajectory(tmp_path: Path) -> None:
     assert meta == {"label": "base1", "delivered": True}
 
 
+def test_build_evidence_includes_reference_artifact(tmp_path: Path) -> None:
+    dest = tmp_path / "evidence"
+    build_evidence_dir(
+        dest,
+        task_text="digest task",
+        collect_payload="CALENDAR: standup",
+        run_views=[],
+        library_dir=None,
+        reference_artifact_text="Prior live digest body.",
+    )
+    ref = dest / "context" / "reference_artifact.md"
+    assert ref.read_text(encoding="utf-8") == "Prior live digest body."
+
+
 def test_rejects_grader_like_fields_in_collect(tmp_path: Path) -> None:
     with pytest.raises(EvidenceForbiddenError):
         build_evidence_dir(

@@ -17,9 +17,10 @@ from openjarvis.learning.harness2.bootstrap import bootstrap_tree
 from openjarvis.learning.harness2.improver import (
     ChannelSwitchingImprover,
     ImproverClient,
+    ImproverValidationError,
     LocalChatImprover,
 )
-from openjarvis.learning.harness2.library import store_experience
+from openjarvis.learning.harness2.library import domain_library_dir, store_experience
 from openjarvis.learning.harness2.lock import NightLock
 from openjarvis.learning.harness2.paths import harness2_root
 from openjarvis.learning.harness2.recursion import run_parallel_ppc
@@ -57,7 +58,7 @@ class Harness2NightRunner:
         self._solver = solver
         self._lock = lock if lock is not None else NightLock(root=self._root)
 
-    def run_night(self, *, dry_night: bool = False) -> NightResult:
+    def run_night(self, *, dry_night: bool = False, force: bool = False) -> NightResult:
         night_id = uuid.uuid4().hex
         acquired = False
         try:
@@ -72,6 +73,15 @@ class Harness2NightRunner:
             acquired = True
 
             cfg = load_config().learning.harness2
+            if not cfg.enabled and not force:
+                append_audit({"op": "skipped", "reason": "disabled"}, self._root)
+                return NightResult(
+                    outcome="skipped",
+                    detail="skipped:disabled",
+                    dry_night=dry_night,
+                    night_id=night_id,
+                )
+
             if cfg.mode != "parallel":
                 raise NotImplementedError(
                     f"harness2 mode {cfg.mode!r} is not implemented; use 'parallel'",
@@ -104,15 +114,31 @@ class Harness2NightRunner:
             solver = self._solver if self._solver is not None else _default_solver()
 
             work_dir = self._root / "nights" / night_id
-            ppc = run_parallel_ppc(
-                k=cfg.k,
-                base_tree=base_tree,
-                collect_payload=collect_payload,
-                work_dir=work_dir / "ppc",
-                improver=improver,
-                solver=solver,
-                always_on_char_cap=cfg.limits.always_on_char_cap,
-            )
+            reference_text = (artifacts[0].text or "").strip() or None
+            library_dir = domain_library_dir(cfg.domain, home=get_config_dir())
+            try:
+                ppc = run_parallel_ppc(
+                    k=cfg.k,
+                    base_tree=base_tree,
+                    collect_payload=collect_payload,
+                    work_dir=work_dir / "ppc",
+                    improver=improver,
+                    solver=solver,
+                    always_on_char_cap=cfg.limits.always_on_char_cap,
+                    reference_artifact_text=reference_text,
+                    library_dir=library_dir,
+                )
+            except (ImproverValidationError, AssertionError) as exc:
+                append_audit(
+                    {"op": "kept_base", "reason": "ppc_failed", "detail": str(exc), "night_id": night_id},
+                    self._root,
+                )
+                return NightResult(
+                    outcome="kept_base",
+                    detail=f"kept_base:{exc}",
+                    dry_night=dry_night,
+                    night_id=night_id,
+                )
 
             evidence_dir = work_dir / "ppc" / "evidence"
             experience = improver.reflect(

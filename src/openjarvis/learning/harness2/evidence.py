@@ -30,6 +30,7 @@ def build_evidence_dir(
     collect_payload: str,
     run_views: list[RunView],
     library_dir: Path | None,
+    reference_artifact_text: str | None = None,
     obs_trunc: int | None = None,
 ) -> Path:
     """Materialize a score-blind evidence tree under *dest* and return *dest*."""
@@ -42,6 +43,12 @@ def build_evidence_dir(
     runs_root.mkdir(parents=True, exist_ok=True)
     (context / "task.md").write_text(task_text, encoding="utf-8")
     (context / "collect.md").write_text(collect_payload, encoding="utf-8")
+    if reference_artifact_text:
+        _reject_forbidden_text(reference_artifact_text)
+        (context / "reference_artifact.md").write_text(
+            reference_artifact_text,
+            encoding="utf-8",
+        )
 
     if library_dir is not None:
         shutil.copytree(library_dir, context / "library", dirs_exist_ok=True)

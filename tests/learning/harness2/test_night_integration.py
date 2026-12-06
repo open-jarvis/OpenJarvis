@@ -76,7 +76,7 @@ def test_full_night_shadow_integrates_ppc_adopt_without_delivery(
         solver=_stub_solver,
     )
 
-    result = runner.run_night(dry_night=False)
+    result = runner.run_night(dry_night=False, force=True)
 
     assert result.outcome == "completed"
     assert result.adopted is True

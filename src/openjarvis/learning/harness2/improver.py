@@ -250,11 +250,10 @@ class LocalChatImprover:
             + "\n".join(lines)
         )
         raw = self._complete(prompt).strip()
-        match = re.search(r"[A-Z]", raw.upper())
-        if not match:
+        chosen = _parse_select_letter(raw, letter_map)
+        if chosen is None:
             return finals[0][0]
-        chosen = match.group(0)
-        idx = letter_map.index(chosen) if chosen in letter_map else 0
+        idx = letter_map.index(chosen)
         return finals[idx][0]
 
     def reflect(
@@ -381,6 +380,28 @@ def _extract_json(raw: str) -> Any | None:
 
 def _letter_labels(count: int) -> list[str]:
     return [chr(ord("A") + i) for i in range(count)]
+
+
+def _parse_select_letter(raw: str, letter_map: list[str]) -> str | None:
+    """Parse improver choice: lone line, choice:/CHOICE/choose, else standalone letter."""
+    allowed = set(letter_map)
+    for line in raw.splitlines():
+        token = line.strip().upper()
+        if len(token) == 1 and token in allowed:
+            return token
+
+    choice_pat = re.search(r"(?i)\b(?:choice|choose)\s*:?\s*([A-Z])\b", raw)
+    if choice_pat:
+        letter = choice_pat.group(1).upper()
+        if letter in allowed:
+            return letter
+        return None
+
+    for match in re.finditer(r"\b([A-Z])\b", raw.upper()):
+        letter = match.group(1)
+        if letter in allowed:
+            return letter
+    return None
 
 
 def _parse_experience(body: str) -> Experience | None:

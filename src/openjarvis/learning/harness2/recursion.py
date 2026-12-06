@@ -36,6 +36,8 @@ def run_parallel_ppc(
     improver: ImproverClient,
     solver: _Solver,
     always_on_char_cap: int | None = None,
+    reference_artifact_text: str | None = None,
+    library_dir: Path | None = None,
 ) -> PPCResult:
     """Run parallel PPC for budget *k* (base → propose → probe → compose → select)."""
     if k < 1:
@@ -68,12 +70,20 @@ def run_parallel_ppc(
         rollouts.append(label)
 
     evidence_dir = work_dir / "evidence"
+    task_text = "morning_digest shadow"
+    if reference_artifact_text:
+        task_text = (
+            f"{task_text}\n\nPrior live digest artifact for contrast:\n"
+            f"{reference_artifact_text.strip()}"
+        )
+    resolved_library = library_dir if library_dir is not None and library_dir.is_dir() else None
     build_evidence_dir(
         evidence_dir,
-        task_text="morning_digest shadow",
+        task_text=task_text,
         collect_payload=collect_payload,
         run_views=base_views,
-        library_dir=None,
+        library_dir=resolved_library,
+        reference_artifact_text=reference_artifact_text,
     )
 
     inv_trees: list[dict[str, Any]] = []

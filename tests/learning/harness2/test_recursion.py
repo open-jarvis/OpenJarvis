@@ -73,6 +73,30 @@ def test_validation_failure_after_retry_fell_back_to_base(tmp_path: Path) -> Non
     assert collect in result.adopted_tree["guardrails.md"]
 
 
+def test_run_parallel_ppc_copies_library_when_present(tmp_path: Path) -> None:
+    lib = tmp_path / "library" / "morning_digest"
+    lib.mkdir(parents=True)
+    (lib / "INDEX.md").write_text("# Index\n", encoding="utf-8")
+    collect = "CALENDAR: item"
+    run_parallel_ppc(
+        k=1,
+        base_tree=_minimal_tree(),
+        collect_payload=collect,
+        work_dir=tmp_path / "ppc",
+        improver=FakeImprover(),
+        solver=_stub_solver,
+        reference_artifact_text="Yesterday digest.",
+        library_dir=lib,
+    )
+    evidence = tmp_path / "ppc" / "evidence"
+    assert (evidence / "context" / "library" / "INDEX.md").is_file()
+    assert (evidence / "context" / "reference_artifact.md").read_text(
+        encoding="utf-8",
+    ) == "Yesterday digest."
+    task = (evidence / "context" / "task.md").read_text(encoding="utf-8")
+    assert "Yesterday digest." in task
+
+
 def test_run_parallel_ppc_rejects_k_zero(tmp_path: Path) -> None:
     with pytest.raises(AssertionError):
         run_parallel_ppc(

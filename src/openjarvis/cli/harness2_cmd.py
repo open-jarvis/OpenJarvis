@@ -90,11 +90,23 @@ def harness2() -> None:
     is_flag=True,
     help="Run probes and selection without adopting to trees/active.",
 )
-def run_cmd(dry_night: bool) -> None:
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Run even when learning.harness2.enabled is false.",
+)
+def run_cmd(dry_night: bool, force: bool) -> None:
     """Run one Harness² night cycle now."""
     console = Console()
+    cfg = load_config()
+    if not cfg.learning.harness2.enabled and not force:
+        console.print(
+            "[red]Harness² is disabled.[/red] Set learning.harness2.enabled=true "
+            "or pass --force."
+        )
+        raise SystemExit(1)
     console.print("[yellow]Running Harness² night...[/yellow]")
-    result = Harness2NightRunner().run_night(dry_night=dry_night)
+    result = Harness2NightRunner().run_night(dry_night=dry_night, force=force)
     console.print(
         f"[bold]{result.outcome}[/bold]: {result.detail}"
         + (f" (night_id={result.night_id})" if result.night_id else "")

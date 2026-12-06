@@ -198,6 +198,26 @@ def test_select_maps_anonymized_letter_to_label() -> None:
     assert label == "agg2"
 
 
+def test_select_parses_natural_language_choose() -> None:
+    finals = [("agg1", "first"), ("agg2", "second")]
+
+    def complete(_prompt: str) -> str:
+        return "I choose B"
+
+    label = LocalChatImprover(complete=complete).select(finals)
+    assert label == "agg2"
+
+
+def test_select_falls_back_to_first_final_on_invalid_letter() -> None:
+    finals = [("agg1", "first"), ("agg2", "second")]
+
+    def complete(_prompt: str) -> str:
+        return "choice: Z"
+
+    label = LocalChatImprover(complete=complete).select(finals)
+    assert label == "agg1"
+
+
 def test_reflect_returns_none_when_incomplete() -> None:
     def complete(_prompt: str) -> str:
         return "## Cue\nx\n## Lesson\ny\n"
