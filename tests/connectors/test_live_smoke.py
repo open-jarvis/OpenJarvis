@@ -86,3 +86,9 @@ def test_live_obsidian_full_pipeline() -> None:
         print(
             f"\n  SMOKE TEST PASSED — {items} chunks indexed, search working end-to-end"
         )
+
+        # SQLite connections keep their database files open on Windows until
+        # they are explicitly closed; close them before TemporaryDirectory
+        # tries to remove the directory.
+        engine.close()
+        store.close()

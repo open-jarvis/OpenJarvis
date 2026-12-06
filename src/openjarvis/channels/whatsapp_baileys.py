@@ -125,8 +125,13 @@ class WhatsAppBaileysChannel(BaseChannel):
         node_modules = runtime / "node_modules"
         if not node_modules.exists():
             logger.info("Running npm install in %s", runtime)
+            npm = shutil.which("npm")
+            if npm is None:
+                raise RuntimeError(
+                    "npm not found on PATH; install Node.js to use this channel"
+                )
             subprocess.run(
-                ["npm", "install", "--production"],
+                [npm, "install", "--production"],
                 cwd=str(runtime),
                 check=True,
                 capture_output=True,
