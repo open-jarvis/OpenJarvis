@@ -84,6 +84,8 @@ export function InputArea() {
   const [input, setInput] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // The next message came from speech (microphone): sent as the channel to the shared memory. Typing clears it.
+  const voiceNextRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const activeId = useAppStore((s) => s.activeId);
@@ -146,6 +148,7 @@ export function InputArea() {
       try {
         const text = await stopRecording();
         if (text) {
+          voiceNextRef.current = true;
           setInput((prev) => (prev ? prev + ' ' + text : text));
         }
       } catch {
@@ -180,6 +183,8 @@ export function InputArea() {
       return;
     }
 
+    const voiceChannel: 'texto' | 'voz' = voiceNextRef.current ? 'voz' : 'texto';
+    voiceNextRef.current = false;
     setInput('');
 
     let convId = activeId;
@@ -380,6 +385,7 @@ export function InputArea() {
       for await (const sseEvent of streamChat(
         { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
         controller.signal,
+        { conversationId: convId, messageId: userMsg.id, channel: voiceChannel },
       )) {
         const eventName = sseEvent.event;
 
@@ -598,7 +604,7 @@ export function InputArea() {
         <textarea
           ref={textareaRef}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => { voiceNextRef.current = false; setInput(e.target.value); }}
           onKeyDown={handleKeyDown}
           placeholder={selectedModel ? 'Message OpenJarvis...' : 'Pick a model first (⌘K)...'}
           rows={1}
