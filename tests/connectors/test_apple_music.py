@@ -192,14 +192,43 @@ def test_scripts_are_locale_independent():
 
 
 def test_sync_since_accepts_timezone_aware_checkpoint(connector):
-    """A timezone-aware ``since`` must not raise against naive played dates."""
+    """Use the exact instant when a timestamp supplies its offset."""
     from datetime import timezone
 
     rows = (
-        "Old|||A|||X|||100|||Rock|||1|||2020-01-01 10:00:00\n"
-        "New|||A|||X|||100|||Rock|||1|||2999-01-01 10:00:00\n"
+        "Old|||A|||X|||100|||Rock|||1|||2024-11-03T05:30:00Z\n"
+        "New|||A|||X|||100|||Rock|||1|||2024-11-03T06:30:00Z\n"
     )
-    since = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    since = datetime(2024, 11, 3, 6, 0, tzinfo=timezone.utc)
     with patch("openjarvis.connectors.apple_music._run_osascript", return_value=rows):
-        titles = " ".join(d.title for d in connector.sync(since=since))
-    assert "New" in titles and "Old" not in titles
+        docs = list(connector.sync(since=since))
+    assert len(docs) == 1
+    assert docs[0].title.startswith("New")
+    assert docs[0].timestamp == datetime(2024, 11, 3, 6, 30, tzinfo=timezone.utc)
+
+
+def test_sync_retains_ambiguous_local_times(connector, monkeypatch):
+    """A repeated local hour must not drop a track that may follow the cutoff."""
+    import time
+    from datetime import timezone
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("local timezone switching unavailable")
+    rows = (
+        "Earlier|||A|||X|||100|||Rock|||1|||2024-11-03 00:30:00\n"
+        "Repeated|||A|||X|||100|||Rock|||1|||2024-11-03 01:30:00\n"
+    )
+    try:
+        with monkeypatch.context() as m:
+            m.setenv("TZ", "America/New_York")
+            time.tzset()
+            since = datetime(2024, 11, 3, 6, 0, tzinfo=timezone.utc)
+            with patch(
+                "openjarvis.connectors.apple_music._run_osascript", return_value=rows
+            ):
+                docs = list(connector.sync(since=since))
+    finally:
+        time.tzset()
+    assert len(docs) == 1
+    assert docs[0].title.startswith("Repeated")
+    assert docs[0].timestamp == datetime(2024, 11, 3, 1, 30)

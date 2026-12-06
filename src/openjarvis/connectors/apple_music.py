@@ -14,7 +14,7 @@ import json
 import logging
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterator, Optional
 
 from openjarvis.connectors._stubs import BaseConnector, Document, SyncStatus
@@ -111,9 +111,14 @@ def _track_doc_id(name: str, artist: str) -> str:
 
 def _parse_played_date(raw: str) -> Optional[datetime]:
     """Try to parse an AppleScript date string; return None if unparseable."""
-    if not raw or raw.strip().lower() == "never":
+    raw = raw.strip()
+    if not raw or raw.lower() == "never":
         return None
-    # AppleScript renders dates in the user's locale.  Common macOS formats:
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        pass
+    # Older scripts returned localized strings. Common macOS formats:
     # "Saturday, March 15, 2026 at 2:30:00 PM"
     # "2026-03-15 14:30:00"
     for fmt in (
@@ -124,11 +129,23 @@ def _parse_played_date(raw: str) -> Optional[datetime]:
         "%d/%m/%Y %H:%M:%S",
     ):
         try:
-            return datetime.strptime(raw.strip(), fmt)
+            return datetime.strptime(raw, fmt)
         except ValueError:
             continue
     logger.debug("Could not parse played_date: %r", raw)
     return None
+
+
+def _latest_played_instant(played_date: datetime) -> datetime:
+    """Choose the later possible instant for an ambiguous local cutoff check."""
+    if played_date.tzinfo is not None:
+        return played_date.astimezone(timezone.utc)
+    # Music provides local wall time. During a repeated hour, retain the
+    # track if either possible instant is newer than the checkpoint.
+    return max(
+        played_date.replace(fold=0).astimezone(timezone.utc),
+        played_date.replace(fold=1).astimezone(timezone.utc),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -197,6 +214,7 @@ class AppleMusicConnector(BaseConnector):
         lines = [line for line in raw.split("\n") if line.strip()]
         self._status.items_total = len(lines)
         synced = 0
+        since_utc = since.astimezone(timezone.utc) if since is not None else None
 
         for line in lines:
             parts = line.split("|||")
@@ -223,13 +241,10 @@ class AppleMusicConnector(BaseConnector):
                 play_count = 0
 
             played_date = _parse_played_date(played_date_raw)
-            timestamp = played_date if played_date else datetime.now()
-
-            # Apply since filter
-            # played_date is naive local time, since is timezone-aware
-            if since is not None and played_date is not None:
-                if played_date.astimezone() <= since.astimezone():
+            if since_utc is not None and played_date is not None:
+                if _latest_played_instant(played_date) <= since_utc:
                     continue
+            timestamp = played_date if played_date else datetime.now(timezone.utc)
 
             track_data = {
                 "name": name,
@@ -261,7 +276,7 @@ class AppleMusicConnector(BaseConnector):
 
         self._status.items_synced = synced
         self._status.state = "idle"
-        self._status.last_sync = datetime.now()
+        self._status.last_sync = datetime.now(timezone.utc)
         self._status.error = None
 
     def sync_status(self) -> SyncStatus:
