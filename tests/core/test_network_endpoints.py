@@ -1,10 +1,15 @@
 """URL parsing must preserve the local/remote inference boundary."""
 
 import socket
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from openjarvis.core._network import endpoint_is_local_network, endpoint_is_loopback
+from openjarvis.core._network import (
+    endpoint_is_local_network,
+    endpoint_is_loopback,
+    internet_connectivity_check,
+)
 
 
 @pytest.mark.parametrize(
@@ -75,3 +80,29 @@ def test_classification_never_resolves_a_host(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", no_dns)
     assert endpoint_is_local_network("http://nim.local")
     assert not endpoint_is_loopback("https://api.example.com")
+
+
+def test_internet_connectivity_check_reports_http_response():
+    response = MagicMock(status_code=200)
+    with patch("openjarvis.core._network.httpx.stream") as stream:
+        stream.return_value.__enter__.return_value = response
+        result = internet_connectivity_check()
+    assert result["status"] == "ok"
+    assert result["message"] == "Reachable (HTTP 200)"
+    assert result["details"] == "HTTPS check to https://pypi.org/"
+    stream.assert_called_once_with(
+        "GET", "https://pypi.org/", timeout=5.0, follow_redirects=True
+    )
+
+
+def test_internet_connectivity_check_reports_timeout():
+    import httpx
+
+    with patch(
+        "openjarvis.core._network.httpx.stream",
+        side_effect=httpx.ReadTimeout("private proxy details"),
+    ):
+        result = internet_connectivity_check()
+    assert result["status"] == "warn"
+    assert "timed out" in result["message"]
+    assert "private proxy details" not in str(result)

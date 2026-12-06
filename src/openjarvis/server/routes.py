@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
+from openjarvis.core._network import internet_connectivity_check
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
 from openjarvis.server.model_capabilities import is_embed_only_model
@@ -1516,6 +1517,12 @@ async def health(request: Request):
     if not healthy:
         raise HTTPException(status_code=503, detail="Engine unhealthy")
     return {"status": "ok"}
+
+
+@router.get("/v1/diagnostics/internet")
+def internet_diagnostic():
+    """Check outbound HTTPS connectivity on demand."""
+    return internet_connectivity_check()
 
 
 # ---------------------------------------------------------------------------
