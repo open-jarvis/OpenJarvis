@@ -175,3 +175,60 @@ def test_sync_handles_failure(connector):
 def test_disconnect_is_noop(connector):
     """disconnect() does nothing (local connector)."""
     connector.disconnect()  # should not raise
+
+
+# ---------------------------------------------------------------------------
+# Locale independence
+# ---------------------------------------------------------------------------
+
+
+def test_scripts_are_locale_independent():
+    """No localized names or dates, and no per-track loop."""
+    from openjarvis.connectors import apple_music as am
+
+    assert 'playlist "Library"' not in am._LIBRARY_CHECK_SCRIPT + am._TRACKS_SCRIPT
+    assert "played date of t as string" not in am._TRACKS_SCRIPT
+    assert "repeat with t in" not in am._TRACKS_SCRIPT
+
+
+def test_sync_since_accepts_timezone_aware_checkpoint(connector):
+    """Use the exact instant when a timestamp supplies its offset."""
+    from datetime import timezone
+
+    rows = (
+        "Old|||A|||X|||100|||Rock|||1|||2024-11-03T05:30:00Z\n"
+        "New|||A|||X|||100|||Rock|||1|||2024-11-03T06:30:00Z\n"
+    )
+    since = datetime(2024, 11, 3, 6, 0, tzinfo=timezone.utc)
+    with patch("openjarvis.connectors.apple_music._run_osascript", return_value=rows):
+        docs = list(connector.sync(since=since))
+    assert len(docs) == 1
+    assert docs[0].title.startswith("New")
+    assert docs[0].timestamp == datetime(2024, 11, 3, 6, 30, tzinfo=timezone.utc)
+
+
+def test_sync_retains_ambiguous_local_times(connector, monkeypatch):
+    """A repeated local hour must not drop a track that may follow the cutoff."""
+    import time
+    from datetime import timezone
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("local timezone switching unavailable")
+    rows = (
+        "Earlier|||A|||X|||100|||Rock|||1|||2024-11-03 00:30:00\n"
+        "Repeated|||A|||X|||100|||Rock|||1|||2024-11-03 01:30:00\n"
+    )
+    try:
+        with monkeypatch.context() as m:
+            m.setenv("TZ", "America/New_York")
+            time.tzset()
+            since = datetime(2024, 11, 3, 6, 0, tzinfo=timezone.utc)
+            with patch(
+                "openjarvis.connectors.apple_music._run_osascript", return_value=rows
+            ):
+                docs = list(connector.sync(since=since))
+    finally:
+        time.tzset()
+    assert len(docs) == 1
+    assert docs[0].title.startswith("Repeated")
+    assert docs[0].timestamp == datetime(2024, 11, 3, 1, 30)
