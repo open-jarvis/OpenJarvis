@@ -81,6 +81,13 @@ _SECRET_PATTERNS = [
         r"(?:bearer|token|password|secret|key)\s*[=:]\s*\S{8,}",
         re.IGNORECASE,
     ),  # Generic secrets
+    # Env-style credential lines, e.g. "SSH_PASS=...", "HOMEASSISTANT_TOKEN: ...",
+    # "CHROME_..._PASS = ...". Catches coffre/dotenv dumps that the generic
+    # pattern misses because the key is NAME_PASS, not the word "password".
+    re.compile(
+        r"\b[A-Z][A-Z0-9_]*(?:PASS|PASSWORD|PWD|TOKEN|SECRET|APIKEY|API_KEY|PRIVATE_KEY)"
+        r"[A-Z0-9_]*\s*[=:]\s*\S+",
+    ),
 ]
 
 

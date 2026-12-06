@@ -478,9 +478,18 @@ class ToolExecutor:
         # tools surfaced.
         if result.success:
             try:
-                from openjarvis.security.taint import TaintSet, auto_detect_taint
+                from openjarvis.security.taint import (
+                    TaintLabel,
+                    TaintSet,
+                    auto_detect_taint,
+                )
 
                 detected = auto_detect_taint(result.content)
+                # A tool that knows its output is a secret (e.g. the coffre tool
+                # revealing a credential) marks metadata["sensitive"] = True. Trust
+                # that over the regex, which cannot recognise an arbitrary password.
+                if result.metadata.get("sensitive"):
+                    detected = detected.union(TaintSet.from_labels(TaintLabel.SECRET))
                 if detected and detected.labels:
                     result.metadata["_taint"] = detected
                     with self._taint_lock:
