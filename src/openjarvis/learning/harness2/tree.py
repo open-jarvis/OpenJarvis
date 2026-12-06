@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -188,6 +189,17 @@ def load_tree(path: Path | str) -> dict[str, str | dict]:
     return tree
 
 
+def _prune_children(parent: Path, keep_names: set[str]) -> None:
+    if not parent.is_dir():
+        return
+    for child in parent.iterdir():
+        if child.name not in keep_names:
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+
+
 def write_tree(path: Path | str, tree: dict[str, Any]) -> None:
     root = Path(path)
     root.mkdir(parents=True, exist_ok=True)
@@ -197,6 +209,8 @@ def write_tree(path: Path | str, tree: dict[str, Any]) -> None:
 
     skills_dir = root / "skills"
     skills_dir.mkdir(exist_ok=True)
+    skill_names = set((tree.get("skills") or {}).keys())
+    _prune_children(skills_dir, skill_names)
     for skill_name, body in sorted((tree.get("skills") or {}).items()):
         skill_path = skills_dir / skill_name
         skill_path.mkdir(exist_ok=True)
@@ -204,11 +218,15 @@ def write_tree(path: Path | str, tree: dict[str, Any]) -> None:
 
     scripts_dir = root / "scripts"
     scripts_dir.mkdir(exist_ok=True)
+    script_names = set((tree.get("scripts") or {}).keys())
+    _prune_children(scripts_dir, script_names)
     for filename, body in sorted((tree.get("scripts") or {}).items()):
         (scripts_dir / filename).write_text(str(body), encoding="utf-8")
 
     subagents_dir = root / "subagents"
     subagents_dir.mkdir(exist_ok=True)
+    subagent_names = set((tree.get("subagents") or {}).keys())
+    _prune_children(subagents_dir, subagent_names)
     for name, body in sorted((tree.get("subagents") or {}).items()):
         slot = subagents_dir / name
         slot.mkdir(exist_ok=True)
@@ -216,6 +234,8 @@ def write_tree(path: Path | str, tree: dict[str, Any]) -> None:
 
     plugins_dir = root / "plugins"
     plugins_dir.mkdir(exist_ok=True)
+    plugin_names = set((tree.get("plugins") or {}).keys())
+    _prune_children(plugins_dir, plugin_names)
     for name, body in sorted((tree.get("plugins") or {}).items()):
         slot = plugins_dir / name
         slot.mkdir(exist_ok=True)

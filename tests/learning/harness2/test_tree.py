@@ -121,3 +121,20 @@ def test_validate_rejects_unknown_key():
     tree["mystery.md"] = "x"
     errs = validate_tree(tree, always_on_char_cap=24000)
     assert any("unknown" in e.lower() for e in errs)
+
+
+def test_write_tree_prunes_orphan_skills_and_scripts(tmp_path: Path):
+    tree = _minimal_tree()
+    tree["skills"] = {"keep": "# Keep", "drop": "# Drop"}
+    tree["tools.md"] = "keep skill referenced"
+    tree["scripts"] = {"good.py": "x = 1\n", "bad.py": "def oops("}
+    write_tree(tmp_path, tree)
+
+    tree["skills"] = {"keep": "# Keep"}
+    tree["scripts"] = {"good.py": "x = 1\n"}
+    write_tree(tmp_path, tree)
+
+    loaded = load_tree(tmp_path)
+    assert loaded["skills"] == {"keep": "# Keep"}
+    assert loaded["scripts"] == {"good.py": "x = 1\n"}
+    assert not validate_tree(loaded, always_on_char_cap=24000)
