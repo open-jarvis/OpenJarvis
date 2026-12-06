@@ -2,7 +2,7 @@
 
 > Read this at the start of every session. Update it before ending every session.
 
-**Last updated:** 2026-11-29T13:50:49Z
+**Last updated:** 2026-12-06T12:09:43Z
 
 ---
 
