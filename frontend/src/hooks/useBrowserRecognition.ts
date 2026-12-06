@@ -53,6 +53,8 @@ export function useBrowserRecognition({ enabled, lang, onFinal, onInterim }: Bro
   const [status, setStatus] = useState<RecognitionStatus>(() =>
     getRecognitionConstructor() ? 'off' : 'unsupported',
   );
+  /** Motivo del último fallo grave, para mostrarlo al usuario. */
+  const [error, setError] = useState('');
   const onFinalRef = useRef(onFinal);
   onFinalRef.current = onFinal;
   const onInterimRef = useRef(onInterim);
@@ -97,6 +99,7 @@ export function useBrowserRecognition({ enabled, lang, onFinal, onInterim }: Bro
       // "no-speech" y "aborted" son normales; el reinicio de onend los cubre.
       if (FATAL_ERRORS.has(event.error)) {
         fatal = true;
+        setError(String(event.error));
         setStatus('failed');
       }
     };
@@ -129,5 +132,5 @@ export function useBrowserRecognition({ enabled, lang, onFinal, onInterim }: Bro
     };
   }, [enabled, lang]);
 
-  return { status };
+  return { status, error };
 }

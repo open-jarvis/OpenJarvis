@@ -180,3 +180,85 @@ def test_weather_reports_service_errors(monkeypatch):
     monkeypatch.setattr(assistant_tools, "_fetch_json", failing)
     result = WeatherTool().execute(city="Bogota")
     assert not result.success and "429" in result.content
+
+
+# --- Listas -------------------------------------------------------------------
+
+
+@pytest.fixture
+def lists_file(tmp_path, monkeypatch):
+    path = tmp_path / "jarvis_lists.json"
+    monkeypatch.setattr(assistant_tools, "_lists_path", lambda: path)
+    return path
+
+
+def test_manage_list_add_show_remove(lists_file):
+    tool = assistant_tools.ManageListTool()
+    assert tool.execute(action="add", list="compras", item="leche").success
+    tool.execute(action="add", list="Compras", item="pan")
+    shown = tool.execute(action="show", list="compras").content
+    assert "leche" in shown and "pan" in shown
+    assert tool.execute(action="remove", list="compras", item="Leche").success
+    assert "leche" not in tool.execute(action="show", list="compras").content
+    assert lists_file.exists()
+
+
+def test_manage_list_defaults_and_empty(lists_file):
+    tool = assistant_tools.ManageListTool()
+    assert "vacía" in tool.execute(action="show").content
+    tool.execute(action="add", item="comprar café")
+    assert "comprar café" in tool.execute(action="show", list="compras").content
+    assert tool.execute(action="clear", list="compras").success
+    assert "vacía" in tool.execute(action="show", list="compras").content
+
+
+def test_manage_list_rejects_missing_item(lists_file):
+    assert (
+        not assistant_tools.ManageListTool()
+        .execute(action="add", list="compras")
+        .success
+    )
+
+
+# --- Alarmas ------------------------------------------------------------------
+
+
+def test_set_alarm_today_and_tomorrow(desktop, monkeypatch):
+    import datetime as dt
+
+    scheduled = []
+    monkeypatch.setattr(
+        assistant_tools, "_schedule", lambda s, fn: scheduled.append((s, fn))
+    )
+    monkeypatch.setattr(
+        assistant_tools, "_now", lambda: dt.datetime(2026, 12, 6, 20, 0)
+    )
+    tool = assistant_tools.SetAlarmTool()
+    assert tool.execute(time="21:30", label="estudiar").success
+    assert scheduled[0][0] == 90 * 60
+    tool.execute(time="06:00")
+    assert scheduled[1][0] == 10 * 3600
+    scheduled[0][1]()
+    assert desktop.alerts == [("Jarvis", "Alarma de las 21:30: estudiar")]
+
+
+def test_set_alarm_rejects_bad_time(desktop):
+    assert not assistant_tools.SetAlarmTool().execute(time="25:99").success
+
+
+def test_manage_list_concurrent_adds_keep_every_item(lists_file):
+    """Gemini puede pedir varias altas a la vez: ninguna debe pisar a otra."""
+    import threading
+
+    tool = assistant_tools.ManageListTool()
+    items = [f"item-{i}" for i in range(20)]
+    threads = [
+        threading.Thread(target=tool.execute, kwargs={"action": "add", "item": item})
+        for item in items
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    shown = tool.execute(action="show").content
+    assert all(item in shown for item in items)

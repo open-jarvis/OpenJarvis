@@ -7,11 +7,16 @@ pantalla la analiza el mismo Gemini que hace de cerebro.
 from __future__ import annotations
 
 import base64
+import datetime as dt
+import json
 import os
+import re
 import subprocess
 import tempfile
 import threading
-from typing import Any, Callable, Dict
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable, Dict, List
 from urllib.parse import quote_plus, urlencode
 
 from openjarvis.core.registry import ToolRegistry
@@ -478,8 +483,174 @@ class SetTimerTool(BaseTool):
         return _result("set_timer", f"Te aviso en {minutes:g} minutos: {label}.")
 
 
+# ---------------------------------------------------------------------------
+# Listas y notas
+# ---------------------------------------------------------------------------
+
+_DEFAULT_LIST = "compras"
+# Gemini puede pedir varias altas a la vez (hilos en paralelo): leer, cambiar y
+# guardar el archivo tiene que ser una sola operación o se pierden elementos.
+_LISTS_LOCK = threading.Lock()
+
+
+def _lists_path() -> Path:
+    from openjarvis.core.config import get_config_dir
+
+    return Path(get_config_dir()) / "jarvis_lists.json"
+
+
+def _list_key(name: str) -> str:
+    text = unicodedata.normalize("NFKD", name.lower())
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = re.sub(r"\b(la|el|mi|lista|de|del)\b", " ", text)
+    return " ".join(text.split()) or _DEFAULT_LIST
+
+
+def _load_lists() -> Dict[str, List[str]]:
+    path = _lists_path()
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _save_lists(lists: Dict[str, List[str]]) -> None:
+    path = _lists_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(lists, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@ToolRegistry.register("manage_list")
+class ManageListTool(BaseTool):
+    """Listas y notas del usuario (compras, tareas, notas), guardadas en su PC."""
+
+    tool_id = "manage_list"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="manage_list",
+            description=(
+                "Keep the user's lists and notes on their PC: add, remove or show "
+                "items, or clear a list. Lists by name: 'compras' (default), "
+                "'tareas', 'notas', or any other. Use 'notas' for 'anota que...'."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["add", "remove", "show", "clear"],
+                    },
+                    "list": {"type": "string", "description": "List name"},
+                    "item": {"type": "string", "description": "Item for add/remove"},
+                },
+                "required": ["action"],
+            },
+            category="assistant",
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        with _LISTS_LOCK:
+            return self._apply(params)
+
+    def _apply(self, params: Dict[str, Any]) -> ToolResult:
+        action = str(params.get("action", "show"))
+        key = _list_key(str(params.get("list") or _DEFAULT_LIST))
+        item = str(params.get("item") or "").strip()
+        lists = _load_lists()
+        items = lists.get(key, [])
+
+        if action in ("add", "remove") and not item:
+            return _result("manage_list", "Falta el elemento.", False)
+        if action == "add":
+            items.append(item)
+            lists[key] = items
+            _save_lists(lists)
+            return _result("manage_list", f"Agregué '{item}' a la lista {key}.")
+        if action == "remove":
+            remaining = [i for i in items if i.lower() != item.lower()]
+            if len(remaining) == len(items):
+                return _result(
+                    "manage_list", f"'{item}' no está en la lista {key}.", False
+                )
+            lists[key] = remaining
+            _save_lists(lists)
+            return _result("manage_list", f"Quité '{item}' de la lista {key}.")
+        if action == "clear":
+            lists[key] = []
+            _save_lists(lists)
+            return _result("manage_list", f"Vacié la lista {key}.")
+        if not items:
+            return _result("manage_list", f"La lista {key} está vacía.")
+        return _result("manage_list", f"Lista {key}: " + "; ".join(items))
+
+
+# ---------------------------------------------------------------------------
+# Alarmas a una hora
+# ---------------------------------------------------------------------------
+
+
+def _now() -> dt.datetime:
+    return dt.datetime.now()
+
+
+@ToolRegistry.register("set_alarm")
+class SetAlarmTool(BaseTool):
+    """Alarma a una hora del día (hoy o, si ya pasó, mañana)."""
+
+    tool_id = "set_alarm"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="set_alarm",
+            description=(
+                "Set an alarm for a clock time in 24-hour HH:MM format (e.g. "
+                "'despiértame a las 6' -> '06:00', 'a las 3 de la tarde' -> '15:00'). "
+                "Rings today, or tomorrow if that time already passed."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "time": {"type": "string", "description": "HH:MM, 24-hour"},
+                    "label": {"type": "string", "description": "What it is for"},
+                },
+                "required": ["time"],
+            },
+            category="assistant",
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        if (blocked := _windows_only("set_alarm")) is not None:
+            return blocked
+        match = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", str(params.get("time", "")))
+        if not match or int(match.group(1)) > 23 or int(match.group(2)) > 59:
+            return _result(
+                "set_alarm", "La hora debe tener formato HH:MM (24 horas).", False
+            )
+        now = _now()
+        target = now.replace(
+            hour=int(match.group(1)),
+            minute=int(match.group(2)),
+            second=0,
+            microsecond=0,
+        )
+        if target <= now:
+            target += dt.timedelta(days=1)
+        hour = target.strftime("%H:%M")
+        label = str(params.get("label") or "").strip()
+        text = f"Alarma de las {hour}" + (f": {label}" if label else "")
+        _schedule(
+            (target - now).total_seconds(), lambda: _desktop.show_alert("Jarvis", text)
+        )
+        day = "hoy" if target.date() == now.date() else "mañana"
+        return _result("set_alarm", f"Alarma puesta para {day} a las {hour}.")
+
+
 __all__ = [
     "CopyToClipboardTool",
+    "ManageListTool",
+    "SetAlarmTool",
     "LookAtScreenTool",
     "ReadClipboardTool",
     "SetTimerTool",

@@ -27,6 +27,7 @@ SHIPPED_PERSONA_HASHES = {
     "SOUL.md": {
         "24e6a29be1d5813aae391eaa390c63dba94798c504420d5321c059253543b5d6",
         "7de4b1a98430d0964d10fc39a8dbf47486bc778c2fb2d06876bf0a2fd21a6be2",
+        "cdfe36304426735de4b4840f7c6496ab2bd97cf21a56b4963d8bff5b346acb9e",
     },
 }
 
@@ -53,6 +54,10 @@ EXTRA_TOOLS = [
     "read_clipboard",
     "copy_to_clipboard",
     "look_at_screen",
+    "manage_list",
+    "set_alarm",
+    "close_app",
+    "power_control",
 ]
 # Se retiran de la configuración: get_weather pide una clave de OpenWeatherMap
 # (la reemplaza "weather"), y shell_exec pide aprobación en cada uso.

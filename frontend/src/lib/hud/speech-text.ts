@@ -11,11 +11,11 @@ export interface WakeWordMatch {
 }
 
 // Whisper no conoce el nombre y lo escribe según lo oye: la consonante inicial
-// ("Yarvis", "Carvis", "Harbys", "Charvis"), la vocal ("Jervis") y el final
+// ("Yarvis", "Llarvis", "Carvis", "Harbys", "Charvis"), la vocal ("Jervis") y el final
 // ("Jarbiz", "Jarvys") varían; se acepta el patrón fonético completo.
 // Los límites con \p{L}\p{N} evitan activar con palabras que solo lo contienen.
 const WAKE_WORD =
-  /(?<![\p{L}\p{N}])(?:(?:hey|ey|oye|ok|okay|hola)[\s,]+)?(?:ch|[jyhgck])[aáe]r[vb][iíy][sz](?![\p{L}\p{N}])/iu;
+  /(?<![\p{L}\p{N}])(?:(?:hey|ey|oye|ok|okay|hola)[\s,]+)?(?:ch|ll|sh|[jyhgck])[aáe]r[vb][iíy][sz](?![\p{L}\p{N}])/iu;
 
 const NO_MATCH: WakeWordMatch = { matched: false, command: '' };
 
@@ -31,6 +31,15 @@ export function matchWakeWord(transcript: string): WakeWordMatch {
 
   // "¿Jarvis?" deja solo signos: equivale a decir únicamente el nombre.
   return { matched: true, command: /[\p{L}\p{N}]/u.test(command) ? command : '' };
+}
+
+// Órdenes para callarlo, como el "Alexa, stop": la frase entera debe ser solo eso.
+const STOP_COMMAND =
+  /^(?:(?:ya|bueno|ok)[\s,]+)?(?:para|detente|cállate|callate|silencio|basta|stop|alto)(?:[\s,]+ya)?[\s.!¡]*$/iu;
+
+/** True si la frase solo pide que Jarvis se calle o deje lo que está haciendo. */
+export function isStopCommand(text: string): boolean {
+  return STOP_COMMAND.test(text.trim());
 }
 
 /** Las frases más cortas se unen a la siguiente para no entrecortar la voz. */

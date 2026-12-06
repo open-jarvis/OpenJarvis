@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { createSentenceSplitter, matchWakeWord } from './speech-text';
+import { createSentenceSplitter, isStopCommand, matchWakeWord } from './speech-text';
 
 describe('matchWakeWord', () => {
   it('detecta la palabra al inicio y devuelve la orden limpia', () => {
@@ -29,6 +29,11 @@ describe('matchWakeWord', () => {
     for (const phrase of ['hay que hervir el agua', 'el servicio falló', 'un carbón caliente', 'tarde gris']) {
       expect(matchWakeWord(phrase).matched).toBe(false);
     }
+  });
+
+  it('acepta "ll" y "sh" al inicio, como lo escribe a veces el reconocedor', () => {
+    expect(matchWakeWord('Llarvis, abre Spotify').command).toBe('abre Spotify');
+    expect(matchWakeWord('Sharvis pon música').command).toBe('pon música');
   });
 
   it('detecta la palabra al final de la frase', () => {
@@ -99,5 +104,19 @@ describe('createSentenceSplitter', () => {
   it('flush devuelve vacío cuando no queda nada que decir', () => {
     const splitter = createSentenceSplitter();
     expect(splitter.flush()).toEqual([]);
+  });
+});
+
+describe('isStopCommand', () => {
+  it('reconoce las órdenes para callarlo', () => {
+    for (const phrase of ['para', 'Detente.', 'cállate', 'silencio', 'basta ya', 'stop', 'ya, para']) {
+      expect(isStopCommand(phrase)).toBe(true);
+    }
+  });
+
+  it('no confunde órdenes que solo contienen esas palabras', () => {
+    for (const phrase of ['para qué sirve una interfaz', 'pon música para estudiar', 'detente a explicar']) {
+      expect(isStopCommand(phrase)).toBe(false);
+    }
   });
 });

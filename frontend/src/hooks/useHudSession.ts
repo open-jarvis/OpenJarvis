@@ -8,7 +8,7 @@ import type { AgentEvent } from '../lib/useAgentEvents';
 import { BrowserSpeechQueue } from '../lib/hud/browser-speech-queue';
 import { SpeechQueue } from '../lib/hud/speech-queue';
 import type { SpeechQueueCallbacks, VoiceOutput } from '../lib/hud/speech-queue';
-import { createSentenceSplitter, matchWakeWord } from '../lib/hud/speech-text';
+import { createSentenceSplitter, isStopCommand, matchWakeWord } from '../lib/hud/speech-text';
 import { buildAnswerCard, buildToolCard, describeToolCall } from '../lib/hud/tool-cards';
 import type { HudCard } from '../lib/hud/tool-cards';
 import { useBrowserRecognition } from './useBrowserRecognition';
@@ -38,6 +38,11 @@ const MAX_ACTIVITY_ENTRIES = 40;
 const MAX_CARDS = 6;
 /** Mensajes previos que se envían como contexto de la conversación. */
 const MAX_CONTEXT_MESSAGES = 12;
+/**
+ * Tras decir solo "Jarvis", la frase siguiente es la orden aunque Jarvis esté
+ * ocupado: el reconocedor suele partir "Jarvis… abre Spotify" en dos frases.
+ */
+const AWAIT_COMMAND_MS = 8000;
 /** Tras una respuesta se puede seguir hablando sin repetir "Jarvis". */
 const FOLLOW_UP_WINDOW_MS = 8000;
 /** Margen tras la voz de Jarvis en el que su propio eco no cuenta como respuesta. */
@@ -61,6 +66,24 @@ const SERVER_UNREACHABLE = 'Sin conexión con el servidor de Jarvis';
 const SERVER_ERROR_PREFIX = 'Sorry, an error occurred:';
 const SPOKEN_ERROR = 'Lo siento, señor, no pude completar la solicitud.';
 const MAX_ERROR_LABEL_CHARS = 160;
+
+/** Tono corto de "te escucho": a diferencia de una frase hablada, no genera eco con palabras. */
+function playListeningChime(context: AudioContext | null): void {
+  if (!context) return;
+  const start = context.currentTime;
+  [880, 1320].forEach((frequency, index) => {
+    const oscillator = context.createOscillator();
+    const gain = context.createGain();
+    const at = start + index * 0.09;
+    oscillator.frequency.value = frequency;
+    gain.gain.setValueAtTime(0.0001, at);
+    gain.gain.exponentialRampToValueAtTime(0.18, at + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.08);
+    oscillator.connect(gain).connect(context.destination);
+    oscillator.start(at);
+    oscillator.stop(at + 0.09);
+  });
+}
 
 let idCounter = 0;
 const nextId = (prefix: string) => `${prefix}-${Date.now()}-${(idCounter += 1)}`;
@@ -166,6 +189,8 @@ export function useHudSession() {
   // Copias en refs: los manejadores de audio y red no deben quedar con valores viejos.
   const busyRef = useRef(false);
   const followUpUntilRef = useRef(0);
+  const awaitingCommandUntilRef = useRef(0);
+  const chimeContextRef = useRef<AudioContext | null>(null);
   const speechEndedAtRef = useRef(0);
   const modelRef = useRef(model);
   modelRef.current = model;
@@ -287,26 +312,41 @@ export function useHudSession() {
   const routeTranscript = useCallback(
     (transcript: string, manual: boolean, capturedWhileBusy: boolean) => {
       if (!transcript) return;
+      // "Para", "cállate", "basta": se calla y no se le pregunta nada a Gemini.
+      const command = (text: string) => {
+        awaitingCommandUntilRef.current = 0;
+        if (isStopCommand(text)) {
+          interrupt();
+          setHeardText(text);
+          setCaption('');
+          return;
+        }
+        void submit(text);
+      };
       if (manual) {
-        void submit(transcript);
+        command(transcript);
         return;
       }
       const wake = matchWakeWord(transcript);
       if (wake.matched) {
         if (wake.command) {
-          void submit(wake.command);
+          command(wake.command);
         } else {
-          // Solo dijo el nombre: Jarvis se calla, responde y espera la orden.
+          // Solo dijo el nombre: se calla, suena un tono y espera la orden.
           interrupt();
           setHeardText('Jarvis');
           setCaption(ACKNOWLEDGEMENT);
-          followUpUntilRef.current = Date.now() + FOLLOW_UP_WINDOW_MS;
-          speechQueueRef.current?.enqueue(ACKNOWLEDGEMENT);
+          awaitingCommandUntilRef.current = Date.now() + AWAIT_COMMAND_MS;
+          playListeningChime(chimeContextRef.current);
         }
         return;
       }
+      if (Date.now() < awaitingCommandUntilRef.current) {
+        command(transcript);
+        return;
+      }
       if (!capturedWhileBusy && Date.now() < followUpUntilRef.current) {
-        void submit(transcript);
+        command(transcript);
         return;
       }
       addActivity({ kind: 'ignored', label: `Sin "Jarvis" · ${transcript}`, status: 'ok' });
@@ -371,6 +411,17 @@ export function useHudSession() {
     onInterim: setLiveText,
   });
   browserSttRef.current = recognition.status === 'listening';
+  chimeContextRef.current = audioContext;
+
+  // Si el reconocimiento de Edge falla, se usa Whisper local: se avisa por qué.
+  useEffect(() => {
+    if (recognition.status !== 'failed') return;
+    addActivity({
+      kind: 'error',
+      label: `Reconocimiento del navegador no disponible (${recognition.error}); uso Whisper local, menos preciso`,
+      status: 'error',
+    });
+  }, [recognition.status, recognition.error, addActivity]);
 
   const { startManual, stopManual } = voice;
   const startPushToTalk = useCallback(() => {

@@ -44,6 +44,22 @@ class FakePlatform:
         self.launched: list[str] = []
         self.keys: list[tuple[int, int]] = []
         self.locked = False
+        self.windows: list[dict] = []
+        self.closed: list[int] = []
+        self.shutdown_args: list[list[str]] = []
+        self.slept = False
+
+    def list_windows(self):
+        return self.windows
+
+    def close_window(self, process_id):
+        self.closed.append(process_id)
+
+    def run_shutdown(self, args):
+        self.shutdown_args.append(args)
+
+    def sleep(self):
+        self.slept = True
 
     def list_start_apps(self):
         return self.apps
@@ -233,3 +249,62 @@ def test_desktop_tools_explain_when_not_on_windows(pc):
 def test_open_website_knows_common_sites(pc, spoken, url):
     OpenWebsiteTool().execute(target=spoken)
     assert pc.opened == [url]
+
+
+# --- Cerrar apps y energía --------------------------------------------------------
+
+
+def test_close_app_closes_matching_window(pc):
+    pc.windows = [
+        {"Id": 10, "Name": "Spotify", "MainWindowTitle": "Spotify Premium"},
+        {"Id": 20, "Name": "chrome", "MainWindowTitle": "YouTube - Google Chrome"},
+    ]
+    result = pc_control.CloseAppTool().execute(name="cierra spotify")
+    assert result.success and pc.closed == [10]
+
+
+def test_close_app_matches_window_title(pc):
+    pc.windows = [
+        {"Id": 20, "Name": "chrome", "MainWindowTitle": "YouTube - Google Chrome"}
+    ]
+    pc_control.CloseAppTool().execute(name="google chrome")
+    assert pc.closed == [20]
+
+
+def test_close_app_reports_not_running(pc):
+    pc.windows = [{"Id": 20, "Name": "chrome", "MainWindowTitle": "Google Chrome"}]
+    result = pc_control.CloseAppTool().execute(name="spotify")
+    assert not result.success and pc.closed == []
+
+
+@pytest.mark.parametrize(
+    "action, minutes, expected",
+    [
+        ("shutdown", 60, ["/s", "/t", "3600"]),
+        ("restart", 0, ["/r", "/t", "0"]),
+        ("cancel", 0, ["/a"]),
+    ],
+)
+def test_power_control_uses_shutdown_command(pc, action, minutes, expected):
+    result = pc_control.PowerControlTool().execute(
+        action=action, minutes=minutes, confirmed=True
+    )
+    assert result.success
+    assert pc.shutdown_args == [expected]
+
+
+@pytest.mark.parametrize("action", ["shutdown", "restart"])
+def test_power_control_requires_confirmation(pc, action):
+    result = pc_control.PowerControlTool().execute(action=action, minutes=60)
+    assert not result.success
+    assert pc.shutdown_args == []
+    assert "confirm" in result.content.lower()
+
+
+def test_power_control_sleep(pc):
+    pc_control.PowerControlTool().execute(action="sleep")
+    assert pc.slept
+
+
+def test_power_control_rejects_unknown_action(pc):
+    assert not pc_control.PowerControlTool().execute(action="formatear").success

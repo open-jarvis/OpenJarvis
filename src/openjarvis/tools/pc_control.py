@@ -131,6 +131,49 @@ class _WindowsPlatform:
             pass
         return os.path.join(os.path.expanduser("~"), _FALLBACK_FOLDER_NAMES[folder_id])
 
+    def list_windows(self) -> List[Dict[str, Any]]:
+        """Procesos con una ventana visible (lo que el usuario ve abierto)."""
+        completed = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-Process | Where-Object { $_.MainWindowTitle } | "
+                "Select-Object Id, Name, MainWindowTitle | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=20,
+            check=False,
+        )
+        data = json.loads(completed.stdout or "[]")
+        return data if isinstance(data, list) else [data]
+
+    def close_window(self, process_id: int) -> None:
+        # CloseMainWindow equivale a pulsar la X: la app puede pedir guardar cambios.
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"(Get-Process -Id {int(process_id)}).CloseMainWindow() | Out-Null",
+            ],
+            timeout=20,
+            check=False,
+        )
+
+    def run_shutdown(self, args: List[str]) -> None:
+        subprocess.run(["shutdown", *args], timeout=20, check=False)
+
+    def sleep(self) -> None:
+        import ctypes
+
+        # SetSuspendState(hibernar=False, forzar=False, desactivar_despertadores=False)
+        ctypes.windll.powrprof.SetSuspendState(False, False, False)  # type: ignore[attr-defined]
+
     def fetch(self, url: str) -> str:
         import httpx
 
@@ -618,8 +661,127 @@ class WhatsappMessageTool(BaseTool):
         )
 
 
+@ToolRegistry.register("close_app")
+class CloseAppTool(BaseTool):
+    """Cierra una aplicación abierta como si se pulsara su X."""
+
+    tool_id = "close_app"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="close_app",
+            description=(
+                "Close an open application by name (e.g. 'spotify', 'chrome', "
+                "'word'). It closes like pressing the X, so the app can still ask "
+                "to save unsaved work."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {"name": {"type": "string", "description": "App name"}},
+                "required": ["name"],
+            },
+            category="pc",
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        if (blocked := _windows_only("close_app")) is not None:
+            return blocked
+        spoken = str(params.get("name", "")).strip()
+        windows = _platform.list_windows()
+        # Cada ventana se compara por nombre de proceso y por título.
+        candidates = [
+            {
+                "Name": w.get(field, ""),
+                "AppID": w["Id"],
+                "Label": w.get("MainWindowTitle", ""),
+            }
+            for w in windows
+            for field in ("Name", "MainWindowTitle")
+        ]
+        match = find_app(
+            spoken.replace("cierra", " ").replace("cerrar", " "), candidates
+        )
+        if match is None:
+            return _result(
+                "close_app", f"No veo abierta ninguna app llamada '{spoken}'.", False
+            )
+        _platform.close_window(match["AppID"])
+        return _result("close_app", f"Cerré {match['Label'] or match['Name']}.")
+
+
+_SHUTDOWN_FLAGS = {"shutdown": "/s", "restart": "/r"}
+
+
+@ToolRegistry.register("power_control")
+class PowerControlTool(BaseTool):
+    """Suspende, apaga o reinicia el PC (también programado), o cancela."""
+
+    tool_id = "power_control"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="power_control",
+            description=(
+                "Sleep, shut down or restart the PC, optionally after some minutes, "
+                "or cancel a scheduled shutdown/restart. Shutdown and restart only "
+                "run with confirmed=true: first ask the user, and call again with "
+                "confirmed=true only after they say yes. Sleep and cancel need none."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["sleep", "shutdown", "restart", "cancel"],
+                    },
+                    "minutes": {
+                        "type": "integer",
+                        "description": "Delay for shutdown/restart (default 0)",
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": "True only after the user said yes",
+                    },
+                },
+                "required": ["action"],
+            },
+            category="pc",
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        if (blocked := _windows_only("power_control")) is not None:
+            return blocked
+        action = str(params.get("action", ""))
+        if action == "sleep":
+            _platform.sleep()
+            return _result("power_control", "Suspendiendo el equipo.")
+        if action == "cancel":
+            _platform.run_shutdown(["/a"])
+            return _result("power_control", "Cancelé el apagado programado.")
+        if action not in _SHUTDOWN_FLAGS:
+            return _result("power_control", f"Acción desconocida: {action}.", False)
+        # La confirmación se exige aquí y no solo en la personalidad: el modelo a
+        # veces actúa primero y pregunta después.
+        if params.get("confirmed") is not True:
+            return _result(
+                "power_control",
+                "No se ejecutó: pide al usuario que confirme y vuelve a llamar con "
+                "confirmed=true solo si responde que sí.",
+                False,
+            )
+        minutes = max(0, min(24 * 60, int(params.get("minutes") or 0)))
+        _platform.run_shutdown([_SHUTDOWN_FLAGS[action], "/t", str(minutes * 60)])
+        verb = "Apagaré" if action == "shutdown" else "Reiniciaré"
+        when = f"en {minutes} minutos" if minutes else "ahora"
+        return _result("power_control", f"{verb} el equipo {when}.")
+
+
 __all__ = [
+    "CloseAppTool",
     "LockComputerTool",
+    "PowerControlTool",
     "MediaControlTool",
     "OpenAppTool",
     "OpenFolderTool",
