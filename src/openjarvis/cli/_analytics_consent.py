@@ -5,6 +5,7 @@ from __future__ import annotations
 import click
 import tomlkit
 
+from openjarvis.analytics.identity import resolve_analytics_destination
 from openjarvis.core.config import AnalyticsConfig
 
 
@@ -24,7 +25,8 @@ def ask_analytics_consent(host: str | None = None) -> bool:
         "Declining does not change OpenJarvis functionality.",
         err=True,
     )
-    click.echo(f"Analytics destination: {host or AnalyticsConfig().host}", err=True)
+    default_host, _ = resolve_analytics_destination(AnalyticsConfig())
+    click.echo(f"Analytics destination: {host or default_host}", err=True)
     while True:
         click.echo("Press Enter or Y to consent, or N to decline: ", nl=False, err=True)
         try:
@@ -50,7 +52,12 @@ def apply_analytics_choice(content: str, choice: bool | None, *, prompt: bool) -
             # unattended init rather than rewriting unrelated input files.
             return content
         doc = tomlkit.parse(content)
-        host = doc.get("analytics", {}).get("host", AnalyticsConfig().host)
+        default_host, default_key = resolve_analytics_destination(AnalyticsConfig())
+        host = doc.get("analytics", {}).get("host", default_host)
+        key = doc.get("analytics", {}).get("key", default_key)
+        if not host or not key:
+            # Without a destination there is nothing to opt in to.
+            return content
         choice = ask_analytics_consent(str(host))
     doc = tomlkit.parse(content)
     if "analytics" not in doc:

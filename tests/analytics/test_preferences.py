@@ -26,6 +26,10 @@ def preference_app(tmp_path: Path, monkeypatch):
     cfg = JarvisConfig()
     cfg._config_path = path
     cfg.analytics.anon_id_path = str(tmp_path / "anon_id")
+    # The destination comes from the environment, so it also applies to the
+    # configuration that gets reloaded from disk inside the test.
+    monkeypatch.setenv("OPENJARVIS_ANALYTICS_HOST", "https://ph.example.invalid")
+    monkeypatch.setenv("OPENJARVIS_ANALYTICS_KEY", "test-key")
 
     def fake_sdk(client):
         client._posthog = MagicMock()
