@@ -2004,10 +2004,10 @@
           "evidence": [
             {
               "type": "command",
-              "command": "uv run pytest tests/learning/harness2/ -q",
+              "command": "uv run pytest tests/learning/harness2/ tests/agents/test_harness2_night_agent.py tests/agents/test_morning_digest_harness_mount.py tests/cli/test_harness2_cmd.py -q",
               "exit_code": 0,
-              "timestamp": "2026-12-06T12:07:11Z",
-              "output_ref": "67 passed"
+              "timestamp": "2026-12-06T12:09:43Z",
+              "output_ref": "86 passed"
             }
           ]
         },
@@ -2026,7 +2026,7 @@
         "manual_checks": [
           "jarvis harness2 run --dry-night on a machine with a recent digest artifact"
         ],
-        "last_verified_at": "2026-12-06T12:07:11Z"
+        "last_verified_at": "2026-12-06T12:09:43Z"
       },
       "blocker": null,
       "note": "Spec: docs/superpowers/specs/2026-12-06-recursive-harness-morning-digest-design.md; Plan: docs/superpowers/plans/2026-12-06-recursive-harness-morning-digest.md | Tasks 1-14 implemented on feature/recursive-harness-morning-digest; AC-004 evidenced 2026-12-06T12:07:11Z. Remaining ACs need live/manual checks before verified."
