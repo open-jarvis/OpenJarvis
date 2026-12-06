@@ -148,3 +148,62 @@ def test_no_hosts_configured_is_a_clear_message():
     res = tool.execute(host="pve", command="ls")
     assert not res.success
     assert "No machines configured" in res.content
+
+
+# --- local PC host ---------------------------------------------------------
+
+
+def _local_tool(runner, guard=True):
+    hosts = [
+        {"name": "pc", "dest": "local", "description": "this Windows PC",
+         "local": True},
+        {"name": "vm104", "dest": "vm104", "description": "Linux"},
+    ]
+    return SshExecTool(hosts=hosts, guard=guard, timeout=30, runner=runner)
+
+
+def test_local_host_runs_through_a_local_shell_not_ssh():
+    calls = []
+
+    def runner(args, **kw):
+        calls.append(args)
+        return FakeProc(stdout="ok\n")
+
+    tool = _local_tool(runner)
+    res = tool.execute(host="pc", command="echo ok")
+    assert res.success
+    assert "ok" in res.content
+    # Never goes through ssh for a local host.
+    assert calls[0][0] != "ssh"
+    assert calls[0][-1] == "echo ok"
+
+
+def test_local_marker_via_dest_localhost():
+    tool = _local_tool(lambda *a, **k: FakeProc())
+    # dest "local" flips the host to local even if the flag were omitted.
+    assert tool._hosts["pc"]["local"] is True
+
+
+def test_remote_host_still_uses_ssh():
+    calls = []
+    tool = _local_tool(lambda args, **k: calls.append(args) or FakeProc(stdout="x"))
+    res = tool.execute(host="vm104", command="uname -a")
+    assert res.success
+    assert calls[0][0] == "ssh"
+
+
+def test_local_guard_blocks_windows_catastrophe():
+    ran = []
+    tool = _local_tool(lambda *a, **k: ran.append(a) or FakeProc())
+    for bad in ["format C:", "del /s /q C:\\", "rd /s /q D:\\"]:
+        res = tool.execute(host="pc", command=bad)
+        assert not res.success, bad
+        assert "Refused" in res.content, bad
+    assert ran == []
+
+
+def test_local_allows_opening_explorer():
+    """The guard must not block ordinary 'open a folder / app' commands."""
+    assert guard_reason(r"explorer C:\Users\casim\Documents") is None
+    assert guard_reason('start "" notepad.exe') is None
+    assert guard_reason(r"dir C:\Users") is None

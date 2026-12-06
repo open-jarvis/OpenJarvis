@@ -24,6 +24,7 @@ new that can silently stop working.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import time
@@ -49,6 +50,14 @@ _CATASTROPHIC: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
     ("recursively chmod/chown the whole system", re.compile(r"\bch(mod|own)\b[^\n]*\s-\S*R\S*\s[^\n]*?\s(/|/\*)(\s|$)")),
     ("re-partition a disk non-interactively", re.compile(r"\b(sgdisk|parted)\b[^\n]*(--zap-all|-s\b)")),
     ("zero out a whole disk", re.compile(r"\bshred\b[^\n]*/dev/(sd|nvme|vd|hd|mmcblk|disk)")),
+    # Windows equivalents — the local PC host runs through cmd.exe, so the
+    # guard must mean something there too. Narrow on purpose: these never
+    # match ordinary commands like ``explorer`` or ``start``.
+    ("format a drive", re.compile(r"\bformat\b[^\n]*\s[a-z]:", re.IGNORECASE)),
+    ("recursively delete a whole drive", re.compile(r"\bdel\b[^\n]*\s/s\b[^\n]*\s[a-z]:\\?(\s|\"|$)", re.IGNORECASE)),
+    ("recursively remove a whole drive", re.compile(r"\b(rd|rmdir)\b[^\n]*\s/s\b[^\n]*\s[a-z]:\\?(\s|\"|$)", re.IGNORECASE)),
+    ("wipe a disk with diskpart", re.compile(r"\bdiskpart\b[^\n]*\bclean\b", re.IGNORECASE)),
+    ("recursively delete a whole drive", re.compile(r"\bRemove-Item\b[^\n]*-Recurse\b[^\n]*\s[a-z]:\\?(\s|\"|$)", re.IGNORECASE)),
 )
 
 
@@ -105,20 +114,27 @@ class SshExecTool(BaseTool):
             port = int(h.get("port", 0) or 0)
             identity = str(h.get("identity_file", "")).strip()
             desc = str(h.get("description", "")).strip()
+            local = bool(h.get("local", False))
         else:  # SshHostConfig dataclass
             name = str(getattr(h, "name", "")).strip()
             dest = str(getattr(h, "dest", "")).strip()
             port = int(getattr(h, "port", 0) or 0)
             identity = str(getattr(h, "identity_file", "")).strip()
             desc = str(getattr(h, "description", "")).strip()
+            local = bool(getattr(h, "local", False))
         if not name:
             return None
+        # A dest of "local"/"localhost" is also accepted as the local marker,
+        # so the PC can be declared without remembering the flag name.
+        if dest.lower() in {"local", "localhost"}:
+            local = True
         return {
             "name": name,
             "dest": dest or name,
             "port": port,
             "identity_file": identity,
             "description": desc,
+            "local": local,
         }
 
     # -- spec -----------------------------------------------------------------
@@ -127,7 +143,9 @@ class SshExecTool(BaseTool):
     def spec(self) -> ToolSpec:
         if self._hosts:
             listing = "; ".join(
-                f"{n}" + (f" ({e['description']})" if e["description"] else "")
+                f"{n}"
+                + (f" ({e['description']})" if e["description"] else "")
+                + (" [this PC, local]" if e["local"] else "")
                 for n, e in self._hosts.items()
             )
             host_desc = f"Allowed machines: {listing}."
@@ -136,10 +154,13 @@ class SshExecTool(BaseTool):
         return ToolSpec(
             name="ssh_exec",
             description=(
-                "Run a shell command on one of the user's own machines over SSH "
-                "and return its output. Use this to actually do work on those "
-                "machines (inspect, copy, extract, restart a service), instead of "
-                "telling the user to run commands by hand. " + host_desc
+                "Run a shell command on one of the user's own machines and return "
+                "its output. Remote machines go over SSH; a host marked as the "
+                "local PC runs the command directly on this machine (so you can "
+                "open a folder, launch an app, or run a script here yourself "
+                "instead of telling the user to do it by hand). Use this to "
+                "actually do the work (inspect, copy, extract, restart, open), "
+                "not to hand the user commands to paste. " + host_desc
             ),
             parameters={
                 "type": "object",
@@ -188,7 +209,10 @@ class SshExecTool(BaseTool):
                     "[tools.ssh_exec] guard."
                 )
         try:
-            code, out = self._ssh(entry, command)
+            if entry["local"]:
+                code, out = self._local(entry, command)
+            else:
+                code, out = self._ssh(entry, command)
         except _SshError as exc:
             self._log(host, command, "ERROR", str(exc))
             return self._fail(str(exc))
@@ -199,6 +223,37 @@ class SshExecTool(BaseTool):
         return self._ok(body)
 
     # -- helpers --------------------------------------------------------------
+
+    def _local(self, entry: Dict[str, Any], command: str) -> Tuple[int, str]:
+        """Run *command* on THIS machine through the native shell.
+
+        The point is the same as the SSH path: let the assistant actually do
+        the work on the user's PC (open a folder, launch an app, run a script)
+        instead of handing over instructions. On Windows this is ``cmd.exe``,
+        so ordinary commands (``explorer``, ``start``, ``dir``) work as typed.
+        """
+        if os.name == "nt":
+            args: List[str] = ["cmd.exe", "/c", command]
+        else:
+            args = ["/bin/sh", "-c", command]
+        try:
+            proc = self._runner(
+                args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self._timeout,
+            )
+        except FileNotFoundError as exc:
+            raise _SshError("local shell not found on this machine.") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise _SshError(
+                f"the command did not finish within {self._timeout}s on "
+                f"{entry['name']} (this PC)."
+            ) from exc
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return proc.returncode, out
 
     def _ssh(self, entry: Dict[str, Any], command: str) -> Tuple[int, str]:
         args: List[str] = [

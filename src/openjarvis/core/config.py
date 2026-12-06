@@ -1145,6 +1145,7 @@ class SshHostConfig:
     port: int = 0  # 0 = ssh default / ~/.ssh/config
     identity_file: str = ""  # empty = ssh default / ~/.ssh/config
     description: str = ""  # one line shown to the model (OS, role)
+    local: bool = False  # True = run on THIS machine via a local shell, no SSH
 
 
 @dataclass(slots=True)
