@@ -459,3 +459,13 @@ Entry format:
 - **Decision:** Future WhatsApp compatibility work will add a runtime schema fingerprint plus adapter selection layer so each known schema generation maps to one adapter; unknown fingerprints fail closed with an explicit warning, and fixture tests cover each supported fingerprint.
 - **Supersedes:** none
 - **Recorded in:** docs/DECISION_LOG.md; upcoming F-025 follow-up implementation task
+
+## D-049 — Native Harness²-style loop for morning digest (not vendored harness2)
+
+- **Date:** 2026-12-06
+- **Scope:** feature F-034
+- **Premise:** The developer wants a self-improving harness for the personal morning digest, borrowing Propose–Probe–Compose from Google Research Harness². Vendoring that repo's OpenCode/Codex substrates does not fit OpenJarvis. Forking Spec Search would mix score-gated typed edits with score-blind contrastive recursion. The digest is already read-only for connectors; probes must not deliver TTS or WhatsApp.
+- **Decision:** Implement a native `openjarvis.learning.harness2` package (Approach 2): scheduled contrastive PPC over recent digest traces, eight-component harness tree, shadow probes with delivery off, auto-adopt with audit and rollback, local improver by default with optional cloud plus redaction. Spec Search stays a separate sibling.
+- **Supersedes:** none
+- **Recorded in:** feature_list.json F-034; docs/superpowers/specs/2026-12-06-recursive-harness-morning-digest-design.md
+

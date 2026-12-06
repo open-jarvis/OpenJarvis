@@ -320,3 +320,14 @@ None.
 - `session-handoff.md` updated to reflect verified status and gate outcomes.
 
 **Next session**: F-026 (`todo`) or next product priority.
+
+## 2026-12-06T11:42:21Z — F-034 recursive harness started
+
+**Goal**: Native Harness²-style morning-digest harness improver (F-034 / D-049).
+
+- Spec + plan written under gitignored `docs/superpowers/`.
+- Branch `feature/recursive-harness-morning-digest` created.
+- Feature `F-034` marked `in_progress` with design `agreed`.
+- SDD ledger at `.superpowers/sdd/progress.md`.
+
+**Next**: Task 1 (config + paths) via TDD implementer subagent.

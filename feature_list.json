@@ -22,7 +22,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -65,7 +65,7 @@
         },
         {
           "id": "AC-002",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -97,7 +97,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -127,7 +127,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -157,7 +157,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -187,7 +187,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -217,7 +217,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -247,7 +247,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -277,7 +277,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -307,7 +307,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -337,7 +337,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -367,7 +367,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -397,7 +397,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -427,7 +427,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -457,7 +457,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -487,7 +487,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -517,7 +517,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -547,7 +547,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -577,7 +577,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -607,7 +607,7 @@
       "acceptance_criteria": [
         {
           "id": "AC-001",
-          "statement": "acceptance criteria unknown — re-derive and re-verify",
+          "statement": "acceptance criteria unknown \u2014 re-derive and re-verify",
           "status": "pending",
           "evidence": []
         }
@@ -1720,7 +1720,7 @@
           "evidence": [
             {
               "type": "command",
-              "command": "OPENJARVIS_CONFIG=/tmp/oj-openshell/config.toml uv run jarvis doctor 2>&1 | rg -c \"✓\\s+│ (OpenShell Podman machine|Host folders mounted in VM|OpenShell gateway|Sandbox image)\"",
+              "command": "OPENJARVIS_CONFIG=/tmp/oj-openshell/config.toml uv run jarvis doctor 2>&1 | rg -c \"\u2713\\s+\u2502 (OpenShell Podman machine|Host folders mounted in VM|OpenShell gateway|Sandbox image)\"",
               "exit_code": 0,
               "timestamp": "2026-11-02T14:30:30Z",
               "note": "Prints 4: dedicated machine rootful and running, no host folders mounted, gateway connected, image present."
@@ -1961,6 +1961,67 @@
       },
       "blocker": null,
       "note": "Design spec: docs/superpowers/specs/2026-11-01-openshell-sandbox-design.md"
+    },
+    {
+      "id": "F-034",
+      "title": "Recursive harness loop for morning digest (Harness\u00b2-style)",
+      "description": "Native openjarvis.learning.harness2 Propose\u2013Probe\u2013Compose nightly improver for the morning-digest harness tree: shadow probes, auto-adopt with audit/rollback, experience library, local improver by default.",
+      "priority": "required",
+      "dependencies": [],
+      "status": "in_progress",
+      "design": {
+        "status": "agreed",
+        "risk": "escalated",
+        "summary": "Native OJ loop (not vendoring google-research/harness2). Sibling of spec_search. Morning digest only; harness files only; scheduled batch; shadow delivery-off probes; auto-adopt + audit; full 8-component tree; local improver default with optional cloud+redaction. Rejected Approach 1 (vendor harness2) and Approach 3 (fork spec_search).",
+        "open_questions": [],
+        "decision_refs": [
+          "D-049"
+        ]
+      },
+      "acceptance_criteria": [
+        {
+          "id": "AC-001",
+          "statement": "With learning.harness2.enabled, a CLI or scheduled night can refine and auto-adopt a digest harness tree without TTS/WhatsApp delivery during probes",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "AC-002",
+          "statement": "Live morning digest mounts trees/active when valid, else falls back to persona+_SECTION_PROMPTS",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "AC-003",
+          "statement": "Audit log records adopt/skip/rollback with before/after fingerprints; jarvis harness2 rollback restores previous tree",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "AC-004",
+          "statement": "Unit and shadow harness2 tests pass without network or paid APIs",
+          "status": "pending",
+          "evidence": []
+        },
+        {
+          "id": "AC-005",
+          "statement": "Spec Search behavior unchanged when harness2 is disabled (default)",
+          "status": "pending",
+          "evidence": []
+        }
+      ],
+      "verification": {
+        "commands": [
+          "uv run pytest tests/learning/harness2/ -v",
+          "uv run pytest tests/agents/test_morning_digest_harness_mount.py tests/agents/test_harness2_night_agent.py tests/cli/test_harness2_cmd.py -v"
+        ],
+        "manual_checks": [
+          "jarvis harness2 run --dry-night on a machine with a recent digest artifact"
+        ],
+        "last_verified_at": null
+      },
+      "blocker": null,
+      "note": "Spec: docs/superpowers/specs/2026-12-06-recursive-harness-morning-digest-design.md; Plan: docs/superpowers/plans/2026-12-06-recursive-harness-morning-digest.md"
     }
   ]
 }
