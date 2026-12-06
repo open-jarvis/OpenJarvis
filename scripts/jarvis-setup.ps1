@@ -78,13 +78,17 @@ function Install-JarvisHud {
     Ok "Código actualizado ($(& $git -C $Src rev-parse --short HEAD))"
 
     # --- 4. Dependencias ------------------------------------------------------
-    Step 'Instalando dependencias (Gemini; se retira la voz local que gastaba memoria)'
+    Step 'Instalando dependencias (menos de un minuto)'
     # Python propia de uv (3.12), nunca la de la Microsoft Store: esa redirige
     # lo que escribe en AppData a una carpeta privada y rompe la compilación de Rust.
     $env:UV_MANAGED_PYTHON = '1'
     Push-Location $Src
     try {
-        & $uv sync --python 3.12 --managed-python --extra desktop --extra inference-google --group desktop-native
+        # Sin la extensión de Rust (grupo desktop-native): con Gemini no hace falta y
+        # compilarla tarda 30 minutos o más en un PC modesto. JARVIS_WITH_RUST=1 la incluye.
+        $groups = @()
+        if ($env:JARVIS_WITH_RUST -eq '1') { $groups = @('--group', 'desktop-native') }
+        & $uv sync --python 3.12 --managed-python --extra desktop --extra inference-google @groups
         if ($LASTEXITCODE -ne 0) { throw 'uv sync falló. Copie el error de arriba.' }
     } finally { Pop-Location }
     Ok 'Dependencias listas'
