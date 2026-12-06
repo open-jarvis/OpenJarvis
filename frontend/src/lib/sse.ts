@@ -8,6 +8,7 @@ export interface ChatRequest {
   stream: true;
   temperature?: number;
   max_tokens?: number;
+  reasoning_effort?: 'none' | 'low' | 'medium';
 }
 
 export async function* streamChat(
