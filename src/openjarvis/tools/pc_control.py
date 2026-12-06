@@ -310,6 +310,36 @@ class OpenAppTool(BaseTool):
         return _result("open_app", f"Abrí {app['Name']}.")
 
 
+# Páginas frecuentes por su nombre hablado (sin artículos ni acentos).
+_KNOWN_SITES = {
+    "correo": "https://mail.google.com",
+    "gmail": "https://mail.google.com",
+    "drive": "https://drive.google.com",
+    "google drive": "https://drive.google.com",
+    "calendario": "https://calendar.google.com",
+    "google calendar": "https://calendar.google.com",
+    "classroom": "https://classroom.google.com",
+    "youtube": "https://www.youtube.com",
+    "whatsapp web": "https://web.whatsapp.com",
+    "github": "https://github.com",
+    "stack overflow": "https://stackoverflow.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "leetcode": "https://leetcode.com",
+    "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com",
+    "claude": "https://claude.ai",
+    "notion": "https://www.notion.so",
+    "canva": "https://www.canva.com",
+    "linkedin": "https://www.linkedin.com",
+    "outlook": "https://outlook.live.com",
+    "netflix": "https://www.netflix.com",
+    "spotify web": "https://open.spotify.com",
+    "traductor": "https://translate.google.com",
+    "maps": "https://maps.google.com",
+    "google maps": "https://maps.google.com",
+}
+
+
 @ToolRegistry.register("open_website")
 class OpenWebsiteTool(BaseTool):
     """Abre una página web o una búsqueda de Google en el navegador."""
@@ -341,7 +371,10 @@ class OpenWebsiteTool(BaseTool):
         target = str(params.get("target", "")).strip()
         if not target:
             return _result("open_website", "No indicaste qué abrir.", False)
-        if re.match(r"^https?://", target, re.IGNORECASE):
+        site = _KNOWN_SITES.get(_strip_filler(target))
+        if site:
+            url = site
+        elif re.match(r"^https?://", target, re.IGNORECASE):
             url = target
         elif re.fullmatch(r"[\w-]+(\.[\w-]+)+(/\S*)?", target):
             url = f"https://{target}"

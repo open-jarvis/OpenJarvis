@@ -24,13 +24,15 @@ PERSONA_SOURCE = REPO_ROOT / "configs" / "jarvis" / "personas" / PERSONA_NAME
 # Huellas de versiones anteriores que publicamos. Un archivo idéntico a una de
 # ellas no fue editado por el usuario y se puede actualizar sin perder nada.
 SHIPPED_PERSONA_HASHES = {
-    "SOUL.md": {"24e6a29be1d5813aae391eaa390c63dba94798c504420d5321c059253543b5d6"},
+    "SOUL.md": {
+        "24e6a29be1d5813aae391eaa390c63dba94798c504420d5321c059253543b5d6",
+        "7de4b1a98430d0964d10fc39a8dbf47486bc778c2fb2d06876bf0a2fd21a6be2",
+    },
 }
 
 # Herramientas que alimentan las tarjetas del HUD; se suman a las ya activas.
 EXTRA_TOOLS = [
     "web_search",
-    "get_weather",
     "calculator",
     "think",
     "memory_store",
@@ -45,7 +47,16 @@ EXTRA_TOOLS = [
     "open_folder",
     "whatsapp_message",
     "lock_computer",
+    # Asistencia (tools/assistant_tools.py): todo gratis, sin claves extra.
+    "weather",
+    "set_timer",
+    "read_clipboard",
+    "copy_to_clipboard",
+    "look_at_screen",
 ]
+# Se retiran de la configuración: get_weather pide una clave de OpenWeatherMap
+# (la reemplaza "weather"), y shell_exec pide aprobación en cada uso.
+REMOVED_TOOLS = ["get_weather", "shell_exec"]
 
 
 def jarvis_settings(model: str) -> list[tuple[str, str, str | int]]:
@@ -78,9 +89,14 @@ def update_config(config_path: Path, model: str) -> list[str]:
     tools = document.setdefault("tools", tomlkit.table())
     enabled = list(tools.get("enabled", []))
     missing = [tool for tool in EXTRA_TOOLS if tool not in enabled]
-    if missing:
-        tools["enabled"] = enabled + missing
-        changes.append(f"tools.enabled += {', '.join(missing)}")
+    removed = [tool for tool in enabled if tool in REMOVED_TOOLS]
+    if missing or removed:
+        kept = [tool for tool in enabled if tool not in REMOVED_TOOLS]
+        tools["enabled"] = kept + missing
+        if missing:
+            changes.append(f"tools.enabled += {', '.join(missing)}")
+        if removed:
+            changes.append(f"tools.enabled -= {', '.join(removed)}")
 
     if changes:
         config_path.write_text(tomlkit.dumps(document), encoding="utf-8")

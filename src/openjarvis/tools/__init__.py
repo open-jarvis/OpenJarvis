@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 _BUILTIN_TOOL_MODULES = (
     "calculator",
     "pc_control",
+    "assistant_tools",
     "think",
     "retrieval",
     "llm_tool",

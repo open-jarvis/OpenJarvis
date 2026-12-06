@@ -215,3 +215,21 @@ def test_desktop_tools_explain_when_not_on_windows(pc):
     result = OpenAppTool().execute(name="chrome")
     assert not result.success
     assert "Windows" in result.content
+
+
+# --- Atajos de páginas ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "spoken, url",
+    [
+        ("el correo", "https://mail.google.com"),
+        ("google drive", "https://drive.google.com"),
+        ("classroom", "https://classroom.google.com"),
+        ("leetcode", "https://leetcode.com"),
+        ("whatsapp web", "https://web.whatsapp.com"),
+    ],
+)
+def test_open_website_knows_common_sites(pc, spoken, url):
+    OpenWebsiteTool().execute(target=spoken)
+    assert pc.opened == [url]
