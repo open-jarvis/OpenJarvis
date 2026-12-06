@@ -40,6 +40,11 @@ if TYPE_CHECKING:
     # ``mining/_stubs.py`` imports ``HardwareInfo`` from this module at its
     # top level.
     from openjarvis.mining._stubs import MiningConfig
+    from openjarvis.learning.harness2.config import (
+        Harness2ImproverConfig,
+        Harness2LearningConfig,
+        Harness2LimitsConfig,
+    )
 
 try:
     import tomllib  # Python 3.11+
@@ -864,6 +869,12 @@ class SpecSearchLearningConfig:
     )
 
 
+def _default_harness2_learning_config() -> "Harness2LearningConfig":
+    from openjarvis.learning.harness2.config import Harness2LearningConfig
+
+    return Harness2LearningConfig()
+
+
 @dataclass
 class LearningConfig:
     """Learning system settings with per-primitive sub-policies."""
@@ -879,6 +890,9 @@ class LearningConfig:
     skills: SkillsLearningConfig = field(default_factory=SkillsLearningConfig)
     spec_search: SpecSearchLearningConfig = field(
         default_factory=SpecSearchLearningConfig,
+    )
+    harness2: "Harness2LearningConfig" = field(
+        default_factory=_default_harness2_learning_config,
     )
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
 
@@ -2531,6 +2545,27 @@ ssrf_protection = true
     return result
 
 
+def __getattr__(name: str) -> Any:
+    """Lazy re-exports for harness2 config types (breaks import cycle with learning)."""
+    if name in (
+        "Harness2ImproverConfig",
+        "Harness2LearningConfig",
+        "Harness2LimitsConfig",
+    ):
+        from openjarvis.learning.harness2.config import (
+            Harness2ImproverConfig,
+            Harness2LearningConfig,
+            Harness2LimitsConfig,
+        )
+
+        return {
+            "Harness2ImproverConfig": Harness2ImproverConfig,
+            "Harness2LearningConfig": Harness2LearningConfig,
+            "Harness2LimitsConfig": Harness2LimitsConfig,
+        }[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "A2AConfig",
     "AgentConfig",
@@ -2555,6 +2590,9 @@ __all__ = [
     "FeishuChannelConfig",
     "GoogleChatChannelConfig",
     "GpuInfo",
+    "Harness2ImproverConfig",
+    "Harness2LearningConfig",
+    "Harness2LimitsConfig",
     "HardwareInfo",
     "IRCChannelConfig",
     "IntelligenceConfig",
