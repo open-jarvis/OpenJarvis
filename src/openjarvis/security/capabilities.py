@@ -302,6 +302,14 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
         Capability.SYSTEM_ADMIN,
         Capability.CODE_EXECUTE,
     ],
+    # Reads the user's shared GPG coffre (over SSH to the coffre host).
+    "coffre": [Capability.NETWORK_FETCH, Capability.SYSTEM_ADMIN],
+    # FTP transfers to the user's own devices.
+    "ftp": [
+        Capability.NETWORK_FETCH,
+        Capability.FILE_READ,
+        Capability.FILE_WRITE,
+    ],
     "record_decision": [Capability.SYSTEM_ADMIN, Capability.MEMORY_WRITE],
     "repl": [Capability.CODE_EXECUTE],
     "resume_scheduled_task": [Capability.SCHEDULE_CREATE],

@@ -1476,6 +1476,26 @@ class CapabilitiesConfig:
 
 
 @dataclass(slots=True)
+class CoffreConfig:
+    """Read-only access to the user's existing shared GPG coffre.
+
+    The user already has one credential vault managed by the "Gestion PC" server.
+    They unlock it once with their passphrase (from KzyTray / the Casimir page),
+    which writes the decrypted secrets to an env file on that machine with a TTL
+    ("Coffre GPG : Ouvert · NN min"). OpenJarvis reads that *already-open* session
+    over SSH — same coffre Codex uses — and never holds the passphrase or
+    opens/closes it. Empty ``host`` disables coffre access.
+    """
+
+    host: str = "vm104"  # ssh destination where the open coffre lives
+    env_path: str = "/home/kzy07/secrets/codex_secrets.env"
+    meta_path: str = "/home/kzy07/secrets/codex_secrets_access.json"
+    port: int = 0  # 0 = ssh default / ~/.ssh/config
+    identity_file: str = ""  # empty = ssh default / ~/.ssh/config
+    allow_reveal: bool = True  # a tool may show a secret value when the user asks
+
+
+@dataclass(slots=True)
 class SecurityConfig:
     """Security guardrails settings."""
 
@@ -1507,6 +1527,7 @@ class SecurityConfig:
         default_factory=lambda: str(get_config_dir() / ".vault_key")
     )
     capabilities: CapabilitiesConfig = field(default_factory=CapabilitiesConfig)
+    coffre: CoffreConfig = field(default_factory=CoffreConfig)
 
 
 # ---------------------------------------------------------------------------
@@ -2608,6 +2629,7 @@ __all__ = [
     "SandboxConfig",
     "SchedulerConfig",
     "SecurityConfig",
+    "CoffreConfig",
     "ServerConfig",
     "SessionConfig",
     "SignalChannelConfig",

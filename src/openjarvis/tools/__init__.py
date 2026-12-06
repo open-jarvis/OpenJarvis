@@ -22,6 +22,8 @@ _BUILTIN_TOOL_MODULES = (
     "weather",
     "proxmox",
     "ssh_exec",
+    "coffre",
+    "ftp_tool",
     "fx_macro",
     "code_interpreter",
     "code_interpreter_docker",
