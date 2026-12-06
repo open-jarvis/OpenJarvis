@@ -79,9 +79,12 @@ function Install-JarvisHud {
 
     # --- 4. Dependencias ------------------------------------------------------
     Step 'Instalando dependencias (Gemini; se retira la voz local que gastaba memoria)'
+    # Python propia de uv (3.12), nunca la de la Microsoft Store: esa redirige
+    # lo que escribe en AppData a una carpeta privada y rompe la compilación de Rust.
+    $env:UV_MANAGED_PYTHON = '1'
     Push-Location $Src
     try {
-        & $uv sync --extra desktop --extra inference-google --group desktop-native
+        & $uv sync --python 3.12 --managed-python --extra desktop --extra inference-google --group desktop-native
         if ($LASTEXITCODE -ne 0) { throw 'uv sync falló. Copie el error de arriba.' }
     } finally { Pop-Location }
     Ok 'Dependencias listas'
