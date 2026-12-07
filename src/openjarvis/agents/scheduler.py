@@ -81,6 +81,7 @@ class AgentScheduler:
         self._tick_counts: dict[str, int] = {}
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._reconcile_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
     @property
@@ -144,6 +145,10 @@ class AgentScheduler:
             target=self._loop, daemon=True, name="agent-scheduler"
         )
         self._thread.start()
+        self._reconcile_thread = threading.Thread(
+            target=self._reconcile_loop, daemon=True, name="agent-scheduler-reconcile"
+        )
+        self._reconcile_thread.start()
         logger.info("Agent scheduler started")
 
     def request_stop(self) -> None:
@@ -161,10 +166,19 @@ class AgentScheduler:
             return True
         if thread is threading.current_thread():
             return False
+        deadline = time.monotonic() + timeout
         thread.join(timeout=timeout)
         if thread.is_alive():
             logger.warning("Agent scheduler did not stop within %.1fs", timeout)
             return False
+        reconcile_thread = self._reconcile_thread
+        if reconcile_thread is not None:
+            reconcile_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if reconcile_thread.is_alive():
+                logger.warning("Agent scheduler reconcile thread did not stop within %.1fs", timeout)
+                return False
+            if self._reconcile_thread is reconcile_thread:
+                self._reconcile_thread = None
         if self._thread is thread:
             self._thread = None
         return True
@@ -178,15 +192,9 @@ class AgentScheduler:
 
     def _loop(self) -> None:
         """Main scheduler loop."""
-        last_reconcile = 0.0
-        reconcile_interval = 30
         while not self._stop_event.is_set():
             try:
                 self._check_due_agents()
-                now = time.time()
-                if now - last_reconcile >= reconcile_interval:
-                    self._reconcile()
-                    last_reconcile = now
             except Exception:
                 logger.exception("Scheduler tick error")
             self._stop_event.wait(self._tick_interval)
@@ -197,6 +205,15 @@ class AgentScheduler:
             worker.join()
         with self._lock:
             self._workers = [w for w in self._workers if w.is_alive()]
+
+    def _reconcile_loop(self) -> None:
+        """Run stall reconciliation every 30s, independent of tick dispatch."""
+        while not self._stop_event.is_set():
+            try:
+                self._reconcile()
+            except Exception:
+                logger.exception("Scheduler reconcile error")
+            self._stop_event.wait(30)
 
     def _ensure_workers(self) -> None:
         """Top up the worker pool to ``max_workers`` live daemon threads."""

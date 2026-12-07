@@ -277,6 +277,40 @@ class TestSchedulerBasic:
             assert scheduler._wait_for_idle(timeout=5)
             scheduler.request_stop()
 
+    def test_reconcile_runs_while_tick_blocked(self, manager):
+        """Stall reconcile must run even when a tick blocks."""
+
+        from openjarvis.agents.scheduler import AgentScheduler
+
+        tick_started = threading.Event()
+        release = threading.Event()
+        reconciled = threading.Event()
+
+        class _BlockingExecutor:
+            def execute_tick(self, agent_id):
+                tick_started.set()
+                release.wait(timeout=5)
+
+        scheduler = AgentScheduler(
+            manager=manager, executor=_BlockingExecutor(), tick_interval=0.01
+        )
+        scheduler._reconcile = MagicMock(side_effect=lambda: reconciled.set())
+        agent = manager.create_agent(
+            name="test",
+            agent_type="monitor_operative",
+            config={"schedule_type": "interval", "schedule_value": 0},
+        )
+        scheduler.register_agent(agent["id"])
+
+        scheduler.start()
+        try:
+            assert tick_started.wait(timeout=2)
+            assert reconciled.wait(timeout=2), "reconcile did not run while tick was blocked"
+            assert not release.is_set()
+        finally:
+            release.set()
+            scheduler.stop(timeout=5)
+
     def test_skips_paused_agents(self, manager):
         from openjarvis.agents.scheduler import AgentScheduler
 
