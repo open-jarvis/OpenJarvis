@@ -244,6 +244,39 @@ class TestSchedulerBasic:
             release_first.set()
             scheduler.stop(timeout=5)
 
+    def test_in_flight_agent_is_not_enqueued_again(self, manager):
+        """A due agent whose tick is still blocked must not get a second tick."""
+
+        from openjarvis.agents.scheduler import AgentScheduler
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def _block(agent_id):
+            started.set()
+            release.wait(timeout=5)
+
+        executor = MagicMock()
+        executor.execute_tick.side_effect = _block
+        agent = manager.create_agent(
+            name="test",
+            agent_type="monitor_operative",
+            config={"schedule_type": "interval", "schedule_value": 0},
+        )
+        scheduler = AgentScheduler(manager=manager, executor=executor, tick_interval=60)
+        scheduler.register_agent(agent["id"])
+
+        try:
+            scheduler._check_due_agents()
+            assert started.wait(timeout=2)
+            for _ in range(5):
+                scheduler._check_due_agents()
+            assert executor.execute_tick.call_count == 1
+        finally:
+            release.set()
+            assert scheduler._wait_for_idle(timeout=5)
+            scheduler.request_stop()
+
     def test_skips_paused_agents(self, manager):
         from openjarvis.agents.scheduler import AgentScheduler
 

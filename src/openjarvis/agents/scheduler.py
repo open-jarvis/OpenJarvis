@@ -74,6 +74,8 @@ class AgentScheduler:
         self._max_workers = max_workers
         self._jobs: queue.Queue[str] = queue.Queue()
         self._workers: list[threading.Thread] = []
+        # Agent ids queued or executing; guarded by self._lock.
+        self._in_flight: set[str] = set()
         # agent_id -> {schedule_type, schedule_value, next_fire}
         self._agents: dict[str, dict] = {}
         self._tick_counts: dict[str, int] = {}
@@ -225,6 +227,8 @@ class AgentScheduler:
             except Exception:
                 logger.exception("Error executing tick for agent %s", agent_id)
             finally:
+                with self._lock:
+                    self._in_flight.discard(agent_id)
                 self._jobs.task_done()
 
     def _wait_for_idle(self, timeout: float = 5.0) -> bool:
@@ -259,6 +263,11 @@ class AgentScheduler:
                 "stalled",
             ):
                 continue
+
+            with self._lock:
+                if agent_id in self._in_flight:
+                    continue
+                self._in_flight.add(agent_id)
 
             logger.info("Firing tick for agent %s", agent_id)
             self._ensure_workers()
