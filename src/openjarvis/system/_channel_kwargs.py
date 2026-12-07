@@ -6,7 +6,9 @@ from typing import Any, Callable, Dict, Optional
 
 
 def _telegram(c: Any) -> Dict[str, Any]:
-    kw: Dict[str, Any] = {}
+    kw: Dict[str, Any] = {
+        "max_document_size_bytes": c.max_document_size_bytes,
+    }
     if c.bot_token:
         kw["bot_token"] = c.bot_token
     if c.parse_mode:

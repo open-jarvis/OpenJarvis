@@ -12,7 +12,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from openjarvis.channels._stubs import ChannelStatus, OutboundDocument
-from openjarvis.channels.telegram import TelegramChannel
+from openjarvis.channels.telegram import (
+    TELEGRAM_MAX_DOCUMENT_SIZE_BYTES,
+    TelegramChannel,
+)
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.registry import ChannelRegistry
 from tests.channels.channel_test_helpers import make_common_channel_tests
@@ -114,6 +117,13 @@ class TestInit:
         with patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "env-token"}):
             ch = TelegramChannel(bot_token="explicit-token")
             assert ch._token == "explicit-token"
+
+    def test_document_limit_is_clamped_to_telegram_maximum(self):
+        ch = TelegramChannel(
+            bot_token="token",
+            max_document_size_bytes=TELEGRAM_MAX_DOCUMENT_SIZE_BYTES * 2,
+        )
+        assert ch.max_document_size_bytes == TELEGRAM_MAX_DOCUMENT_SIZE_BYTES
 
 
 class TestSend:
@@ -275,15 +285,13 @@ class TestSendDocument:
     def test_uploads_multipart_document_with_caption_and_reply(self, tmp_path):
         path = tmp_path / "report.pdf"
         path.write_bytes(b"report")
-        document = OutboundDocument(path, "report.pdf", "Monthly report", 6)
+        document = OutboundDocument(b"report", "report.pdf", "Monthly report", 6)
         response = MagicMock(status_code=200)
         response.json.return_value = {"ok": True}
         channel = TelegramChannel(bot_token="123:ABC")
 
         with patch("httpx.post", return_value=response) as post:
-            assert channel.send_document(
-                "12345678", document, conversation_id="55"
-            )
+            assert channel.send_document("12345678", document, conversation_id="55")
 
         call = post.call_args
         assert call[0][0].endswith("/sendDocument")
@@ -300,7 +308,7 @@ class TestSendDocument:
     def test_rejects_oversized_document_without_request(self, tmp_path):
         path = tmp_path / "large.bin"
         path.write_bytes(b"12345")
-        document = OutboundDocument(path, "large.bin", "", 5)
+        document = OutboundDocument(b"12345", "large.bin", "", 5)
         channel = TelegramChannel(bot_token="123:ABC", max_document_size_bytes=4)
 
         with patch("httpx.post") as post:
@@ -310,11 +318,22 @@ class TestSendDocument:
     def test_api_failure_does_not_expose_response(self, tmp_path, caplog):
         path = tmp_path / "report.pdf"
         path.write_bytes(b"report")
-        document = OutboundDocument(path, "report.pdf", "", 6)
+        document = OutboundDocument(b"report", "report.pdf", "", 6)
         response = MagicMock(status_code=400, text="token=secret")
         channel = TelegramChannel(bot_token="123:ABC")
 
         with patch("httpx.post", return_value=response):
+            assert channel.send_document("123", document) is False
+
+        assert "token=secret" not in caplog.text
+
+    def test_transport_exception_is_sanitized(self, tmp_path, caplog):
+        path = tmp_path / "report.pdf"
+        path.write_bytes(b"report")
+        document = OutboundDocument(b"report", "report.pdf", "", 6)
+        channel = TelegramChannel(bot_token="123:ABC")
+
+        with patch("httpx.post", side_effect=Exception("token=secret")):
             assert channel.send_document("123", document) is False
 
         assert "token=secret" not in caplog.text

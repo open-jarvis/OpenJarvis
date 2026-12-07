@@ -35,6 +35,7 @@ _TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "code_interpreter": {"destructiveHint": True, "readOnlyHint": False},
     "repl": {"destructiveHint": True, "readOnlyHint": False},
     "channel_send": {"destructiveHint": True, "readOnlyHint": False},
+    "channel_send_document": {"destructiveHint": True, "readOnlyHint": False},
     "channel_list": {"readOnlyHint": True, "destructiveHint": False},
     "channel_status": {"readOnlyHint": True, "destructiveHint": False},
 }
@@ -162,6 +163,7 @@ class MCPServer:
         try:
             from openjarvis.tools.channel_tools import (
                 ChannelListTool,
+                ChannelSendDocumentTool,
                 ChannelSendTool,
                 ChannelStatusTool,
             )
@@ -169,6 +171,7 @@ class MCPServer:
             _tool_classes.extend(
                 [
                     ChannelSendTool,
+                    ChannelSendDocumentTool,
                     ChannelListTool,
                     ChannelStatusTool,
                 ]
@@ -199,6 +202,7 @@ class MCPServer:
                     "file_write",
                     "apply_patch",
                     "browser_screenshot",
+                    "channel_send_document",
                 }:
                     tools.append(cls(allowed_dirs=allowed_dirs))
                 else:
@@ -222,6 +226,7 @@ class MCPServer:
                                 "file_write",
                                 "apply_patch",
                                 "browser_screenshot",
+                                "channel_send_document",
                             }
                             else {}
                         )

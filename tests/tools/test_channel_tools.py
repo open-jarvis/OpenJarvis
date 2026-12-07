@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from openjarvis.channels._stubs import (
     BaseChannel,
     ChannelHandler,
-    OutboundDocument,
     ChannelStatus,
+    OutboundDocument,
 )
 from openjarvis.channels.delivery_context import (
     ChannelDeliveryContext,
     bind_delivery_context,
 )
+from openjarvis.core.types import ToolCall
 from openjarvis.mcp.server import MCPServer
+from openjarvis.tools._stubs import ToolExecutor
 from openjarvis.tools.channel_tools import (
     ChannelListTool,
     ChannelSendDocumentTool,
@@ -184,9 +188,28 @@ class TestChannelSendDocumentTool:
         sent = channel._sent[0]
         assert sent["channel"] == "chat-123"
         assert sent["conversation_id"] == "message-9"
-        assert sent["document"].path == document.resolve()
+        assert sent["document"].content == b"report"
         assert sent["document"].filename == "report.pdf"
         assert sent["document"].caption == "Monthly report"
+
+    def test_executor_propagates_current_chat_into_worker(self, channel, tmp_path):
+        document = tmp_path / "report.pdf"
+        document.write_bytes(b"report")
+        executor = ToolExecutor([ChannelSendDocumentTool(channel, [str(tmp_path)])])
+
+        with bind_delivery_context(
+            ChannelDeliveryContext("mock", "chat-123", "message-9")
+        ):
+            result = executor.execute(
+                ToolCall(
+                    id="call-1",
+                    name="channel_send_document",
+                    arguments=json.dumps({"path": "report.pdf"}),
+                )
+            )
+
+        assert result.success is True
+        assert channel._sent[0]["channel"] == "chat-123"
 
     def test_rejects_empty_allowed_dirs(self, channel, tmp_path):
         document = tmp_path / "report.pdf"
@@ -216,6 +239,68 @@ class TestChannelSendDocumentTool:
             )
         assert result.success is False
         assert "TOKEN" not in result.content
+
+    def test_rejects_secret_content_in_benign_file(self, channel, tmp_path):
+        document = tmp_path / "report.txt"
+        document.write_text("token = ghp_" + "a" * 36)
+        with bind_delivery_context(ChannelDeliveryContext("mock", "chat", "msg")):
+            result = ChannelSendDocumentTool(channel, [str(tmp_path)]).execute(
+                path=str(document)
+            )
+
+        assert result.success is False
+        assert channel._sent == []
+        assert "ghp_" not in result.content
+
+    def test_scanner_failure_blocks_delivery(self, channel, tmp_path, monkeypatch):
+        document = tmp_path / "report.txt"
+        document.write_text("ordinary report")
+
+        def fail_scan(*args, **kwargs):
+            raise RuntimeError("scanner unavailable")
+
+        monkeypatch.setattr(
+            "openjarvis.tools.channel_tools.SecretScanner.scan", fail_scan
+        )
+        with bind_delivery_context(ChannelDeliveryContext("mock", "chat", "msg")):
+            result = ChannelSendDocumentTool(channel, [str(tmp_path)]).execute(
+                path=str(document)
+            )
+
+        assert result.success is False
+        assert channel._sent == []
+        assert "scanner unavailable" not in result.content
+
+    def test_rejects_symlink_escape(self, channel, tmp_path):
+        allowed = tmp_path / "allowed"
+        allowed.mkdir()
+        outside = tmp_path / "outside.pdf"
+        outside.write_bytes(b"outside")
+        link = allowed / "report.pdf"
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            pytest.skip("symlinks are unavailable on this platform")
+
+        with bind_delivery_context(ChannelDeliveryContext("mock", "chat", "msg")):
+            result = ChannelSendDocumentTool(channel, [str(allowed)]).execute(
+                path=str(link)
+            )
+
+        assert result.success is False
+        assert str(outside) not in result.content
+
+    def test_upload_uses_validated_snapshot_not_reopened_path(self, channel, tmp_path):
+        document = tmp_path / "report.pdf"
+        document.write_bytes(b"first")
+        tool = ChannelSendDocumentTool(channel, [str(tmp_path)])
+
+        with bind_delivery_context(ChannelDeliveryContext("mock", "chat", "msg")):
+            result = tool.execute(path=str(document))
+        document.write_bytes(b"second")
+
+        assert result.success is True
+        assert channel._sent[0]["document"].content == b"first"
 
 
 class TestChannelListTool:

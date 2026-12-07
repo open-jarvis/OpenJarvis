@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
+import mimetypes
 import os
 import textwrap
 import threading
@@ -14,11 +16,14 @@ from openjarvis.channels._stubs import (
     ChannelHandler,
     ChannelMessage,
     ChannelStatus,
+    OutboundDocument,
 )
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.registry import ChannelRegistry
 
 logger = logging.getLogger(__name__)
+
+TELEGRAM_MAX_DOCUMENT_SIZE_BYTES = 50 * 1024 * 1024
 
 
 @ChannelRegistry.register("telegram")
@@ -45,11 +50,16 @@ class TelegramChannel(BaseChannel):
         *,
         allowed_chat_ids: str = "",
         parse_mode: str = "Markdown",
+        max_document_size_bytes: int = TELEGRAM_MAX_DOCUMENT_SIZE_BYTES,
         bus: Optional[EventBus] = None,
     ) -> None:
         self._token = bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
         self._allowed_chat_ids = allowed_chat_ids
         self._parse_mode = parse_mode
+        self.max_document_size_bytes = max(
+            1,
+            min(int(max_document_size_bytes), TELEGRAM_MAX_DOCUMENT_SIZE_BYTES),
+        )
         self._bus = bus
         self._handlers: List[ChannelHandler] = []
         self._status = ChannelStatus.DISCONNECTED
@@ -161,7 +171,68 @@ class TelegramChannel(BaseChannel):
         if not self._token:
             logger.warning("Cannot send: no Telegram bot token")
             return False
+        return self._send_text(channel, content, conversation_id)
 
+    def send_document(
+        self,
+        channel: str,
+        document: OutboundDocument,
+        *,
+        conversation_id: str = "",
+    ) -> bool:
+        """Upload a validated document to a Telegram chat."""
+        if not self._token or not channel:
+            logger.warning("Cannot send Telegram document: channel is not configured")
+            return False
+
+        try:
+            if (
+                document.size_bytes <= 0
+                or len(document.content) != document.size_bytes
+                or document.size_bytes > self.max_document_size_bytes
+            ):
+                return False
+
+            import httpx
+
+            data: Dict[str, Any] = {"chat_id": channel}
+            if document.caption:
+                data["caption"] = document.caption
+            if conversation_id:
+                data["reply_to_message_id"] = conversation_id
+            mime_type = (
+                mimetypes.guess_type(document.filename)[0] or "application/octet-stream"
+            )
+            url = f"https://api.telegram.org/bot{self._token}/sendDocument"
+            with io.BytesIO(document.content) as handle:
+                response = httpx.post(
+                    url,
+                    data=data,
+                    files={
+                        "document": (document.filename, handle, mime_type),
+                    },
+                    timeout=30.0,
+                )
+            if response.status_code >= 300:
+                logger.warning(
+                    "Telegram document upload returned status %d",
+                    response.status_code,
+                )
+                return False
+            try:
+                payload = response.json()
+            except (TypeError, ValueError):
+                return False
+            if not isinstance(payload, dict) or payload.get("ok") is not True:
+                return False
+            self._publish_sent(channel, "[document]", conversation_id)
+            return True
+        except Exception:
+            logger.debug("Telegram document upload failed")
+            return False
+
+    def _send_text(self, channel: str, content: str, conversation_id: str) -> bool:
+        """Preserve the established Telegram text-send behavior."""
         try:
             import httpx
 
