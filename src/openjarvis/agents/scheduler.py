@@ -364,39 +364,49 @@ class AgentScheduler:
 
     def _on_tick_completed(self, agent_id: str) -> None:
         """Track completed ticks and trigger learning if schedule is met."""
-        self._tick_counts[agent_id] = self._tick_counts.get(agent_id, 0) + 1
-
+        # Manager lookup stays outside self._lock.
         agent = self._manager.get_agent(agent_id)
-        if agent is None:
+        threshold = self._learning_threshold(agent)
+
+        with self._lock:
+            count = self._tick_counts.get(agent_id, 0) + 1
+            triggered = threshold is not None and count >= threshold
+            self._tick_counts[agent_id] = 0 if triggered else count
+
+        if not triggered:
             return
+
+        # Publish outside the lock: subscribers may re-enter the scheduler.
+        if self._bus:
+            self._bus.publish(
+                EventType.AGENT_LEARNING_STARTED,
+                {
+                    "agent_id": agent_id,
+                },
+            )
+        logger.info(
+            "Learning triggered for agent %s after %d ticks",
+            agent_id,
+            threshold,
+        )
+
+    @staticmethod
+    def _learning_threshold(agent: dict | None) -> int | None:
+        """Return the tick threshold for learning, or None if learning is off."""
+        if agent is None:
+            return None
 
         config = agent.get("config", {})
         if not config.get("learning_enabled", False):
-            return
+            return None
 
         schedule = config.get("learning_schedule", "every_20_ticks")
-        if schedule.startswith("every_"):
-            try:
-                threshold = int(schedule.split("_")[1].replace("ticks", ""))
-            except (IndexError, ValueError):
-                threshold = 20
-        else:
-            return
-
-        if self._tick_counts[agent_id] >= threshold:
-            self._tick_counts[agent_id] = 0
-            if self._bus:
-                self._bus.publish(
-                    EventType.AGENT_LEARNING_STARTED,
-                    {
-                        "agent_id": agent_id,
-                    },
-                )
-            logger.info(
-                "Learning triggered for agent %s after %d ticks",
-                agent_id,
-                threshold,
-            )
+        if not schedule.startswith("every_"):
+            return None
+        try:
+            return int(schedule.split("_")[1].replace("ticks", ""))
+        except (IndexError, ValueError):
+            return 20
 
     def _on_tick_event(self, event: Any) -> None:
         """Handle AGENT_TICK_END to count ticks."""

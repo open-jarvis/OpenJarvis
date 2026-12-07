@@ -311,6 +311,46 @@ class TestSchedulerBasic:
             release.set()
             scheduler.stop(timeout=5)
 
+    def test_tick_completions_from_threads_count_exactly(self, manager):
+        """Concurrent completions trigger learning once per threshold with no lost counts."""
+        from openjarvis.agents.scheduler import AgentScheduler
+        from openjarvis.core.events import EventType
+
+        published = []
+
+        class _RecordingBus:
+            def publish(self, event_type, data):
+                published.append((event_type, data))
+
+        scheduler = AgentScheduler(
+            manager=manager, executor=MagicMock(), event_bus=_RecordingBus()
+        )
+        agent = manager.create_agent(
+            name="test",
+            agent_type="monitor_operative",
+            config={"learning_enabled": True, "learning_schedule": "every_5_ticks"},
+        )
+        agent_id = agent["id"]
+        threads_n, calls_each = 8, 13
+        barrier = threading.Barrier(threads_n)
+
+        def _work():
+            barrier.wait()
+            for _ in range(calls_each):
+                scheduler._on_tick_completed(agent_id)
+
+        threads = [threading.Thread(target=_work) for _ in range(threads_n)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        # 104 calls with threshold 5 -> 20 triggers, remainder 4.
+        learning = [e for e in published if e[0] == EventType.AGENT_LEARNING_STARTED]
+        assert len(learning) == 20
+        assert all(e[1] == {"agent_id": agent_id} for e in learning)
+        assert scheduler._tick_counts[agent_id] == 4
+
     def test_skips_paused_agents(self, manager):
         from openjarvis.agents.scheduler import AgentScheduler
 
