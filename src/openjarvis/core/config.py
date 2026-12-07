@@ -369,6 +369,12 @@ class OllamaEngineConfig:
     """Per-engine config for Ollama."""
 
     host: str = ""
+    # Context window (tokens) sent to Ollama as ``options.num_ctx``. The
+    # prompt (system prompt + injected memory + conversation) must fit here or
+    # Ollama rejects the request with HTTP 400 "exceeds the available context
+    # size". 0 = use the built-in default. The JARVIS_NUM_CTX env var, when
+    # set, overrides this.
+    num_ctx: int = 0
 
 
 @dataclass(slots=True)

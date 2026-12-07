@@ -70,17 +70,37 @@ def _is_control_token_only_args(raw_args: Any) -> bool:
     return saw_token
 
 
-def _default_num_ctx() -> int:
-    """Default context window (tokens). Override with ``JARVIS_NUM_CTX``.
+_FALLBACK_NUM_CTX = 32768
 
-    Raised above Ollama's 4k default so an image (which costs many tokens)
-    plus a real conversation fit. 16k is comfortable for small models on a
-    typical consumer GPU.
+
+def _default_num_ctx() -> int:
+    """Default context window (tokens).
+
+    Resolution order: the ``JARVIS_NUM_CTX`` env var, then
+    ``[engine.ollama] num_ctx`` in config.toml, then a built-in default.
+
+    The default is 32k (not Ollama's 4k): OpenJarvis's system prompt, injected
+    memory and a real multi-turn conversation easily pass 16k, and when the
+    prompt exceeds num_ctx Ollama rejects the whole request with HTTP 400
+    ("exceeds the available context size") rather than trimming — so the user
+    sees a hard failure mid-conversation. A roomy window avoids that; raise it
+    further in config if conversations still overflow.
     """
+    env = os.environ.get("JARVIS_NUM_CTX")
+    if env:
+        try:
+            return int(env)
+        except ValueError:
+            pass
     try:
-        return int(os.environ.get("JARVIS_NUM_CTX", "16384"))
-    except ValueError:
-        return 16384
+        from openjarvis.core.config import load_config
+
+        configured = int(getattr(load_config().engine.ollama, "num_ctx", 0) or 0)
+        if configured > 0:
+            return configured
+    except Exception:  # noqa: BLE001 — config optional; fall back to default
+        pass
+    return _FALLBACK_NUM_CTX
 
 
 def _ollama_request_options(
