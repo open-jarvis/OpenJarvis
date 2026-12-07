@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from datetime import datetime
@@ -51,8 +52,8 @@ def _next_cron_fire(
 class AgentScheduler:
     """Schedules managed agent ticks based on cron/interval configs.
 
-    Runs a background thread that checks for due agents and dispatches
-    ticks to the executor.
+    Runs a background loop thread that checks for due agents and enqueues
+    them for a bounded pool of daemon worker threads that run the ticks.
     """
 
     def __init__(
@@ -61,11 +62,18 @@ class AgentScheduler:
         executor: AgentExecutor | Any,
         tick_interval: float = 1.0,
         event_bus: Any = None,
+        *,
+        max_workers: int = 4,
     ) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
         self._manager = manager
         self._executor = executor
         self._tick_interval = tick_interval
         self._bus = event_bus
+        self._max_workers = max_workers
+        self._jobs: queue.Queue[str] = queue.Queue()
+        self._workers: list[threading.Thread] = []
         # agent_id -> {schedule_type, schedule_value, next_fire}
         self._agents: dict[str, dict] = {}
         self._tick_counts: dict[str, int] = {}
@@ -129,6 +137,7 @@ class AgentScheduler:
         if self._bus:
             self._bus.subscribe(EventType.AGENT_TICK_END, self._on_tick_event)
         self._stop_event.clear()
+        self._ensure_workers()
         self._thread = threading.Thread(
             target=self._loop, daemon=True, name="agent-scheduler"
         )
@@ -179,6 +188,53 @@ class AgentScheduler:
             except Exception:
                 logger.exception("Scheduler tick error")
             self._stop_event.wait(self._tick_interval)
+        # Exit only after active ticks drain; workers drop queued jobs once stop is set.
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            worker.join()
+        with self._lock:
+            self._workers = [w for w in self._workers if w.is_alive()]
+
+    def _ensure_workers(self) -> None:
+        """Top up the worker pool to ``max_workers`` live daemon threads."""
+        with self._lock:
+            self._workers = [w for w in self._workers if w.is_alive()]
+            while len(self._workers) < self._max_workers:
+                worker = threading.Thread(
+                    target=self._worker_loop,
+                    daemon=True,
+                    name=f"agent-scheduler-worker-{len(self._workers)}",
+                )
+                self._workers.append(worker)
+                worker.start()
+
+    def _worker_loop(self) -> None:
+        """Run queued ticks until stop is requested and the queue is empty."""
+        while True:
+            try:
+                agent_id = self._jobs.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    return
+                continue
+            try:
+                if self._stop_event.is_set():
+                    continue
+                self._executor.execute_tick(agent_id)
+            except Exception:
+                logger.exception("Error executing tick for agent %s", agent_id)
+            finally:
+                self._jobs.task_done()
+
+    def _wait_for_idle(self, timeout: float = 5.0) -> bool:
+        """Poll until every queued tick finished; return False on timeout."""
+        deadline = time.monotonic() + timeout
+        while self._jobs.unfinished_tasks > 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+        return True
 
     def _check_due_agents(self) -> None:
         """Check all registered agents and fire those that are due."""
@@ -205,10 +261,8 @@ class AgentScheduler:
                 continue
 
             logger.info("Firing tick for agent %s", agent_id)
-            try:
-                self._executor.execute_tick(agent_id)
-            except Exception:
-                logger.exception("Error executing tick for agent %s", agent_id)
+            self._ensure_workers()
+            self._jobs.put(agent_id)
 
             # Update next fire time
             with self._lock:

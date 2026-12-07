@@ -176,6 +176,7 @@ class TestSchedulerBasic:
             manager=manager,
             executor=_BlockingExecutor(),
             tick_interval=0.01,
+            max_workers=1,
         )
         agents = [
             manager.create_agent(
@@ -198,6 +199,50 @@ class TestSchedulerBasic:
         assert scheduler.wait_stopped(timeout=1) is True
         assert scheduler._thread is None
         assert calls == [agents[0]["id"]]
+
+    def test_slow_tick_does_not_block_next_due_agent(self, manager):
+        """A blocked tick must not delay another due agent's tick."""
+
+        from openjarvis.agents.scheduler import AgentScheduler
+
+        first_started = threading.Event()
+        second_started = threading.Event()
+        release_first = threading.Event()
+        agents = [
+            manager.create_agent(
+                name=f"test-{index}",
+                agent_type="monitor_operative",
+                config={"schedule_type": "interval", "schedule_value": 0},
+            )
+            for index in range(2)
+        ]
+        first_id, second_id = agents[0]["id"], agents[1]["id"]
+
+        class _BlockingExecutor:
+            def execute_tick(self, agent_id):
+                if agent_id == first_id:
+                    first_started.set()
+                    release_first.wait(timeout=5)
+                else:
+                    second_started.set()
+
+        # Long tick interval: the loop checks due agents exactly once.
+        scheduler = AgentScheduler(
+            manager=manager,
+            executor=_BlockingExecutor(),
+            tick_interval=60,
+        )
+        for agent in agents:
+            scheduler.register_agent(agent["id"])
+
+        scheduler.start()
+        try:
+            assert first_started.wait(timeout=2)
+            assert second_started.wait(timeout=2), "second agent tick waited for the blocked first tick"
+            assert not release_first.is_set()
+        finally:
+            release_first.set()
+            scheduler.stop(timeout=5)
 
     def test_skips_paused_agents(self, manager):
         from openjarvis.agents.scheduler import AgentScheduler
