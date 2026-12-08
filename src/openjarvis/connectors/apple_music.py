@@ -14,7 +14,7 @@ import json
 import logging
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterator, Optional
 
 from openjarvis.connectors._stubs import BaseConnector, Document, SyncStatus
@@ -28,39 +28,56 @@ logger = logging.getLogger(__name__)
 
 _LIBRARY_CHECK_SCRIPT = """
 if application "Music" is running then
-    tell application "Music" to get name of playlist "Library"
+    tell application "Music" to get name of library playlist 1
 else
     error "Music is not running"
 end if
 """
 
 _TRACKS_SCRIPT = """
+-- ``as string`` dates are localized: build an ISO date from the components.
+-- Outside ``tell`` so ``time`` is not read as a Music property.
+on isoDate(d)
+    set secs to time of d
+    set pd to (year of d as string) & "-"
+    set pd to pd & text -2 thru -1 of ("0" & ((month of d) as integer))
+    set pd to pd & "-" & text -2 thru -1 of ("0" & (day of d))
+    set pd to pd & " " & text -2 thru -1 of ("0" & (secs div 3600))
+    set pd to pd & ":" & text -2 thru -1 of ("0" & ((secs mod 3600) div 60))
+    set pd to pd & ":" & text -2 thru -1 of ("0" & (secs mod 60))
+    return pd
+end isoDate
+
 if not (application "Music" is running) then
     error "Music is not running"
 end if
 tell application "Music"
-    set output to ""
-    set allTracks to every track of playlist "Library"
-    repeat with t in allTracks
-        set trackName to name of t
-        set trackArtist to artist of t
-        set trackAlbum to album of t
-        set trackDuration to duration of t
-        set trackGenre to genre of t
-        set trackPlayCount to played count of t
-        try
-            set pd to played date of t as string
-        on error
-            set pd to "never"
-        end try
-        set sep to "|||"
-        set row to trackName & sep & trackArtist & sep & trackAlbum
-        set row to row & sep & trackDuration & sep & trackGenre
-        set row to row & sep & trackPlayCount & sep & pd
-        set output to output & row & linefeed
-    end repeat
-    return output
+    -- One Apple event per property: a per-track loop times out on big libraries.
+    set p to library playlist 1
+    set ns to name of every track of p
+    set ars to artist of every track of p
+    set als to album of every track of p
+    set dus to duration of every track of p
+    set ges to genre of every track of p
+    set pcs to played count of every track of p
+    set pds to played date of every track of p
 end tell
+set output to ""
+set sep to "|||"
+repeat with i from 1 to count of ns
+    set pd to "never"
+    set d to item i of pds
+    if d is not missing value then
+        try
+            set pd to my isoDate(d)
+        end try
+    end if
+    set row to (item i of ns) & sep & (item i of ars) & sep & (item i of als)
+    set row to row & sep & (item i of dus) & sep & (item i of ges)
+    set row to row & sep & (item i of pcs) & sep & pd
+    set output to output & row & linefeed
+end repeat
+return output
 """
 
 
@@ -94,9 +111,14 @@ def _track_doc_id(name: str, artist: str) -> str:
 
 def _parse_played_date(raw: str) -> Optional[datetime]:
     """Try to parse an AppleScript date string; return None if unparseable."""
-    if not raw or raw.strip().lower() == "never":
+    raw = raw.strip()
+    if not raw or raw.lower() == "never":
         return None
-    # AppleScript renders dates in the user's locale.  Common macOS formats:
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        pass
+    # Older scripts returned localized strings. Common macOS formats:
     # "Saturday, March 15, 2026 at 2:30:00 PM"
     # "2026-03-15 14:30:00"
     for fmt in (
@@ -107,11 +129,23 @@ def _parse_played_date(raw: str) -> Optional[datetime]:
         "%d/%m/%Y %H:%M:%S",
     ):
         try:
-            return datetime.strptime(raw.strip(), fmt)
+            return datetime.strptime(raw, fmt)
         except ValueError:
             continue
     logger.debug("Could not parse played_date: %r", raw)
     return None
+
+
+def _latest_played_instant(played_date: datetime) -> datetime:
+    """Choose the later possible instant for an ambiguous local cutoff check."""
+    if played_date.tzinfo is not None:
+        return played_date.astimezone(timezone.utc)
+    # Music provides local wall time. During a repeated hour, retain the
+    # track if either possible instant is newer than the checkpoint.
+    return max(
+        played_date.replace(fold=0).astimezone(timezone.utc),
+        played_date.replace(fold=1).astimezone(timezone.utc),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +214,7 @@ class AppleMusicConnector(BaseConnector):
         lines = [line for line in raw.split("\n") if line.strip()]
         self._status.items_total = len(lines)
         synced = 0
+        since_utc = since.astimezone(timezone.utc) if since is not None else None
 
         for line in lines:
             parts = line.split("|||")
@@ -206,12 +241,10 @@ class AppleMusicConnector(BaseConnector):
                 play_count = 0
 
             played_date = _parse_played_date(played_date_raw)
-            timestamp = played_date if played_date else datetime.now()
-
-            # Apply since filter
-            if since is not None and played_date is not None:
-                if played_date <= since:
+            if since_utc is not None and played_date is not None:
+                if _latest_played_instant(played_date) <= since_utc:
                     continue
+            timestamp = played_date if played_date else datetime.now(timezone.utc)
 
             track_data = {
                 "name": name,
@@ -243,7 +276,7 @@ class AppleMusicConnector(BaseConnector):
 
         self._status.items_synced = synced
         self._status.state = "idle"
-        self._status.last_sync = datetime.now()
+        self._status.last_sync = datetime.now(timezone.utc)
         self._status.error = None
 
     def sync_status(self) -> SyncStatus:

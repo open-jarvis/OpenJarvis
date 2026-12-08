@@ -7,6 +7,8 @@ import json as json_mod
 import logging
 import sys
 import time
+from collections.abc import Callable
+from threading import Lock
 
 import click
 from rich.console import Console
@@ -364,6 +366,23 @@ def _build_tools(
     return tools
 
 
+def _make_confirm_callback(yes: bool) -> Callable[[str], bool] | None:
+    """Return an approval callback only for explicit approval or a terminal."""
+    if yes:
+        return lambda prompt: True
+    if not (sys.stdin and sys.stdin.isatty() and sys.stderr and sys.stderr.isatty()):
+        return None
+
+    prompt_lock = Lock()
+
+    def confirm(prompt: str) -> bool:
+        # Parallel agent calls and nested skill steps share this terminal.
+        with prompt_lock:
+            return click.confirm(prompt, default=False, err=True)
+
+    return confirm
+
+
 def _run_agent(
     agent_name: str,
     query_text: str,
@@ -377,6 +396,9 @@ def _run_agent(
     capability_policy=None,
     rate_limiter=None,
     memory_files_config=None,
+    no_context: bool = False,
+    *,
+    yes: bool = False,
 ):
     """Instantiate and run an agent, returning the AgentResult."""
     # Import agents to trigger registration
@@ -391,6 +413,7 @@ def _run_agent(
 
     agent_cls = AgentRegistry.get(agent_name)
     accepts_tools = getattr(agent_cls, "accepts_tools", False)
+    confirm_callback = _make_confirm_callback(yes)
 
     # Build tools — local registry tools + MCP server tools from config
     # (#461 — MCP tools were silently dropped because ask.py only used
@@ -439,8 +462,8 @@ def _run_agent(
                 bus,
                 capability_policy=capability_policy,
                 agent_id=getattr(agent_cls, "agent_id", agent_name),
-                interactive=True,
-                confirm_callback=lambda prompt: True,
+                interactive=confirm_callback is not None,
+                confirm_callback=confirm_callback,
             )
             skill_manager = SkillManager(
                 bus,
@@ -477,8 +500,8 @@ def _run_agent(
     if accepts_tools:
         agent_kwargs["tools"] = tools
         agent_kwargs["max_turns"] = config.agent.max_turns
-        agent_kwargs["interactive"] = True
-        agent_kwargs["confirm_callback"] = lambda prompt: True
+        agent_kwargs["interactive"] = confirm_callback is not None
+        agent_kwargs["confirm_callback"] = confirm_callback
         agent_kwargs["agent_id"] = agent_name
         if capability_policy is not None:
             agent_kwargs["capability_policy"] = capability_policy
@@ -534,7 +557,7 @@ def _run_agent(
     ctx = AgentContext()
 
     # Inject memory context into conversation if available
-    if config.agent.context_from_memory:
+    if not no_context and config.agent.context_from_memory:
         try:
             from openjarvis.tools.storage.context import ContextConfig, inject_context
 
@@ -723,7 +746,14 @@ def _print_profile(
 @click.option(
     "--no-context",
     is_flag=True,
-    help="Disable memory context injection.",
+    help="Skip automatic recall of indexed documents and saved facts.",
+)
+@click.option(
+    "--yes",
+    "-y",
+    is_flag=True,
+    default=False,
+    help="Auto-approve tools that require confirmation in agent mode.",
 )
 @click.option(
     "-a",
@@ -810,6 +840,7 @@ def ask(
     output_json: bool,
     no_stream: bool,
     no_context: bool,
+    yes: bool,
     agent_name: str | None,
     tool_names: str | None,
     enable_profile: bool,
@@ -1107,6 +1138,8 @@ def ask(
                 capability_policy=sec.capability_policy,
                 rate_limiter=getattr(sec, "rate_limiter", None),
                 memory_files_config=effective_mf,
+                no_context=no_context,
+                yes=yes,
             )
         except EngineContextLengthError as exc:
             # Not a reachability problem — pointing the user at server/host

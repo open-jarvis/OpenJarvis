@@ -6,10 +6,13 @@ Supports consolidation and decay.
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -62,6 +65,17 @@ class Session:
         self.last_activity = time.time()
 
 
+def _db_locked(method):
+    """Serialize operations on the connection shared by channel callbacks."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        with self._db_lock:
+            return method(self, *args, **kwargs)
+
+    return wrapped
+
+
 class SessionStore:
     """SQLite-backed session persistence with consolidation and decay."""
 
@@ -74,6 +88,7 @@ class SessionStore:
     ) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._db_lock = threading.RLock()
         self._conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
         self._max_age_hours = max_age_hours
         self._consolidation_threshold = consolidation_threshold
@@ -107,6 +122,7 @@ class SessionStore:
         """)
         self._conn.commit()
 
+    @_db_locked
     def get_or_create(
         self,
         user_id: str,
@@ -196,6 +212,7 @@ class SessionStore:
             last_activity=now,
         )
 
+    @_db_locked
     def save_message(
         self,
         session_id: str,
@@ -232,39 +249,49 @@ class SessionStore:
             (session_id,),
         ).fetchone()[0]
         if count > self._consolidation_threshold:
-            self.consolidate(session_id)
+            self._consolidate(session_id, threshold=self._consolidation_threshold)
 
+    @_db_locked
     def consolidate(self, session_id: str) -> None:
         """Consolidate old messages: summarize oldest half, keep recent half."""
-        messages = self._load_messages(session_id)
-        if len(messages) <= self._consolidation_threshold // 2:
-            return
+        self._consolidate(session_id, threshold=self._consolidation_threshold // 2)
 
-        split = len(messages) // 2
-        old_messages = messages[:split]
+    def _consolidate(self, session_id: str, *, threshold: int) -> None:
+        with self._conn:
+            # Reserve the writer slot before reading IDs so a separate store
+            # cannot consolidate the same rows between selection and deletion.
+            self._conn.execute("BEGIN IMMEDIATE")
+            rows = self._conn.execute(
+                "SELECT id, role, content, COALESCE(timestamp, 0) "
+                "FROM session_messages WHERE session_id = ? "
+                "ORDER BY COALESCE(timestamp, 0) ASC, id ASC",
+                (session_id,),
+            ).fetchall()
+            if len(rows) <= threshold or len(rows) < 2:
+                return
 
-        # Create summary of old messages
-        summary_parts = []
-        for msg in old_messages[:10]:  # summarize first 10 of old batch
-            summary_parts.append(f"[{msg.role}] {msg.content[:100]}")
-        summary = "Session history summary:\n" + "\n".join(summary_parts)
+            split = len(rows) // 2
+            old_rows = rows[:split]
+            summary_parts = [
+                f"[{role}] {content[:100]}" for _, role, content, _ in old_rows[:10]
+            ]
+            summary = "Session history summary:\n" + "\n".join(summary_parts)
 
-        # Delete old messages
-        oldest_ts = old_messages[-1].timestamp if old_messages else 0
-        self._conn.execute(
-            "DELETE FROM session_messages WHERE session_id = ? AND timestamp <= ?",
-            (session_id, oldest_ts),
-        )
-        # Insert summary as system message
-        self._conn.execute(
-            "INSERT INTO session_messages"
-            " (session_id, role, content,"
-            " channel, timestamp) "
-            "VALUES (?, 'system', ?, '', ?)",
-            (session_id, summary, time.time()),
-        )
-        self._conn.commit()
+            self._conn.executemany(
+                "DELETE FROM session_messages WHERE id = ?",
+                ((row[0],) for row in old_rows),
+            )
+            # Keep the summary before the first retained message even if the
+            # oldest and retained rows have the same recorded timestamp.
+            summary_ts = min(old_rows[0][3], math.nextafter(rows[split][3], -math.inf))
+            self._conn.execute(
+                "INSERT INTO session_messages"
+                " (session_id, role, content, channel, timestamp)"
+                " VALUES (?, 'system', ?, '', ?)",
+                (session_id, summary, summary_ts),
+            )
 
+    @_db_locked
     def decay(self, max_age_hours: Optional[float] = None) -> int:
         """Remove sessions older than max_age_hours. Returns count removed."""
         age = max_age_hours or self._max_age_hours
@@ -286,6 +313,7 @@ class SessionStore:
         self._conn.commit()
         return len(session_ids)
 
+    @_db_locked
     def link_channel(self, session_id: str, channel: str, channel_user_id: str) -> None:
         """Link a channel identity to an existing session."""
         row = self._conn.execute(
@@ -301,6 +329,7 @@ class SessionStore:
             )
             self._conn.commit()
 
+    @_db_locked
     def list_sessions(
         self,
         *,
@@ -342,7 +371,8 @@ class SessionStore:
     def _load_messages(self, session_id: str) -> List[SessionMessage]:
         rows = self._conn.execute(
             "SELECT role, content, channel, timestamp, metadata "
-            "FROM session_messages WHERE session_id = ? ORDER BY timestamp",
+            "FROM session_messages WHERE session_id = ? "
+            "ORDER BY COALESCE(timestamp, 0) ASC, id ASC",
             (session_id,),
         ).fetchall()
         return [
@@ -356,6 +386,7 @@ class SessionStore:
             for row in rows
         ]
 
+    @_db_locked
     def close(self) -> None:
         self._conn.close()
 
