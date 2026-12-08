@@ -259,3 +259,24 @@ async def test_closing_committed_stream_early_marks_turn_cancelled():
     await events.aclose()
 
     assert streamer.state is VoiceTurnState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_closing_committed_stream_closes_provider_generator():
+    cleaned_up = asyncio.Event()
+
+    class ResourceOwningGenerator:
+        async def generate(self, ready):
+            try:
+                yield "First sentence."
+                await asyncio.Event().wait()
+            finally:
+                cleaned_up.set()
+
+    streamer = AuthorizedVoiceStreamer(ResourceOwningGenerator())
+    events = streamer.stream(ReadyToAnswer("turn-15", "prepared"))
+    assert (await anext(events)).message == "First sentence."
+
+    await events.aclose()
+
+    assert cleaned_up.is_set()
