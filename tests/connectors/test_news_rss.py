@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -171,3 +171,26 @@ def test_sync_filters_by_since(connector):
 def test_disconnect(connector):
     connector.disconnect()
     assert connector.is_connected() is False
+
+
+@pytest.mark.parametrize(
+    "since",
+    [
+        datetime(2026, 4, 1, 11),
+        datetime(2026, 4, 1, 11, tzinfo=timezone.utc),
+        datetime(2026, 4, 1, 13, tzinfo=timezone(timedelta(hours=2))),
+    ],
+)
+def test_sync_filters_by_instant_across_timezones(connector, since):
+    """Compare UTC instants, accepting both naive and aware checkpoints."""
+    rss = _SAMPLE_RSS.replace(
+        "Wed, 01 Apr 2026 10:00:00 GMT", "Wed, 01 Apr 2026 12:00:00 +0200"
+    ).replace(
+        "Wed, 01 Apr 2026 12:00:00 GMT", "Wed, 01 Apr 2026 13:00:00 +0200"
+    ).replace(
+        "Wed, 01 Apr 2026 14:00:00 GMT", "Wed, 01 Apr 2026 10:00:00 -0200"
+    )
+    with patch("openjarvis.connectors.news_rss._fetch_feed", return_value=rss):
+        docs = list(connector.sync(since=since))
+
+    assert [doc.title for doc in docs] == ["Article Two", "Article Three"]
