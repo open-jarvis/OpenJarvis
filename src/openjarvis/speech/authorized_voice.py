@@ -9,10 +9,11 @@ preparer.  This keeps the safety boundary structural rather than prompt-only.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from types import MappingProxyType
+from typing import Generic, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 PROGRESS_CUE = "I'm preparing that request."
 CONFIRMATION_PROMPT = "This action needs your approval before I continue."
@@ -47,7 +48,25 @@ class VoiceTurnTransitionError(RuntimeError):
 
 
 TRequest = TypeVar("TRequest")
-TPrepared = TypeVar("TPrepared")
+VoiceScalar: TypeAlias = str | int | float | bool | None
+VoiceData: TypeAlias = VoiceScalar | tuple["VoiceData", ...] | Mapping[str, "VoiceData"]
+
+
+def _freeze_voice_data(value: object) -> VoiceData:
+    """Copy supported data into an immutable, authority-free representation."""
+
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, Mapping):
+        frozen: dict[str, VoiceData] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise TypeError("prepared voice context must use string keys")
+            frozen[key] = _freeze_voice_data(item)
+        return MappingProxyType(frozen)
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_voice_data(item) for item in value)
+    raise TypeError("prepared voice context must be data-only")
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,15 +82,16 @@ class VoiceTurnRequest(Generic[TRequest]):
 
 
 @dataclass(frozen=True, slots=True)
-class ReadyToAnswer(Generic[TPrepared]):
+class ReadyToAnswer:
     """Immutable capability proving authority work completed successfully."""
 
     turn_id: str
-    prepared: TPrepared
+    prepared: VoiceData
 
     def __post_init__(self) -> None:
         if not self.turn_id:
             raise ValueError("turn_id must not be empty")
+        object.__setattr__(self, "prepared", _freeze_voice_data(self.prepared))
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,41 +108,39 @@ class PendingApproval:
             raise ValueError("approval_token must not be empty")
 
 
-PreparationOutcome = ReadyToAnswer[TPrepared] | PendingApproval
+PreparationOutcome = ReadyToAnswer | PendingApproval
 
 
 @dataclass(frozen=True, slots=True)
-class VoiceTurnEvent(Generic[TPrepared]):
+class VoiceTurnEvent:
     """A transport-safe event from the two-phase voice services."""
 
     turn_id: str
     kind: VoiceTurnEventKind
     message: str = ""
-    outcome: PreparationOutcome[TPrepared] | None = None
+    outcome: PreparationOutcome | None = None
 
 
 @runtime_checkable
-class AuthorityPreparer(Protocol[TRequest, TPrepared]):
+class AuthorityPreparer(Protocol[TRequest]):
     """Authority-bearing phase that may use tools and permission adapters."""
 
-    async def prepare(
-        self, request: VoiceTurnRequest[TRequest]
-    ) -> PreparationOutcome[TPrepared]:
+    async def prepare(self, request: VoiceTurnRequest[TRequest]) -> PreparationOutcome:
         """Prepare a data-only answer capability or suspend for approval."""
 
 
 @runtime_checkable
-class CommittedSentenceGenerator(Protocol[TPrepared]):
+class CommittedSentenceGenerator(Protocol):
     """Tool-less phase that may emit only committed response sentences."""
 
-    def generate(self, ready: ReadyToAnswer[TPrepared]) -> AsyncIterator[str]:
+    def generate(self, ready: ReadyToAnswer) -> AsyncIterator[str]:
         """Yield committed sentences in playback order."""
 
 
-class AuthorizedVoicePreparer(Generic[TRequest, TPrepared]):
+class AuthorizedVoicePreparer(Generic[TRequest]):
     """Run authority work and expose only policy-owned preparation events."""
 
-    def __init__(self, authority: AuthorityPreparer[TRequest, TPrepared]) -> None:
+    def __init__(self, authority: AuthorityPreparer[TRequest]) -> None:
         self._authority = authority
         self._state = VoiceTurnState.NEW
 
@@ -132,7 +150,7 @@ class AuthorizedVoicePreparer(Generic[TRequest, TPrepared]):
 
     async def prepare(
         self, request: VoiceTurnRequest[TRequest]
-    ) -> AsyncIterator[VoiceTurnEvent[TPrepared]]:
+    ) -> AsyncIterator[VoiceTurnEvent]:
         """Emit progress, then exactly one ready, pending, or failure event."""
 
         if self._state is not VoiceTurnState.NEW:
@@ -140,13 +158,12 @@ class AuthorizedVoicePreparer(Generic[TRequest, TPrepared]):
                 f"cannot prepare a voice turn from {self._state.name}"
             )
         self._state = VoiceTurnState.PREPARING
-        yield VoiceTurnEvent(
-            turn_id=request.turn_id,
-            kind=VoiceTurnEventKind.PROGRESS,
-            message=PROGRESS_CUE,
-        )
-
         try:
+            yield VoiceTurnEvent(
+                turn_id=request.turn_id,
+                kind=VoiceTurnEventKind.PROGRESS,
+                message=PROGRESS_CUE,
+            )
             outcome = await self._authority.prepare(request)
             if outcome.turn_id != request.turn_id:
                 raise ValueError("preparation outcome belongs to a different turn")
@@ -177,12 +194,15 @@ class AuthorizedVoicePreparer(Generic[TRequest, TPrepared]):
                 kind=VoiceTurnEventKind.FAILURE,
                 message=FAILURE_PROMPT,
             )
+        finally:
+            if self._state is VoiceTurnState.PREPARING:
+                self._state = VoiceTurnState.CANCELLED
 
 
-class AuthorizedVoiceStreamer(Generic[TPrepared]):
+class AuthorizedVoiceStreamer:
     """Stream a prepared response without access to authority-bearing objects."""
 
-    def __init__(self, generator: CommittedSentenceGenerator[TPrepared]) -> None:
+    def __init__(self, generator: CommittedSentenceGenerator) -> None:
         self._generator = generator
         self._state = VoiceTurnState.NEW
 
@@ -190,9 +210,7 @@ class AuthorizedVoiceStreamer(Generic[TPrepared]):
     def state(self) -> VoiceTurnState:
         return self._state
 
-    async def stream(
-        self, ready: ReadyToAnswer[TPrepared]
-    ) -> AsyncIterator[VoiceTurnEvent[TPrepared]]:
+    async def stream(self, ready: ReadyToAnswer) -> AsyncIterator[VoiceTurnEvent]:
         """Yield committed sentences from a valid, single-use ready capability."""
 
         if not isinstance(ready, ReadyToAnswer):
@@ -225,8 +243,11 @@ class AuthorizedVoiceStreamer(Generic[TPrepared]):
                 message=FAILURE_PROMPT,
             )
             return
-
-        self._state = VoiceTurnState.COMPLETED
+        else:
+            self._state = VoiceTurnState.COMPLETED
+        finally:
+            if self._state is VoiceTurnState.STREAMING:
+                self._state = VoiceTurnState.CANCELLED
 
 
 __all__ = [
@@ -244,4 +265,5 @@ __all__ = [
     "VoiceTurnRequest",
     "VoiceTurnState",
     "VoiceTurnTransitionError",
+    "VoiceData",
 ]

@@ -34,6 +34,13 @@ Commit: `ef9444d3 feat(speech): add authorized voice response boundary`
 
 The same focused command completed with `10 passed`.
 
+A review-hardening cycle then added four tests in commit `1c7bf117` for
+deeply immutable/data-only ready capabilities and early async-generator close.
+Before the implementation changed, the focused target reported `4 failed,
+10 passed`: mutable context and authority-bearing objects were accepted, while
+early close left services in `PREPARING` or `STREAMING`. The follow-up
+implementation made the complete focused target GREEN.
+
 ## Test specification
 
 | Guarantee | Test type | Result |
@@ -48,6 +55,9 @@ The same focused command completed with `10 passed`.
 | Invalid generated values fail closed | Unit | PASS |
 | A completed stream service cannot be reused | State-machine contract | PASS |
 | Cancellation propagates and records a terminal state | Async contract | PASS |
+| Ready context is deeply copied and immutable | Security contract | PASS |
+| Authority-bearing objects are rejected from the ready handoff | Architecture contract | PASS |
+| Early preparation or streaming close records cancellation | Async contract | PASS |
 
 ## Coverage and regression evidence
 
@@ -58,8 +68,8 @@ uv run pytest tests/speech/test_authorized_voice.py \
   --cov=openjarvis.speech.authorized_voice --cov-report=term-missing -q
 ```
 
-Result: `10 passed`; `93%` statement coverage for
-`authorized_voice.py` (121 statements, 9 missed).
+Result: `14 passed`; `93%` statement coverage for
+`authorized_voice.py` (141 statements, 10 missed).
 
 Compatibility command:
 
@@ -69,7 +79,7 @@ uv run pytest tests/speech tests/server/test_stream_bridge.py \
   tests/server/test_approval_routes.py -q
 ```
 
-Result: `150 passed, 31 skipped`. Skips are existing optional-backend tests;
+Result: `154 passed, 31 skipped`. Skips are existing optional-backend tests;
 there were no new skipped tests.
 
 Lint and formatting:
