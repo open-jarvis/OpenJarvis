@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import MappingProxyType
 
 import pytest
 
@@ -210,3 +211,51 @@ async def test_cancellation_sets_terminal_state_and_propagates():
         await task
 
     assert service.state is VoiceTurnState.CANCELLED
+
+
+def test_ready_capability_deep_freezes_data_only_context():
+    source = {"answer": "prepared", "citations": ["a", "b"]}
+
+    ready = ReadyToAnswer("turn-11", source)
+
+    assert isinstance(ready.prepared, MappingProxyType)
+    assert ready.prepared["citations"] == ("a", "b")
+    source["answer"] = "mutated"
+    assert ready.prepared["answer"] == "prepared"
+    with pytest.raises(TypeError):
+        ready.prepared["answer"] = "mutated"
+
+
+def test_ready_capability_rejects_authority_bearing_objects():
+    class ToolAdapter:
+        def execute(self):
+            return "side effect"
+
+    with pytest.raises(TypeError, match="data-only"):
+        ReadyToAnswer("turn-12", {"tool": ToolAdapter()})
+
+
+@pytest.mark.asyncio
+async def test_closing_preparation_early_marks_turn_cancelled():
+    service = AuthorizedVoicePreparer(
+        _AuthorityPreparer(ReadyToAnswer("turn-13", "prepared"))
+    )
+    events = service.prepare(VoiceTurnRequest("turn-13", "request"))
+    assert (await anext(events)).kind is VoiceTurnEventKind.PROGRESS
+
+    await events.aclose()
+
+    assert service.state is VoiceTurnState.CANCELLED
+
+
+@pytest.mark.asyncio
+async def test_closing_committed_stream_early_marks_turn_cancelled():
+    streamer = AuthorizedVoiceStreamer(
+        _SentenceGenerator(["First sentence.", "Second sentence."])
+    )
+    events = streamer.stream(ReadyToAnswer("turn-14", "prepared"))
+    assert (await anext(events)).message == "First sentence."
+
+    await events.aclose()
+
+    assert streamer.state is VoiceTurnState.CANCELLED
