@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Generic, Protocol, TypeVar, runtime_checkable
 
-
 PROGRESS_CUE = "I'm preparing that request."
 CONFIRMATION_PROMPT = "This action needs your approval before I continue."
 FAILURE_PROMPT = "I couldn't complete that request."
@@ -116,9 +115,7 @@ class AuthorityPreparer(Protocol[TRequest, TPrepared]):
 class CommittedSentenceGenerator(Protocol[TPrepared]):
     """Tool-less phase that may emit only committed response sentences."""
 
-    def generate(
-        self, ready: ReadyToAnswer[TPrepared]
-    ) -> AsyncIterator[str]:
+    def generate(self, ready: ReadyToAnswer[TPrepared]) -> AsyncIterator[str]:
         """Yield committed sentences in playback order."""
 
 

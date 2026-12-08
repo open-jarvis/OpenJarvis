@@ -210,4 +210,3 @@ async def test_cancellation_sets_terminal_state_and_propagates():
         await task
 
     assert service.state is VoiceTurnState.CANCELLED
-
