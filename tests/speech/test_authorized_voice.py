@@ -280,3 +280,83 @@ async def test_closing_committed_stream_closes_provider_generator():
     await events.aclose()
 
     assert cleaned_up.is_set()
+
+
+@pytest.mark.asyncio
+async def test_synchronous_provider_stream_failure_is_redacted():
+    secret = "private provider constructor failure"
+
+    class FailingGenerator:
+        def generate(self, ready):
+            raise RuntimeError(secret)
+
+    streamer = AuthorizedVoiceStreamer(FailingGenerator())
+
+    events = await _collect(streamer.stream(ReadyToAnswer("turn-16", "prepared")))
+
+    assert [(event.kind, event.message) for event in events] == [
+        (VoiceTurnEventKind.FAILURE, FAILURE_PROMPT)
+    ]
+    assert secret not in events[0].message
+    assert streamer.state is VoiceTurnState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_provider_cleanup_failure_is_redacted():
+    secret = "private provider cleanup failure"
+
+    class BrokenCloseIterator:
+        def __init__(self):
+            self.exhausted = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.exhausted:
+                raise StopAsyncIteration
+            self.exhausted = True
+            return "Committed."
+
+        async def aclose(self):
+            raise RuntimeError(secret)
+
+    class BrokenCloseGenerator:
+        def generate(self, ready):
+            return BrokenCloseIterator()
+
+    streamer = AuthorizedVoiceStreamer(BrokenCloseGenerator())
+
+    events = await _collect(streamer.stream(ReadyToAnswer("turn-17", "prepared")))
+
+    assert [(event.kind, event.message) for event in events] == [
+        (VoiceTurnEventKind.COMMITTED_SENTENCE, "Committed."),
+        (VoiceTurnEventKind.FAILURE, FAILURE_PROMPT),
+    ]
+    assert all(secret not in event.message for event in events)
+    assert streamer.state is VoiceTurnState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_early_close_suppresses_provider_cleanup_details():
+    class BrokenCloseIterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            return "Committed."
+
+        async def aclose(self):
+            raise RuntimeError("private cleanup details")
+
+    class BrokenCloseGenerator:
+        def generate(self, ready):
+            return BrokenCloseIterator()
+
+    streamer = AuthorizedVoiceStreamer(BrokenCloseGenerator())
+    events = streamer.stream(ReadyToAnswer("turn-18", "prepared"))
+    await anext(events)
+
+    await events.aclose()
+
+    assert streamer.state is VoiceTurnState.CANCELLED
