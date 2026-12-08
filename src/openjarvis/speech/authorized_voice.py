@@ -221,8 +221,10 @@ class AuthorizedVoiceStreamer:
             )
 
         self._state = VoiceTurnState.STREAMING
-        provider_stream = self._generator.generate(ready)
+        provider_stream: AsyncIterator[str] | None = None
+        cleanup_attempted = False
         try:
+            provider_stream = self._generator.generate(ready)
             async for chunk in provider_stream:
                 if not isinstance(chunk, str):
                     raise TypeError("committed sentence must be a string")
@@ -233,6 +235,10 @@ class AuthorizedVoiceStreamer:
                     kind=VoiceTurnEventKind.COMMITTED_SENTENCE,
                     message=chunk,
                 )
+            cleanup_attempted = True
+            close = getattr(provider_stream, "aclose", None)
+            if close is not None:
+                await close()
         except asyncio.CancelledError:
             self._state = VoiceTurnState.CANCELLED
             raise
@@ -247,19 +253,22 @@ class AuthorizedVoiceStreamer:
         else:
             self._state = VoiceTurnState.COMPLETED
         finally:
-            try:
-                close = getattr(provider_stream, "aclose", None)
-                if close is not None:
-                    await close()
-            except asyncio.CancelledError:
+            if provider_stream is not None and not cleanup_attempted:
+                try:
+                    close = getattr(provider_stream, "aclose", None)
+                    if close is not None:
+                        await close()
+                except asyncio.CancelledError:
+                    if self._state is not VoiceTurnState.CANCELLED:
+                        self._state = VoiceTurnState.CANCELLED
+                        raise
+                except Exception:
+                    # The transport may already be closing, so no event can be
+                    # emitted here. Never let provider details cross the voice
+                    # boundary during best-effort resource cleanup.
+                    pass
+            if self._state is VoiceTurnState.STREAMING:
                 self._state = VoiceTurnState.CANCELLED
-                raise
-            except Exception:
-                self._state = VoiceTurnState.FAILED
-                raise
-            finally:
-                if self._state is VoiceTurnState.STREAMING:
-                    self._state = VoiceTurnState.CANCELLED
 
 
 __all__ = [

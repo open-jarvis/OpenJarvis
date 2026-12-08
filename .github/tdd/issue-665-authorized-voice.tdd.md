@@ -47,6 +47,13 @@ it failed because the provider cleanup event remained unset after
 `events.aclose()`. The follow-up explicitly closes the inner iterator before
 the outer close returns.
 
+The follow-up review then identified synchronous provider construction and
+provider-cleanup exceptions as possible redaction bypasses. Commit `ac997d0e`
+added three reproducers; all three failed with raw private exceptions. The
+guarded construction and two-path cleanup implementation converts operational
+failures to the fixed failure event and suppresses details when the transport
+is already closing.
+
 ## Test specification
 
 | Guarantee | Test type | Result |
@@ -65,6 +72,9 @@ the outer close returns.
 | Authority-bearing objects are rejected from the ready handoff | Architecture contract | PASS |
 | Early preparation or streaming close records cancellation | Async contract | PASS |
 | Closing a stream releases its provider generator immediately | Resource contract | PASS |
+| Synchronous stream-construction failures are redacted | Security contract | PASS |
+| Normal provider-cleanup failures become a generic failure event | Security contract | PASS |
+| Early-close cleanup failures cannot escape the transport | Security contract | PASS |
 
 ## Coverage and regression evidence
 
@@ -75,8 +85,8 @@ uv run pytest tests/speech/test_authorized_voice.py \
   --cov=openjarvis.speech.authorized_voice --cov-report=term-missing -q
 ```
 
-Result: `15 passed`; `89%` statement coverage for
-`authorized_voice.py` (152 statements, 16 missed).
+Result: `18 passed`; `92%` statement coverage for
+`authorized_voice.py` (159 statements, 13 missed).
 
 Compatibility command:
 
@@ -86,7 +96,7 @@ uv run pytest tests/speech tests/server/test_stream_bridge.py \
   tests/server/test_approval_routes.py -q
 ```
 
-Result: `155 passed, 31 skipped`. Skips are existing optional-backend tests;
+Result: `158 passed, 31 skipped`. Skips are existing optional-backend tests;
 there were no new skipped tests.
 
 Lint and formatting:
