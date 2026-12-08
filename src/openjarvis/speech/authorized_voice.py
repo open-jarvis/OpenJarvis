@@ -221,8 +221,9 @@ class AuthorizedVoiceStreamer:
             )
 
         self._state = VoiceTurnState.STREAMING
+        provider_stream = self._generator.generate(ready)
         try:
-            async for chunk in self._generator.generate(ready):
+            async for chunk in provider_stream:
                 if not isinstance(chunk, str):
                     raise TypeError("committed sentence must be a string")
                 if not chunk:
@@ -246,8 +247,19 @@ class AuthorizedVoiceStreamer:
         else:
             self._state = VoiceTurnState.COMPLETED
         finally:
-            if self._state is VoiceTurnState.STREAMING:
+            try:
+                close = getattr(provider_stream, "aclose", None)
+                if close is not None:
+                    await close()
+            except asyncio.CancelledError:
                 self._state = VoiceTurnState.CANCELLED
+                raise
+            except Exception:
+                self._state = VoiceTurnState.FAILED
+                raise
+            finally:
+                if self._state is VoiceTurnState.STREAMING:
+                    self._state = VoiceTurnState.CANCELLED
 
 
 __all__ = [

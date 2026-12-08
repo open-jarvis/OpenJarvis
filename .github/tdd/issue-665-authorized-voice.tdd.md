@@ -41,6 +41,12 @@ Before the implementation changed, the focused target reported `4 failed,
 early close left services in `PREPARING` or `STREAMING`. The follow-up
 implementation made the complete focused target GREEN.
 
+Independent review found that closing the outer stream did not immediately
+close a provider-owned async generator. Commit `3bb9c09b` added a reproducer;
+it failed because the provider cleanup event remained unset after
+`events.aclose()`. The follow-up explicitly closes the inner iterator before
+the outer close returns.
+
 ## Test specification
 
 | Guarantee | Test type | Result |
@@ -58,6 +64,7 @@ implementation made the complete focused target GREEN.
 | Ready context is deeply copied and immutable | Security contract | PASS |
 | Authority-bearing objects are rejected from the ready handoff | Architecture contract | PASS |
 | Early preparation or streaming close records cancellation | Async contract | PASS |
+| Closing a stream releases its provider generator immediately | Resource contract | PASS |
 
 ## Coverage and regression evidence
 
@@ -68,8 +75,8 @@ uv run pytest tests/speech/test_authorized_voice.py \
   --cov=openjarvis.speech.authorized_voice --cov-report=term-missing -q
 ```
 
-Result: `14 passed`; `93%` statement coverage for
-`authorized_voice.py` (141 statements, 10 missed).
+Result: `15 passed`; `89%` statement coverage for
+`authorized_voice.py` (152 statements, 16 missed).
 
 Compatibility command:
 
@@ -79,7 +86,7 @@ uv run pytest tests/speech tests/server/test_stream_bridge.py \
   tests/server/test_approval_routes.py -q
 ```
 
-Result: `154 passed, 31 skipped`. Skips are existing optional-backend tests;
+Result: `155 passed, 31 skipped`. Skips are existing optional-backend tests;
 there were no new skipped tests.
 
 Lint and formatting:
