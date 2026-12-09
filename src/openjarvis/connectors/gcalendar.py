@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -53,10 +54,21 @@ def _gcal_api_user_email(token: str) -> str:
         return ""
 
 
+def _events_url(calendar_id: str, event_id: str = "") -> str:
+    """Build an events URL with path segments percent-encoded.
+
+    Calendar IDs may contain ``#``
+    (e.g. ``en.usa#holiday@group.v.calendar.google.com``), which unencoded
+    would start a URL fragment and make the request 404.
+    """
+    url = f"{_GCAL_API_BASE}/calendars/{quote(calendar_id, safe='')}/events"
+    return f"{url}/{quote(event_id, safe='')}" if event_id else url
+
+
 def _gcal_api_event_get(token: str, calendar_id: str, event_id: str) -> Dict[str, Any]:
     """Fetch a single calendar event resource."""
     resp = httpx.get(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events/{event_id}",
+        _events_url(calendar_id, event_id),
         headers={"Authorization": f"Bearer {token}"},
         timeout=30.0,
     )
@@ -72,7 +84,7 @@ def _gcal_api_event_patch(
 ) -> Dict[str, Any]:
     """Patch a calendar event with a partial update body."""
     resp = httpx.patch(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events/{event_id}",
+        _events_url(calendar_id, event_id),
         headers={"Authorization": f"Bearer {token}"},
         json=body,
         timeout=30.0,
@@ -109,8 +121,14 @@ def _gcal_api_events_list(
     *,
     page_token: Optional[str] = None,
     time_min: Optional[str] = None,
+    time_max: Optional[str] = None,
+    query: Optional[str] = None,
+    max_results: int = 250,
 ) -> Dict[str, Any]:
     """Call the Calendar ``events.list`` endpoint for a single calendar.
+
+    ``time_max`` (upper bound for start time), ``query`` (free-text match) and
+    ``max_results`` serve the live calendar tools.
 
     Parameters
     ----------
@@ -133,15 +151,19 @@ def _gcal_api_events_list(
     params: Dict[str, Any] = {
         "singleEvents": "true",
         "orderBy": "startTime",
-        "maxResults": 250,
+        "maxResults": max_results,
     }
     if page_token:
         params["pageToken"] = page_token
     if time_min:
         params["timeMin"] = time_min
+    if time_max:
+        params["timeMax"] = time_max
+    if query:
+        params["q"] = query
 
     resp = httpx.get(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events",
+        _events_url(calendar_id),
         headers={"Authorization": f"Bearer {token}"},
         params=params,
         timeout=30.0,

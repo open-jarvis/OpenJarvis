@@ -191,3 +191,15 @@ def test_registry() -> None:
     assert ConnectorRegistry.contains("gcalendar")
     cls = ConnectorRegistry.get("gcalendar")
     assert cls.connector_id == "gcalendar"
+
+
+def test_calendar_ids_with_hash_are_encoded() -> None:
+    """Holiday calendar IDs contain '#'; unencoded it starts a URL fragment (404)."""
+    from openjarvis.connectors.gcalendar import _events_url  # noqa: PLC0415
+
+    url = _events_url("en.usa#holiday@group.v.calendar.google.com")
+    assert "#" not in url
+    assert url.endswith(
+        "/calendars/en.usa%23holiday%40group.v.calendar.google.com/events"
+    )
+    assert _events_url("primary", "abc/1").endswith("/calendars/primary/events/abc%2F1")
