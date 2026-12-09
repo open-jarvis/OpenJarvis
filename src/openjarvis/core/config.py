@@ -1683,6 +1683,18 @@ class DiscordVoiceConfig:
     follow_up_seconds: float = 10.0
 
 
+@dataclass(slots=True)
+class ConnectorsConfig:
+    """Background re-sync of connected data sources while ``jarvis serve`` runs.
+
+    ``auto_sync_minutes = 0`` (the default) disables it. ``auto_sync`` lists
+    connector ids to re-sync (e.g. ``["gmail", "gcalendar", "obsidian"]``);
+    empty means every connected connector.
+    """
+
+    auto_sync_minutes: int = 0
+    auto_sync: str = ""  # comma-separated connector ids
+
 
 @dataclass(slots=True)
 class OptimizeConfig:
@@ -1852,6 +1864,7 @@ class JarvisConfig:
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     digest: DigestConfig = field(default_factory=DigestConfig)
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
+    connectors: ConnectorsConfig = field(default_factory=ConnectorsConfig)
     discord_voice: DiscordVoiceConfig = field(default_factory=DiscordVoiceConfig)
     mining: Optional["MiningConfig"] = None
 
@@ -2183,6 +2196,7 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             "system_prompt",
             "compression",
             "skills",
+            "connectors",
             "discord_voice",
         )
         for section_name in top_sections:
