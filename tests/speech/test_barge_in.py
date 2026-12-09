@@ -120,6 +120,8 @@ def test_interruption_command():
     assert interruption_command("Jarvis, never mind", "Jarvis") is None
     assert interruption_command("Jarvis, goodbye", "Jarvis") is VOICE_EXIT
     assert interruption_command("  ") is None
+    assert interruption_command("What about tomorrow?", "Jarvis") is None
+    assert interruption_command("Stop.", "Jarvis") is None
 
 
 # --- speak() end to end --------------------------------------------------------
@@ -274,3 +276,28 @@ def test_barge_in_disabled_in_config_plays_normally(monkeypatch):
     assert speak(REPLY, _Console(), session, interruptible=True) is None
     assert len(played) == 3
     assert not monitor.closed  # never opened
+
+
+def test_wake_word_required_to_interrupt(monkeypatch):
+    session, monitor, played = _setup(
+        monkeypatch,
+        stt_replies=["What about tomorrow?"],
+        interrupt_on={b"Second, here is the middle part of it.": 1},
+    )
+    assert (
+        speak(REPLY, _Console(), session, interruptible=True, wake_word="Jarvis")
+        is None
+    )
+    assert len(played) == 3
+    assert monitor.resumed == 1
+
+
+def test_wake_word_interrupts(monkeypatch):
+    session, monitor, played = _setup(
+        monkeypatch,
+        stt_replies=["Jarvis, what about tomorrow?"],
+        interrupt_on={b"Second, here is the middle part of it.": 1},
+    )
+    heard = speak(REPLY, _Console(), session, interruptible=True, wake_word="Jarvis")
+    assert heard == "Jarvis, what about tomorrow?"
+    assert played == [b"First, here is a long opening sentence."]

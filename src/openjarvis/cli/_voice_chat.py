@@ -447,6 +447,7 @@ def speak(
     session: VoiceSession | None = None,
     *,
     interruptible: bool = False,
+    wake_word: Optional[str] = None,
 ) -> Optional[str]:
     """Synthesize and play text, reusing a healthy backend for the session.
 
@@ -454,6 +455,8 @@ def speak(
     stays open during playback: speaking over the reply stops it at once, and
     the transcript of what was said is returned so the caller can treat it as
     the next request. Returns ``None`` when the reply was not interrupted.
+    With a ``wake_word``, only speech starting with it interrupts; anything
+    else is ignored and the reply resumes from the paused sentence.
     """
     from openjarvis.speech.voice_io import play_wav
 
@@ -494,6 +497,7 @@ def speak(
                 active_session,
                 monitor=monitor,
                 spoken_text=text,
+                wake_word=wake_word,
             )
         finally:
             if monitor is not None:
@@ -573,14 +577,15 @@ def interruption_command(text: str, wake_word: Optional[str] = None) -> object:
     """Turn what the user said over a reply into the next loop input.
 
     Returns ``VOICE_EXIT`` for a stop phrase ("goodbye"), ``None`` when the
-    user only wanted Jarvis to be quiet, and otherwise the request itself
-    (without a leading wake word -- it is optional when interrupting).
+    user only wanted Jarvis to be quiet or (with a ``wake_word``) did not
+    start with the wake word, and otherwise the request itself without it.
     """
     command = text.strip()
-    if wake_word:
+    if wake_word and wake_word.strip():
         stripped = match_wake_word(command, wake_word)
-        if stripped is not None:
-            command = stripped
+        if stripped is None:
+            return None
+        command = stripped
     normalized = " ".join(_words(command))
     if not normalized or normalized in _HUSH_PHRASES:
         return None
@@ -633,6 +638,7 @@ def _play_pipelined(
     *,
     monitor: Any = None,
     spoken_text: str = "",
+    wake_word: Optional[str] = None,
 ) -> Optional[str]:
     """Play ``first`` while prefetching at most one subsequent chunk.
 
@@ -693,7 +699,13 @@ def _play_pipelined(
                     play_wav(result.audio, sample_rate=result.sample_rate)
                 else:
                     heard = _play_interruptible(
-                        result, monitor, console, session, spoken_text, false_triggers
+                        result,
+                        monitor,
+                        console,
+                        session,
+                        spoken_text,
+                        false_triggers,
+                        wake_word=wake_word,
                     )
                     if heard is not None:
                         return heard
@@ -729,11 +741,14 @@ def _play_interruptible(
     session: VoiceSession,
     spoken_text: str,
     false_triggers: list[int],
+    *,
+    wake_word: Optional[str] = None,
 ) -> Optional[str]:
     """Play one chunk under the barge-in monitor.
 
     Returns the user's words when they interrupted, ``None`` once the chunk
-    has played to the end.
+    has played to the end. With a ``wake_word``, speech that does not start
+    with it counts as a false trigger and the chunk is replayed.
     """
     from openjarvis.speech.voice_io import play_wav, play_wav_interruptible
 
@@ -746,16 +761,33 @@ def _play_interruptible(
         ):
             return None
         heard = _hear_interruption(console, session, monitor, spoken_text)
-        if heard is not None:
+        missing_wake_word = bool(
+            heard
+            and wake_word
+            and wake_word.strip()
+            and match_wake_word(heard, wake_word) is None
+        )
+        if heard is not None and not missing_wake_word:
             return heard
+        if missing_wake_word:
+            console.print(
+                f"[dim]No wake word ({_terminal_safe_text(wake_word)}) — "
+                "continuing.[/dim]"
+            )
         false_triggers[0] += 1
         if false_triggers[0] >= _MAX_FALSE_BARGE_INS:
             monitor.close()
-            console.print(
-                "[dim yellow]Barge-in keeps hearing the speakers — off for this "
-                "reply. Raise speech.barge_in_threshold or use headphones."
-                "[/dim yellow]"
-            )
+            if missing_wake_word:
+                console.print(
+                    "[dim yellow]Barge-in keeps hearing speech without the wake "
+                    "word — off for this reply.[/dim yellow]"
+                )
+            else:
+                console.print(
+                    "[dim yellow]Barge-in keeps hearing the speakers — off for "
+                    "this reply. Raise speech.barge_in_threshold or use "
+                    "headphones.[/dim yellow]"
+                )
         else:
             monitor.resume()
 

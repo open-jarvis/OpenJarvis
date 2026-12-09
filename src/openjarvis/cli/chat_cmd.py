@@ -610,7 +610,11 @@ def chat(
             if voice_mode:
                 assert voice_session is not None
                 interrupted_by = speak(
-                    content, console, voice_session, interruptible=True
+                    content,
+                    console,
+                    voice_session,
+                    interruptible=True,
+                    wake_word=wake_word if hands_free else None,
                 )
 
             publish_completed_exchange(
