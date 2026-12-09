@@ -101,9 +101,14 @@ ORDER BY ci.start_date ASC
 """
 )
 
-_EVENTS_WITH_OCCURRENCES_QUERY = (
-    _EVENT_COLUMNS
-    + """\
+
+def _build_events_with_occurrences_query(
+    master_start_expr: str,
+    occurrence_start_expr: str,
+) -> str:
+    return (
+        _EVENT_COLUMNS
+        + f"""\
 FROM CalendarItem ci
 JOIN Calendar c ON ci.calendar_id = c.ROWID
 WHERE ci.start_date BETWEEN ? AND ?
@@ -113,14 +118,14 @@ WHERE ci.start_date BETWEEN ? AND ?
       SELECT 1
       FROM OccurrenceCache master_oc
       WHERE master_oc.event_id = ci.ROWID
-        AND master_oc.occurrence_start_date = ci.start_date
+        AND {master_start_expr} = ci.start_date
   )
 UNION
 SELECT
     ci.ROWID,
     ci.summary,
     ci.description,
-    oc.occurrence_start_date AS start_date,
+    {occurrence_start_expr} AS start_date,
     oc.occurrence_end_date AS end_date,
     ci.all_day,
     ci.start_tz,
@@ -135,11 +140,25 @@ FROM OccurrenceCache oc
 JOIN CalendarItem ci ON oc.event_id = ci.ROWID
 JOIN Calendar c ON oc.calendar_id = c.ROWID
 WHERE oc.occurrence_end_date >= ?
-  AND oc.occurrence_start_date <= ?
+  AND {occurrence_start_expr} <= ?
   AND ci.summary IS NOT NULL
   AND ci.hidden = 0
 ORDER BY start_date ASC
 """
+    )
+
+
+_EVENTS_WITH_OCCURRENCES_QUERY = _build_events_with_occurrences_query(
+    "master_oc.occurrence_start_date",
+    "oc.occurrence_start_date",
+)
+_EVENTS_WITH_COALESCED_OCCURRENCES_QUERY = _build_events_with_occurrences_query(
+    "COALESCE(master_oc.occurrence_start_date, master_oc.occurrence_date)",
+    "COALESCE(oc.occurrence_start_date, oc.occurrence_date)",
+)
+_EVENTS_WITH_OCCURRENCE_DATE_QUERY = _build_events_with_occurrences_query(
+    "master_oc.occurrence_date",
+    "oc.occurrence_date",
 )
 
 _LOCATION_QUERY = """\
@@ -291,14 +310,20 @@ class AppleCalendarConnector(BaseConnector):
         occurrence_columns = {
             row[1] for row in conn.execute("PRAGMA table_info(OccurrenceCache)")
         }
-        required = {
+        base_required = {
             "event_id",
             "calendar_id",
-            "occurrence_start_date",
             "occurrence_end_date",
         }
-        if required <= occurrence_columns:
-            return _EVENTS_WITH_OCCURRENCES_QUERY, (0, 1, 0, 1)
+        if base_required <= occurrence_columns:
+            has_start = "occurrence_start_date" in occurrence_columns
+            has_date = "occurrence_date" in occurrence_columns
+            if has_start and has_date:
+                return _EVENTS_WITH_COALESCED_OCCURRENCES_QUERY, (0, 1, 0, 1)
+            if has_start:
+                return _EVENTS_WITH_OCCURRENCES_QUERY, (0, 1, 0, 1)
+            if has_date:
+                return _EVENTS_WITH_OCCURRENCE_DATE_QUERY, (0, 1, 0, 1)
         return _EVENTS_QUERY, (0, 1)
 
     def sync(
