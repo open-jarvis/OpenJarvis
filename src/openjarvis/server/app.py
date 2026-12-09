@@ -532,7 +532,6 @@ def create_app(
 
             webhook_router = create_webhook_router(
                 bridge=channel_bridge,
-                twilio_auth_token=webhook_config.get("twilio_auth_token", ""),
                 bluebubbles_password=webhook_config.get("bluebubbles_password", ""),
                 whatsapp_verify_token=webhook_config.get("whatsapp_verify_token", ""),
                 whatsapp_app_secret=webhook_config.get("whatsapp_app_secret", ""),
