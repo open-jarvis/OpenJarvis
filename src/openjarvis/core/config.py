@@ -1654,6 +1654,17 @@ class SpeechConfig:
     noise_margin: float = 2.5
 
 
+@dataclass(slots=True)
+class FilesConfig:
+    """Folders the file-editing tools (``file_save``, ``file_replace_text`` ...)
+    may change, and where they keep a backup of every change for undo."""
+
+    writable_dirs: List[str] = field(
+        default_factory=lambda: ["~/Documents", "~/Desktop"]
+    )
+    backup_dir: str = "~/.openjarvis/file_backups"
+    max_backups: int = 200
+
 
 @dataclass(slots=True)
 class DiscordVoiceConfig:
@@ -1866,6 +1877,7 @@ class JarvisConfig:
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
     connectors: ConnectorsConfig = field(default_factory=ConnectorsConfig)
     discord_voice: DiscordVoiceConfig = field(default_factory=DiscordVoiceConfig)
+    files: FilesConfig = field(default_factory=FilesConfig)
     mining: Optional["MiningConfig"] = None
 
     @property
@@ -2198,6 +2210,7 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             "skills",
             "connectors",
             "discord_voice",
+            "files",
         )
         for section_name in top_sections:
             if section_name in data:

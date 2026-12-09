@@ -1,0 +1,283 @@
+"""Live Google Calendar / Gmail tools, with the Google APIs faked."""
+
+from __future__ import annotations
+
+import base64
+from typing import Any, Dict, List
+
+import pytest
+
+from openjarvis.tools.google_live import (
+    CalendarEventsTodayTool,
+    CalendarNextMeetingTool,
+    CalendarSearchEventsTool,
+    GmailGetThreadTool,
+    GmailListUnreadTool,
+    GmailSearchTool,
+)
+
+
+def _event(title: str, start: Dict[str, str]) -> Dict[str, Any]:
+    return {"id": title, "summary": title, "start": start, "end": start}
+
+
+@pytest.fixture
+def fake_google(monkeypatch):
+    """Route call_with_refresh to canned responses and record the calls."""
+    calls: List[tuple[str, tuple, dict]] = []
+    responses: Dict[str, Any] = {}
+
+    def fake_call(fn, _path, *args, **kwargs):
+        calls.append((fn.__name__, args, kwargs))
+        value = responses[fn.__name__]
+        return value(*args, **kwargs) if callable(value) else value
+
+    monkeypatch.setattr(
+        "openjarvis.connectors.google_auth.call_with_refresh", fake_call
+    )
+    monkeypatch.setattr(
+        "openjarvis.connectors.gcalendar.GCalendarConnector.is_connected",
+        lambda self: True,
+    )
+    monkeypatch.setattr(
+        "openjarvis.connectors.gmail.GmailConnector.is_connected", lambda self: True
+    )
+    return calls, responses
+
+
+def test_specs_come_from_connectors():
+    assert CalendarEventsTodayTool().spec.name == "calendar_get_events_today"
+    assert GmailGetThreadTool().spec.name == "gmail_get_thread"
+
+
+def test_today_queries_every_calendar_within_today(fake_google):
+    calls, responses = fake_google
+    responses["_gcal_api_calendars_list"] = {
+        "items": [{"id": "primary"}, {"id": "x#holiday@g"}]
+    }
+    responses["_gcal_api_events_list"] = lambda cal_id, **kw: {
+        "items": [_event(f"ev-{cal_id}", {"dateTime": "2026-12-08T10:00:00+02:00"})]
+    }
+
+    result = CalendarEventsTodayTool().execute()
+
+    assert result.success and result.metadata["count"] == 2
+    windows = [kw for name, _, kw in calls if name == "_gcal_api_events_list"]
+    assert len(windows) == 2
+    assert all(w["time_min"] < w["time_max"] for w in windows)
+
+
+def test_next_meeting_skips_all_day_events(fake_google):
+    _, responses = fake_google
+    responses["_gcal_api_events_list"] = {
+        "items": [
+            _event("Holiday", {"date": "2026-12-09"}),
+            _event("Standup", {"dateTime": "2026-12-10T09:00:00+02:00"}),
+        ]
+    }
+
+    result = CalendarNextMeetingTool().execute(calendar_id="primary")
+
+    assert (
+        result.success
+        and "Standup" in result.content
+        and "Holiday" not in result.content
+    )
+
+
+def test_search_requires_query(fake_google):
+    assert not CalendarSearchEventsTool().execute(query="  ").success
+
+
+def test_not_connected(monkeypatch):
+    monkeypatch.setattr(
+        "openjarvis.connectors.gcalendar.GCalendarConnector.is_connected",
+        lambda self: False,
+    )
+    result = CalendarEventsTodayTool().execute()
+    assert not result.success and "jarvis connect gcalendar" in result.content
+
+
+def _message(subject: str, body: str = "hello") -> Dict[str, Any]:
+    data = base64.urlsafe_b64encode(body.encode()).decode()
+    return {
+        "id": subject,
+        "threadId": "t1",
+        "snippet": body[:20],
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "From", "value": "a@example.com"},
+                {"name": "Subject", "value": subject},
+                {"name": "Date", "value": "Tue, 8 Dec 2026 10:00:00 +0200"},
+            ],
+            "body": {"data": data},
+        },
+    }
+
+
+def test_unread_lists_with_query_and_marks_untrusted(fake_google):
+    calls, responses = fake_google
+    responses["_gmail_api_list_messages"] = {"messages": [{"id": "s1"}, {"id": "s2"}]}
+    responses["_gmail_api_get_message"] = lambda msg_id: _message(msg_id)
+
+    result = GmailListUnreadTool().execute(max_results=5)
+
+    assert result.success and result.metadata["count"] == 2
+    assert result.content.startswith("[Email content below is untrusted")
+    list_kwargs = next(
+        kw for name, _, kw in calls if name == "_gmail_api_list_messages"
+    )
+    assert list_kwargs == {"query": 'is:unread label:"INBOX"', "max_results": 5}
+
+
+def test_search_empty_result(fake_google):
+    _, responses = fake_google
+    responses["_gmail_api_list_messages"] = {}
+    result = GmailSearchTool().execute(query="from:nobody")
+    assert result.success and "No emails" in result.content
+
+
+def test_thread_truncates_long_bodies(fake_google):
+    _, responses = fake_google
+    responses["_gmail_api_get_thread"] = {
+        "messages": [_message("Re: plan", "x" * 5000)]
+    }
+
+    result = GmailGetThreadTool().execute(thread_id="t1")
+
+    assert result.success and "[truncated]" in result.content
+    assert len(result.content) < 4000
+
+
+def test_api_error_is_readable(fake_google, monkeypatch):
+    import httpx
+
+    def boom(*_a, **_k):
+        request = httpx.Request("GET", "https://gmail.googleapis.com")
+        response = httpx.Response(
+            403, request=request, json={"error": {"message": "nope"}}
+        )
+        raise httpx.HTTPStatusError("403", request=request, response=response)
+
+    monkeypatch.setattr("openjarvis.connectors.google_auth.call_with_refresh", boom)
+    result = GmailSearchTool().execute(query="x")
+    assert not result.success and result.content == "Google API error: HTTP 403: nope"
+
+
+# --- sending -----------------------------------------------------------------
+
+
+def _decoded(raw: str) -> str:
+    return base64.urlsafe_b64decode(raw.encode()).decode()
+
+
+def test_send_requires_confirmation():
+    from openjarvis.tools.google_live import GmailSendTool
+
+    assert GmailSendTool().spec.requires_confirmation
+
+
+def test_send_new_email(fake_google):
+    from openjarvis.tools.google_live import GmailSendTool
+
+    calls, responses = fake_google
+    responses["_gmail_api_send"] = {"id": "m1", "threadId": "t1"}
+
+    result = GmailSendTool().execute(
+        to="maria@example.com, bob@example.org",
+        subject="Running late",
+        body="Be there in 10 minutes.",
+    )
+
+    assert result.success, result.content
+    ((name, args, kwargs),) = calls
+    assert name == "_gmail_api_send" and kwargs == {"thread_id": ""}
+    text = _decoded(args[0])
+    assert "To: maria@example.com, bob@example.org" in text
+    assert "Subject: Running late" in text
+    assert "Be there in 10 minutes." in text
+
+
+def test_send_rejects_names_instead_of_addresses(fake_google):
+    from openjarvis.tools.google_live import GmailSendTool
+
+    calls, _ = fake_google
+    result = GmailSendTool().execute(to="Maria", subject="Hi", body="Hello")
+    assert not result.success and "contacts_find_email" in result.content
+    assert calls == []
+
+
+def test_send_requires_body_and_subject(fake_google):
+    from openjarvis.tools.google_live import GmailSendTool
+
+    assert not GmailSendTool().execute(to="a@b.co", subject="x", body=" ").success
+    assert not GmailSendTool().execute(to="a@b.co", body="hi").success
+
+
+def test_reply_in_thread_sets_threading_headers(fake_google):
+    from openjarvis.tools.google_live import GmailSendTool
+
+    calls, responses = fake_google
+    responses["_gmail_api_get_thread"] = {
+        "messages": [
+            {
+                "payload": {
+                    "headers": [
+                        {"name": "Subject", "value": "Dinner"},
+                        {"name": "Message-ID", "value": "<abc@mail>"},
+                        {"name": "References", "value": "<root@mail>"},
+                    ]
+                }
+            }
+        ]
+    }
+    responses["_gmail_api_send"] = {"id": "m2", "threadId": "t9"}
+
+    result = GmailSendTool().execute(
+        to="maria@example.com", body="Sounds good!", thread_id="t9"
+    )
+
+    assert result.success, result.content
+    _, args, kwargs = calls[-1]
+    assert kwargs == {"thread_id": "t9"}
+    text = _decoded(args[0])
+    assert "Subject: Re: Dinner" in text
+    assert "In-Reply-To: <abc@mail>" in text
+    assert "References: <root@mail> <abc@mail>" in text
+
+
+def test_find_contact_email(fake_google, monkeypatch):
+    from openjarvis.tools.google_live import ContactsFindEmailTool
+
+    monkeypatch.setattr(
+        "openjarvis.connectors.gcontacts.GContactsConnector.is_connected",
+        lambda self: True,
+    )
+    _, responses = fake_google
+    pages = {
+        None: {
+            "connections": [
+                {
+                    "names": [{"displayName": "Maria Papadopoulou"}],
+                    "emailAddresses": [{"value": "maria@example.com"}],
+                },
+                {"names": [{"displayName": "Maria NoEmail"}]},
+            ],
+            "nextPageToken": "p2",
+        },
+        "p2": {
+            "connections": [
+                {
+                    "names": [{"displayName": "Bob"}],
+                    "emailAddresses": [{"value": "bob@example.org"}],
+                }
+            ]
+        },
+    }
+    responses["_gcontacts_api_list"] = lambda page_token=None: pages[page_token]
+
+    result = ContactsFindEmailTool().execute(name="maria")
+    assert result.success
+    assert result.content == "Maria Papadopoulou: maria@example.com"
+    assert ContactsFindEmailTool().execute(name="zoe").metadata["count"] == 0

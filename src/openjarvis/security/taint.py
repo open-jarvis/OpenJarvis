@@ -53,9 +53,15 @@ SINK_POLICY: Dict[str, Set[TaintLabel]] = {
     "http_request": {TaintLabel.PII, TaintLabel.SECRET},
     "channel_send": {TaintLabel.SECRET},
     "channel_tools": {TaintLabel.SECRET},
+    # Outgoing email must never carry API keys or passwords.
+    "gmail_send_email": {TaintLabel.SECRET},
     "code_interpreter": {TaintLabel.SECRET},
     # File writes can stage data for later exfiltration; block secrets.
     "file_write": {TaintLabel.SECRET},
+    "file_save": {TaintLabel.SECRET},
+    "file_replace_text": {TaintLabel.SECRET},
+    "obsidian_write_note": {TaintLabel.SECRET},
+    "obsidian_replace_text": {TaintLabel.SECRET},
 }
 
 # Patterns for auto-detecting taint in text
