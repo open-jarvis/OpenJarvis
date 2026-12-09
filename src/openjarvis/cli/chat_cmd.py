@@ -194,6 +194,9 @@ def chat(
 
     config = load_config()
     bus = EventBus(record_history=False)
+    from openjarvis.activity import attach_activity_recorder
+
+    attach_activity_recorder(bus, "voice" if voice_mode else "chat")
 
     import dataclasses as _dc
 

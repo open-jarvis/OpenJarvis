@@ -420,7 +420,7 @@ class DiscordVoiceBridge:
     def _build_system(self) -> Any:
         from openjarvis.system.builder import SystemBuilder
 
-        return (
+        system = (
             SystemBuilder(self.config)
             .telemetry(False)
             .scheduler(False)
@@ -429,6 +429,10 @@ class DiscordVoiceBridge:
             .speech(False)
             .build()
         )
+        from openjarvis.activity import attach_activity_recorder
+
+        attach_activity_recorder(system.bus, "discord")
+        return system
 
     def _make_agent(self, call: _Call) -> Any:
         import inspect
@@ -497,6 +501,17 @@ class DiscordVoiceBridge:
             Message(role=Role.USER, content=command),
             Message(role=Role.ASSISTANT, content=content),
         ]
+        try:
+            from openjarvis.activity import get_activity_store
+
+            get_activity_store().log(
+                f"Answered: {command}",
+                source="discord",
+                kind="exchange",
+                level="success",
+            )
+        except Exception:
+            logger.debug("Activity journal write failed", exc_info=True)
         return content
 
     def _confirm(self, call: _Call, prompt: str) -> bool:

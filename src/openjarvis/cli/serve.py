@@ -243,6 +243,9 @@ def serve(
     # Set up engine
     register_builtin_models()
     bus = EventBus(record_history=False)
+    from openjarvis.activity import attach_activity_recorder
+
+    attach_activity_recorder(bus, "server")
 
     # Set up telemetry
     telem_store = None

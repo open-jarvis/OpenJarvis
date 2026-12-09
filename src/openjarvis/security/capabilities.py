@@ -267,6 +267,11 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "code_interpreter": [Capability.CODE_EXECUTE],
     "code_interpreter_docker": [Capability.CODE_EXECUTE],
     "db_query": [Capability.CODE_EXECUTE],
+    # The dashboard tools only read/write Jarvis's local activity journal.
+    "dashboard_log": [Capability.MEMORY_WRITE],
+    "dashboard_status": [Capability.MEMORY_READ],
+    "dashboard_task_start": [Capability.MEMORY_WRITE],
+    "dashboard_task_update": [Capability.MEMORY_WRITE],
     "gmail_send_email": [Capability.CHANNEL_SEND, Capability.NETWORK_FETCH],
     "digest_collect": [Capability.MEMORY_READ, Capability.NETWORK_FETCH],
     "docker_shell_exec": [Capability.CODE_EXECUTE],
