@@ -6,6 +6,7 @@ import logging
 import queue
 import re
 import threading
+import time
 from typing import Any, Optional
 
 from rich.markup import escape
@@ -193,6 +194,29 @@ class VoiceSession:
             )
         return substitute, speed
 
+    def barge_in_settings(self) -> tuple[bool, int]:
+        """Return (enabled, mic RMS threshold) for interrupting spoken replies."""
+        from openjarvis.core.config import load_config
+
+        config = self._config if self._config is not None else load_config()
+        speech = config.speech
+        return (
+            bool(getattr(speech, "barge_in", True)),
+            int(getattr(speech, "barge_in_threshold", 1500)),
+        )
+
+    def noise_filter(self) -> Any:
+        """The shared background-noise tracker, or None when it is turned off."""
+        from openjarvis.core.config import load_config
+        from openjarvis.speech.voice_io import ambient_noise
+
+        config = self._config if self._config is not None else load_config()
+        speech = config.speech
+        if not bool(getattr(speech, "noise_suppression", True)):
+            return None
+        ambient_noise.margin = max(1.0, float(getattr(speech, "noise_margin", 2.5)))
+        return ambient_noise
+
     def discard_tts_backend(self) -> None:
         """Forget a backend that failed synthesis and allow the next fallback."""
         self._tts_backend = None
@@ -228,7 +252,7 @@ def record_voice(
 
     console.print("[dim cyan]Listening… (speak now, stops on silence)[/dim cyan]")
     try:
-        audio_bytes = record_until_silence()
+        audio_bytes = record_until_silence(noise=active_session.noise_filter())
     except KeyboardInterrupt:
         return VOICE_EXIT
     except Exception as exc:
@@ -255,8 +279,182 @@ def record_voice(
         return None
 
 
-def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
-    """Synthesize and play text, reusing a healthy backend for the session."""
+# Hands-free mode: phrases that end the session, words that approve a tool
+# call, and words that veto it even inside an otherwise affirmative reply.
+_STOP_PHRASES = frozenset(
+    {"goodbye", "good bye", "bye", "stop listening", "exit", "quit"}
+)
+_AFFIRMATIVE = frozenset({"yes", "yeah", "yep", "confirm", "confirmed", "affirmative"})
+_NEGATIVE = frozenset(
+    {"no", "nope", "not", "don't", "dont", "cancel", "stop", "deny", "wait"}
+)
+
+
+def _words(text: str) -> list[str]:
+    return re.sub(r"[^\w\s']", " ", text.lower()).split()
+
+
+def match_wake_word(text: str, wake_word: str) -> Optional[str]:
+    """Return what follows the wake word, or None if the utterance lacks it.
+
+    Only an utterance that *starts* with the wake word counts (an optional
+    "hey"/"ok" before it is allowed), so the name merely appearing mid-sentence
+    -- on the radio, say -- does not trigger. Returns ``""`` when the
+    utterance is the wake word alone.
+    """
+    pattern = (
+        r"^\W*(?:(?:hey|hi|ok|okay)\W+)?"
+        + re.escape(wake_word.strip())
+        + r"\b[\s,.!?:;\-]*(.*)$"
+    )
+    match = re.match(pattern, text.strip(), flags=re.IGNORECASE | re.DOTALL)
+    if match is None:
+        return None
+    return match.group(1).strip()
+
+
+def is_stop_phrase(command: str) -> bool:
+    """True when a hands-free command asks to end the session."""
+    return " ".join(_words(command)) in _STOP_PHRASES
+
+
+def is_affirmative(reply: str) -> bool:
+    """Approve only an explicit yes with no negation anywhere in the reply."""
+    words = _words(reply)
+    if not words or any(w in _NEGATIVE for w in words):
+        return False
+    return words[0] in _AFFIRMATIVE or (len(words) > 1 and words[1] in _AFFIRMATIVE)
+
+
+def _transcribe_utterance(
+    console: Any, session: VoiceSession, *, hotwords: Optional[str] = None
+) -> Optional[str] | object:
+    """Record one utterance and transcribe it.
+
+    Returns the text, ``None`` when nothing usable was heard, or ``VOICE_EXIT``
+    on Ctrl-C. Silence is never sent to the STT model.
+    """
+    from openjarvis.speech.voice_io import record_until_silence
+
+    backend = session.get_stt_backend()
+    if backend is None:
+        console.print(
+            "[red]No speech-to-text backend available. "
+            "Install the voice dependencies with: "
+            "pip install 'OpenJarvis[speech]'.[/red]"
+        )
+        return VOICE_EXIT
+    try:
+        audio_bytes = record_until_silence(
+            require_speech=True, noise=session.noise_filter()
+        )
+    except KeyboardInterrupt:
+        return VOICE_EXIT
+    except Exception as exc:
+        console.print(f"[red]Mic error: {_terminal_safe_text(exc)}[/red]")
+        time.sleep(2.0)  # don't spin on a missing or busy device
+        return None
+    return _transcribe_audio(console, session, backend, audio_bytes, hotwords=hotwords)
+
+
+def _transcribe_audio(
+    console: Any,
+    session: VoiceSession,
+    backend: Any,
+    audio_bytes: bytes,
+    *,
+    hotwords: Optional[str] = None,
+) -> Optional[str]:
+    """Transcribe recorded WAV bytes; ``None`` for empty audio or failures."""
+    if not audio_bytes or backend is None:
+        return None
+    kwargs: dict[str, Any] = {"format": "wav", "language": session.get_stt_language()}
+    if hotwords and getattr(backend, "supports_hotwords", False):
+        kwargs["hotwords"] = hotwords
+    try:
+        return backend.transcribe(audio_bytes, **kwargs).text.strip() or None
+    except Exception as exc:
+        console.print(f"[red]Transcription error: {_terminal_safe_text(exc)}[/red]")
+        return None
+
+
+def listen_hands_free(
+    console: Any, session: VoiceSession, wake_word: str = "Jarvis"
+) -> str | object:
+    """Listen continuously and return the next command addressed to Jarvis.
+
+    Speech that does not start with ``wake_word`` is ignored. Saying the wake
+    word alone gets a spoken "Yes?" and the next utterance is taken as the
+    command. "<wake word>, goodbye" returns ``VOICE_EXIT``.
+    """
+    console.print(
+        f"[dim cyan]Hands-free: say “{_terminal_safe_text(wake_word)}, …” "
+        f"to talk, “{_terminal_safe_text(wake_word)}, goodbye” to quit."
+        "[/dim cyan]"
+    )
+    while True:
+        text = _transcribe_utterance(console, session, hotwords=wake_word)
+        if text is VOICE_EXIT:
+            return VOICE_EXIT
+        if not isinstance(text, str):
+            continue
+        command = match_wake_word(text, wake_word)
+        if command is None:
+            logger.debug("Ignored speech without the wake word")
+            continue
+        if command == "":
+            speak("Yes?", console, session)
+            follow_up = _transcribe_utterance(console, session)
+            if follow_up is VOICE_EXIT:
+                return VOICE_EXIT
+            if not isinstance(follow_up, str):
+                continue
+            # "Jarvis." ... "Jarvis, open Firefox" should not keep the name.
+            command = match_wake_word(follow_up, wake_word) or follow_up
+        if is_stop_phrase(command):
+            return VOICE_EXIT
+        console.print(f"[bold]You (voice):[/bold] {_terminal_safe_text(command)}")
+        return command
+
+
+def confirm_by_voice(prompt: str, console: Any, session: VoiceSession) -> bool:
+    """Ask for approval out loud; anything but a clear "yes" denies.
+
+    The full prompt is printed; a readable version of it is spoken so the
+    exact action (for example the shell command) is heard before approving.
+    """
+    console.print(f"[yellow]Confirm:[/yellow] {_terminal_safe_text(prompt)}")
+    spoken = re.sub(r"[{}\[\]'\"_]", " ", prompt)
+    speak(
+        f"Confirmation needed. {spoken} Say yes to proceed, or no to cancel.",
+        console,
+        session,
+    )
+    console.print("[dim cyan]Listening for yes / no…[/dim cyan]")
+    reply = _transcribe_utterance(console, session)
+    approved = isinstance(reply, str) and is_affirmative(reply)
+    heard = reply if isinstance(reply, str) else "(nothing)"
+    console.print(
+        f"[dim]Heard: {_terminal_safe_text(heard)} → "
+        f"{'approved' if approved else 'denied'}[/dim]"
+    )
+    return approved
+
+
+def speak(
+    text: str,
+    console: Any,
+    session: VoiceSession | None = None,
+    *,
+    interruptible: bool = False,
+) -> Optional[str]:
+    """Synthesize and play text, reusing a healthy backend for the session.
+
+    With ``interruptible`` (and ``speech.barge_in`` enabled) the microphone
+    stays open during playback: speaking over the reply stops it at once, and
+    the transcript of what was said is returned so the caller can treat it as
+    the next request. Returns ``None`` when the reply was not interrupted.
+    """
     from openjarvis.speech.voice_io import play_wav
 
     active_session = session or VoiceSession()
@@ -267,7 +465,7 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
         active_session.get_voice_preferences()
     except Exception as exc:
         console.print(f"[red]Invalid speech config: {_terminal_safe_text(exc)}[/red]")
-        return
+        return None
 
     chunks = _split_for_speech(text)
     while (backend := active_session.get_tts_backend()) is not None:
@@ -284,15 +482,130 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
             )
             active_session.discard_tts_backend()
             continue
-        _play_pipelined(
-            backend, first, chunks[1:], synth_kwargs, console, play_wav, active_session
-        )
-        return
+        monitor = _start_barge_in(active_session) if interruptible else None
+        try:
+            return _play_pipelined(
+                backend,
+                first,
+                chunks[1:],
+                synth_kwargs,
+                console,
+                play_wav,
+                active_session,
+                monitor=monitor,
+                spoken_text=text,
+            )
+        finally:
+            if monitor is not None:
+                monitor.close()
 
     console.print(
         "[dim yellow]No TTS backend available — install kokoro: "
         "pip install kokoro[/dim yellow]"
     )
+    return None
+
+
+# Barge-in: a reply is replayed from the interrupted sentence when the
+# interruption turns out to be echo or noise, at most this many times per
+# reply; after that barge-in is switched off until the reply ends.
+_MAX_FALSE_BARGE_INS = 2
+
+# Said over a reply, these only silence Jarvis; nothing is sent to the model.
+_HUSH_PHRASES = frozenset(
+    {
+        "stop",
+        "stop talking",
+        "stop it",
+        "ok stop",
+        "okay stop",
+        "be quiet",
+        "quiet",
+        "shut up",
+        "enough",
+        "that's enough",
+        "never mind",
+        "nevermind",
+        "cancel",
+        "thanks",
+        "thank you",
+        "ok thanks",
+        "okay thanks",
+        "got it",
+    }
+)
+
+
+def _start_barge_in(session: VoiceSession) -> Any:
+    """Open the mic monitor for an interruptible reply, or None if disabled."""
+    try:
+        enabled, threshold = session.barge_in_settings()
+        if not enabled or session.get_stt_backend() is None:
+            return None
+        from openjarvis.speech.voice_io import BargeInMonitor
+
+        return BargeInMonitor(threshold=threshold, noise=session.noise_filter()).start()
+    except Exception:
+        logger.debug("Barge-in unavailable", exc_info=True)
+        return None
+
+
+def _bigrams(words: list[str]) -> set[tuple[str, str]]:
+    return set(zip(words, words[1:]))
+
+
+def is_echo(heard: str, spoken: str) -> bool:
+    """True when ``heard`` is most likely Jarvis's own voice picked up by the mic.
+
+    Compares word pairs: speech that mostly repeats consecutive words of the
+    reply being spoken is echo. One- and two-word interruptions ("stop",
+    "wait, no") are too short to judge and are never treated as echo.
+    """
+    heard_words = _words(heard)
+    if len(heard_words) < 3:
+        return False
+    heard_pairs = _bigrams(heard_words)
+    overlap = len(heard_pairs & _bigrams(_words(spoken)))
+    return overlap / len(heard_pairs) >= 0.5
+
+
+def interruption_command(text: str, wake_word: Optional[str] = None) -> object:
+    """Turn what the user said over a reply into the next loop input.
+
+    Returns ``VOICE_EXIT`` for a stop phrase ("goodbye"), ``None`` when the
+    user only wanted Jarvis to be quiet, and otherwise the request itself
+    (without a leading wake word -- it is optional when interrupting).
+    """
+    command = text.strip()
+    if wake_word:
+        stripped = match_wake_word(command, wake_word)
+        if stripped is not None:
+            command = stripped
+    normalized = " ".join(_words(command))
+    if not normalized or normalized in _HUSH_PHRASES:
+        return None
+    if is_stop_phrase(command):
+        return VOICE_EXIT
+    return command
+
+
+def _hear_interruption(
+    console: Any, session: VoiceSession, monitor: Any, spoken_text: str
+) -> Optional[str]:
+    """Wait for the interrupting utterance to end and transcribe it.
+
+    Returns ``None`` for echo, noise or an empty transcript.
+    """
+    console.print("[dim cyan]Interrupted — listening…[/dim cyan]")
+    audio = monitor.wait_for_utterance(timeout=20.0)
+    heard = _transcribe_audio(console, session, session.get_stt_backend(), audio)
+    if not heard:
+        return None
+    if is_echo(heard, spoken_text):
+        logger.debug("Ignored barge-in that echoed the reply: %r", heard)
+        return None
+    console.print(f"[bold]You (voice):[/bold] {_terminal_safe_text(heard)}")
+    return heard
 
 
 def _split_for_speech(text: str) -> list[str]:
@@ -317,11 +630,16 @@ def _play_pipelined(
     console: Any,
     play_wav: Any,
     session: VoiceSession,
-) -> None:
+    *,
+    monitor: Any = None,
+    spoken_text: str = "",
+) -> Optional[str]:
     """Play ``first`` while prefetching at most one subsequent chunk.
 
     Cancellation prevents further synthesis. An already-running synchronous
     backend call may finish, so joining it on interruption is time-bounded.
+    With a barge-in ``monitor``, returns what the user said when they spoke
+    over the reply; a false trigger replays the interrupted sentence.
     """
     results: queue.Queue[Any] = queue.Queue(maxsize=1)
     stop = threading.Event()
@@ -353,6 +671,7 @@ def _play_pipelined(
         finally:
             finished.set()
 
+    false_triggers = [0]
     producer = None
     if rest:
         producer = threading.Thread(
@@ -370,7 +689,14 @@ def _play_pipelined(
                 )
                 return
             if result.audio:
-                play_wav(result.audio, sample_rate=result.sample_rate)
+                if monitor is None:
+                    play_wav(result.audio, sample_rate=result.sample_rate)
+                else:
+                    heard = _play_interruptible(
+                        result, monitor, console, session, spoken_text, false_triggers
+                    )
+                    if heard is not None:
+                        return heard
             if remaining:
                 while True:
                     try:
@@ -393,6 +719,58 @@ def _play_pipelined(
         slots.release()
         if producer is not None:
             producer.join(timeout=0.25)
+    return None
 
 
-__all__ = ["VOICE_EXIT", "VoiceSession", "read_voice_input", "record_voice", "speak"]
+def _play_interruptible(
+    result: Any,
+    monitor: Any,
+    console: Any,
+    session: VoiceSession,
+    spoken_text: str,
+    false_triggers: list[int],
+) -> Optional[str]:
+    """Play one chunk under the barge-in monitor.
+
+    Returns the user's words when they interrupted, ``None`` once the chunk
+    has played to the end.
+    """
+    from openjarvis.speech.voice_io import play_wav, play_wav_interruptible
+
+    while True:
+        if false_triggers[0] >= _MAX_FALSE_BARGE_INS:
+            play_wav(result.audio, sample_rate=result.sample_rate)
+            return None
+        if play_wav_interruptible(
+            result.audio, sample_rate=result.sample_rate, interrupt=monitor.triggered
+        ):
+            return None
+        heard = _hear_interruption(console, session, monitor, spoken_text)
+        if heard is not None:
+            return heard
+        false_triggers[0] += 1
+        if false_triggers[0] >= _MAX_FALSE_BARGE_INS:
+            monitor.close()
+            console.print(
+                "[dim yellow]Barge-in keeps hearing the speakers — off for this "
+                "reply. Raise speech.barge_in_threshold or use headphones."
+                "[/dim yellow]"
+            )
+        else:
+            monitor.resume()
+
+
+__all__ = [
+    "VOICE_EXIT",
+    "VoiceSession",
+    "confirm_by_voice",
+    "interruption_command",
+    "is_affirmative",
+    "is_echo",
+    "is_stop_phrase",
+    "listen_hands_free",
+    "match_wake_word",
+    "read_voice_input",
+    "record_voice",
+    "speak",
+]
