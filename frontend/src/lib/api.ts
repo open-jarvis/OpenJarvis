@@ -277,6 +277,15 @@ export async function preloadModel(modelName: string, owner?: string): Promise<v
   if (owner === 'litellm' || _CLOUD_PREFIXES.some(p => modelName.startsWith(p))) {
     return;
   }
+  // Only Ollama loads models on demand. Other engines (llama.cpp, vLLM, ...)
+  // serve a model that is already loaded, so asking Ollama would only try to
+  // load a second copy, or fail when Ollama is not running.
+  try {
+    const info = await fetchServerInfo();
+    if (info.engine && info.engine !== 'ollama') return;
+  } catch {
+    // Server unreachable: fall through to the Ollama preload as before.
+  }
   // Trigger Ollama to load the model into memory (empty prompt, no generation).
   const ollamaUrl = 'http://127.0.0.1:11434';
   try {

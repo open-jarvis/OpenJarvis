@@ -1,4 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
+import { useLocation, useNavigate } from 'react-router';
 import { Send, Square, Paperclip, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
@@ -545,6 +546,24 @@ export function InputArea() {
     temperature,
     maxTokens,
   ]);
+
+  // A command handed over by the Overview command deck (navigate state) is
+  // placed in the input and sent once, exactly as if typed.
+  const location = useLocation();
+  const navigate = useNavigate();
+  const pendingCommandRef = useRef<string | null>(null);
+  useEffect(() => {
+    const command = (location.state as { command?: unknown } | null)?.command;
+    if (typeof command !== 'string' || !command.trim()) return;
+    pendingCommandRef.current = command;
+    setInput(command);
+    navigate(location.pathname, { replace: true, state: null });
+  }, [location.state, location.pathname, navigate]);
+  useEffect(() => {
+    if (pendingCommandRef.current === null || input !== pendingCommandRef.current || !selectedModel) return;
+    pendingCommandRef.current = null;
+    void sendMessage();
+  }, [input, selectedModel, sendMessage]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
