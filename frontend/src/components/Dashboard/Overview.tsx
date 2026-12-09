@@ -22,6 +22,7 @@ import {
   type LayoutItem,
   type LayoutResponse,
   type SystemSnapshot,
+  LAYOUT_CHANGED_EVENT,
 } from '../../lib/dashboard';
 import { useSpeech } from '../../hooks/useSpeech';
 import { useAppStore } from '../../lib/store';
@@ -154,6 +155,15 @@ export function Overview() {
   const [layoutRes, reloadLayout] = usePoll(fetchLayout, 30000);
   const [layoutOverride, setLayoutOverride] = useState<LayoutResponse | null>(null);
   const current = layoutOverride ?? layoutRes;
+  // Jarvis edited the layout (dashboard_customize): drop local copy, refetch.
+  useEffect(() => {
+    const onChange = () => {
+      setLayoutOverride(null);
+      reloadLayout();
+    };
+    window.addEventListener(LAYOUT_CHANGED_EVENT, onChange);
+    return () => window.removeEventListener(LAYOUT_CHANGED_EVENT, onChange);
+  }, [reloadLayout]);
   const layout = current?.layout;
   const enabled = current?.enabled_tools ?? [];
   const refreshMs = Math.max(1, Number(layout?.telemetry_refresh_seconds) || 5) * 1000;

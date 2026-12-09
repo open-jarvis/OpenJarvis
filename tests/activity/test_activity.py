@@ -144,3 +144,59 @@ def test_routes(store, tmp_path, monkeypatch):
     assert saved["footer"] == "Custom footer"
     new["telemetry_refresh_seconds"] = 0
     assert client.put("/v1/dashboard/layout", json=new).status_code == 400
+
+
+def test_ui_commands_cursor_and_open_flag(store):
+    assert not store.ui_open()
+    commands, cursor = store.ui_commands(-1)  # a tab opens: no replay
+    assert commands == [] and store.ui_open()
+    store.push_ui_command("navigate", "/agents")
+    commands, latest = store.ui_commands(cursor)
+    assert [(c["action"], c["target"]) for c in commands] == [("navigate", "/agents")]
+    assert store.ui_commands(latest)[0] == []
+    with pytest.raises(ValueError):
+        store.push_ui_command("rm -rf")
+
+
+def test_dashboard_open_switches_open_tab_or_opens_browser(store, monkeypatch):
+    from openjarvis.tools import dashboard_tools
+
+    opened: list[str] = []
+    monkeypatch.setattr(
+        dashboard_tools, "_open_in_browser", lambda url: opened.append(url) or True
+    )
+    tool = dashboard_tools.DashboardOpenTool()
+
+    res = tool.execute(page="agents")  # no tab open -> browser
+    assert res.success and opened and opened[0].endswith("/agents")
+
+    _, cursor = store.ui_commands(-1)  # now a tab is polling
+    res = tool.execute(page="chat")
+    assert res.success and "Switched" in res.content and len(opened) == 1
+    assert store.ui_commands(cursor)[0][0]["target"] == "/"
+    assert not tool.execute(page="nowhere").success
+
+
+def test_dashboard_customize(store, tmp_path, monkeypatch):
+    from openjarvis.tools.dashboard_tools import DashboardCustomizeTool
+
+    monkeypatch.setattr(layout_mod, "layout_path", lambda: tmp_path / "dashboard.json")
+    tool = DashboardCustomizeTool()
+    assert "Agenda" in tool.execute(operation="list").content
+    res = tool.execute(
+        operation="add", label="Weather", icon="globe", target="What's the weather?"
+    )
+    assert res.success
+    layout, _ = layout_mod.load_layout(tmp_path / "dashboard.json")
+    assert layout["quick_launch"][-1]["action"] == {
+        "type": "run",
+        "target": "What's the weather?",
+    }
+    _, cursor = store.ui_commands(-1)
+    assert tool.execute(operation="remove", label="weather").success
+    assert store.ui_commands(cursor - 1)[0][-1]["action"] == "reload_layout"
+    assert not tool.execute(operation="remove", label="nope").success
+    bad = tool.execute(
+        operation="add", label="X", action_type="url", target="file:///etc/passwd"
+    )
+    assert not bad.success

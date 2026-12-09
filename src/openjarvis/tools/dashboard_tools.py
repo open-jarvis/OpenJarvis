@@ -243,3 +243,229 @@ class DashboardStatusTool(_DashboardTool):
                 + (f", home disk {disk:.0f}% full" if disk is not None else "")
             )
         return self._result("\n".join(lines))
+
+
+# ---------------------------------------------------------------------------
+# Opening and customizing the interface
+# ---------------------------------------------------------------------------
+
+# Page names Jarvis can open -> app paths.
+PAGES = {
+    "overview": "/dashboard",
+    "dashboard": "/dashboard",
+    "chat": "/",
+    "agents": "/agents",
+    "integrations": "/data-sources",
+    "settings": "/settings",
+    "memory": "/settings",
+    "system": "/logs",
+    "logs": "/logs",
+}
+
+SECTIONS = ("quick_launch", "connected_tools", "environments")
+
+
+def interface_url(path: str = "/dashboard") -> str:
+    """URL of the web interface served by ``jarvis serve``."""
+    host, port = "127.0.0.1", 8000
+    try:
+        from openjarvis.core.config import load_config
+
+        server = load_config().server
+        host = str(server.host or host)
+        port = int(server.port or port)
+    except Exception:
+        pass
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    return f"http://{host}:{port}{path}"
+
+
+def _open_in_browser(url: str) -> bool:
+    import os
+    import shutil
+    import subprocess
+
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    if shutil.which("xdg-open") is None:
+        return False
+    subprocess.Popen(
+        ["xdg-open", url],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    return True
+
+
+@ToolRegistry.register("dashboard_open")
+class DashboardOpenTool(_DashboardTool):
+    tool_id = "dashboard_open"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name=self.tool_id,
+            description=(
+                "Open or show your own interface (the OpenJarvis dashboard / "
+                "front end / web UI) on the user's screen. If it is already "
+                "open, switches it to the requested page instead of opening a "
+                "new window. Use this, not obsidian_open or open_app, whenever "
+                "the user asks for your interface, dashboard or front end."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "page": {
+                        "type": "string",
+                        "enum": sorted(set(PAGES)),
+                        "description": "Page to show; default 'overview'.",
+                    },
+                },
+            },
+            category="dashboard",
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        page = str(params.get("page") or "overview").strip().lower()
+        path = PAGES.get(page)
+        if path is None:
+            return self._result(
+                f"Unknown page {page!r}; use one of {', '.join(sorted(PAGES))}.",
+                ok=False,
+            )
+        if self.store.ui_open():
+            self.store.push_ui_command("navigate", path)
+            return self._result(f"Switched the open interface to the {page} page.")
+        url = interface_url(path)
+        try:
+            opened = _open_in_browser(url)
+        except OSError as exc:
+            return self._result(f"Could not open the browser: {exc}", ok=False)
+        if not opened:
+            return self._result(
+                f"No desktop session to open a browser from; the interface is at {url}",
+                ok=False,
+            )
+        return self._result(f"Opened the interface ({page}) in the browser: {url}")
+
+
+@ToolRegistry.register("dashboard_customize")
+class DashboardCustomizeTool(_DashboardTool):
+    tool_id = "dashboard_customize"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name=self.tool_id,
+            description=(
+                "List, add or remove buttons on your dashboard interface. "
+                "Sections: quick_launch (command buttons), connected_tools "
+                "(tool cards), environments (page tiles). A button's action "
+                "is 'run' (sends target to you as a request), 'prefill' (types "
+                "target into the command box), 'navigate' (app page like "
+                "/agents) or 'url' (web link). For a button that asks you "
+                "something, use action_type 'run' and put the full request in "
+                'target, e.g. "What\'s the weather today?". Pick the icon '
+                "that fits the topic. Use operation 'list' to see what exists."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["list", "add", "remove"]},
+                    "section": {"type": "string", "enum": list(SECTIONS)},
+                    "label": {
+                        "type": "string",
+                        "description": "Button text (to add, or which one to remove).",
+                    },
+                    "subtitle": {"type": "string"},
+                    "icon": {
+                        "type": "string",
+                        "description": (
+                            "One of activity, bot, brain, calendar, code, cpu, "
+                            "database, file, folder, github, globe, mail, mic, "
+                            "music, notebook, plug, search, server, terminal, "
+                            "wrench, zap."
+                        ),
+                    },
+                    "action_type": {
+                        "type": "string",
+                        "enum": ["run", "prefill", "navigate", "url"],
+                    },
+                    "target": {
+                        "type": "string",
+                        "description": "Request text, page path or URL for the action.",
+                    },
+                },
+                "required": ["operation"],
+            },
+            category="dashboard",
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        from openjarvis.activity import layout as layouts
+
+        operation = str(params.get("operation") or "list")
+        layout, error = layouts.load_layout()
+        if error:
+            return self._result(
+                f"The layout file has an error, fix it first: {error}", ok=False
+            )
+        if operation == "list":
+            lines = []
+            for section in SECTIONS:
+                items = layout.get(section) or []
+                lines.append(f"{section}:")
+                for item in items:
+                    action = item.get("action") or {}
+                    lines.append(
+                        f"- {item.get('label')} ({action.get('type', '-')}: "
+                        f"{action.get('target', '')})"
+                    )
+            return self._result("\n".join(lines))
+
+        section = str(params.get("section") or "quick_launch")
+        if section not in SECTIONS:
+            return self._result(
+                f"section must be one of {', '.join(SECTIONS)}", ok=False
+            )
+        label = str(params.get("label") or "").strip()
+        if not label:
+            return self._result("label is required", ok=False)
+        items = list(layout.get(section) or [])
+
+        if operation == "remove":
+            kept = [
+                i for i in items if str(i.get("label", "")).lower() != label.lower()
+            ]
+            if len(kept) == len(items):
+                return self._result(f"No {section} button named {label!r}.", ok=False)
+            layout[section] = kept
+            verb = "Removed"
+        elif operation == "add":
+            target = str(params.get("target") or "").strip()
+            item: dict[str, Any] = {"label": label}
+            if params.get("subtitle"):
+                item["subtitle"] = str(params["subtitle"])
+            item["icon"] = str(params.get("icon") or "zap")
+            if target:
+                item["action"] = {
+                    "type": str(params.get("action_type") or "run"),
+                    "target": target,
+                }
+            items = [
+                i for i in items if str(i.get("label", "")).lower() != label.lower()
+            ]
+            layout[section] = items + [item]
+            verb = "Added"
+        else:
+            return self._result("operation must be list, add or remove", ok=False)
+
+        try:
+            layouts.save_layout(layout)
+        except layouts.LayoutError as exc:
+            return self._result(f"Not saved: {exc}", ok=False)
+        self.store.push_ui_command("reload_layout")
+        return self._result(f"{verb} {label!r} in {section}.")

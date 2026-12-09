@@ -39,6 +39,13 @@ def update_task(task_id: str, req: TaskUpdate) -> Dict[str, Any]:
     return task.to_dict()
 
 
+@router.get("/ui-commands")
+def get_ui_commands(after: int = -1) -> Dict[str, Any]:
+    """Polled by open dashboard tabs: what Jarvis asked the interface to do."""
+    commands, latest = get_activity_store().ui_commands(after)
+    return {"commands": commands, "latest_id": latest}
+
+
 @router.get("/system")
 def get_system() -> Dict[str, Any]:
     return system_snapshot()

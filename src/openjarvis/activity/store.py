@@ -57,7 +57,23 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tasks_updated ON tasks(updated_at);
+CREATE TABLE IF NOT EXISTS ui_commands (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    action TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value REAL NOT NULL
+);
 """
+
+UI_ACTIONS = ("navigate", "reload_layout")
+# Open dashboard tabs poll for commands; one counts as open this long after.
+UI_SEEN_SECONDS = 8.0
+# Commands older than this are dropped instead of replayed to a new tab.
+_UI_COMMAND_TTL = 30.0
 
 
 def _clip(text: Any, limit: int = _MAX_TEXT) -> str:
@@ -304,6 +320,53 @@ class ActivityStore:
             if source is None or task.source == source:
                 return task
         return None
+
+    # -- commands for open dashboard tabs ---------------------------------
+
+    def push_ui_command(self, action: str, target: str = "") -> int:
+        if action not in UI_ACTIONS:
+            raise ValueError(f"action must be one of {', '.join(UI_ACTIONS)}")
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM ui_commands WHERE ts < ?", (now - _UI_COMMAND_TTL,)
+            )
+            cur = conn.execute(
+                "INSERT INTO ui_commands (ts, action, target) VALUES (?, ?, ?)",
+                (now, action, _clip(target, 400)),
+            )
+            return int(cur.lastrowid or 0)
+
+    def ui_commands(self, after_id: int) -> tuple[list[dict[str, Any]], int]:
+        """Commands newer than ``after_id`` plus the newest id; marks a tab seen.
+
+        ``after_id`` < 0 (a tab that just opened) returns no commands, only
+        the cursor, so a new tab never replays old commands.
+        """
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('ui_seen', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (now,),
+            )
+            latest = conn.execute("SELECT MAX(id) FROM ui_commands").fetchone()[0] or 0
+            if after_id < 0:
+                return [], int(latest)
+            rows = conn.execute(
+                "SELECT id, action, target FROM ui_commands WHERE id > ? AND ts >= ? "
+                "ORDER BY id",
+                (after_id, now - _UI_COMMAND_TTL),
+            ).fetchall()
+        return [dict(r) for r in rows], int(latest)
+
+    def ui_open(self) -> bool:
+        """True when a dashboard tab polled recently."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = 'ui_seen'"
+            ).fetchone()
+        return bool(row) and time.time() - float(row[0]) < UI_SEEN_SECONDS
 
     def snapshot(self, *, events: int = 30, tasks: int = 10) -> dict[str, Any]:
         """Everything the Overview needs in one read."""

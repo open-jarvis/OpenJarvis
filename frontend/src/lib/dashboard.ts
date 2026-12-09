@@ -133,3 +133,15 @@ export function missingTools(item: LayoutItem, enabled: string[]): string[] {
   const on = new Set(enabled);
   return (item.requires ?? []).filter((name) => !on.has(name));
 }
+
+export interface UiCommand {
+  id: number;
+  action: 'navigate' | 'reload_layout';
+  target: string;
+}
+
+export const fetchUiCommands = async (after: number): Promise<{ commands: UiCommand[]; latest_id: number }> =>
+  json(await apiFetch(`/v1/dashboard/ui-commands?after=${after}`));
+
+/** Fired on window when Jarvis changed the dashboard layout. */
+export const LAYOUT_CHANGED_EVENT = 'openjarvis:layout-changed';

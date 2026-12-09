@@ -6,10 +6,12 @@ import { SystemPulse } from './SystemPulse';
 import { TopBar } from './TopBar';
 import { useAppStore } from '../lib/store';
 import { checkHealth } from '../lib/api';
+import { useJarvisUiCommands } from '../hooks/useJarvisUiCommands';
 
 export function Layout() {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const [apiReachable, setApiReachable] = useState<boolean | null>(null);
+  useJarvisUiCommands();
 
   useEffect(() => {
     const check = () => checkHealth().then(setApiReachable);
