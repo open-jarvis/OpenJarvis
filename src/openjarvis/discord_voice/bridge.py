@@ -57,6 +57,33 @@ def call_engine_options(dv: Any) -> dict[str, Any]:
     return {"chat_template_kwargs": {"enable_thinking": bool(dv.thinking)}}
 
 
+class CallEngine:
+    """Engine proxy that adds per-call request options (the thinking switch).
+
+    Wrapping the engine keeps the agents' engine-option allowlist untouched;
+    everything else is delegated to the wrapped engine.
+    """
+
+    def __init__(self, engine: Any, options: dict[str, Any]) -> None:
+        self._inner = engine
+        self._options = options
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _merge(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        return {**self._options, **kwargs}
+
+    def generate(self, messages: Any, **kwargs: Any) -> Any:
+        return self._inner.generate(messages, **self._merge(kwargs))
+
+    def stream(self, messages: Any, **kwargs: Any) -> Any:
+        return self._inner.stream(messages, **self._merge(kwargs))
+
+    def stream_full(self, messages: Any, **kwargs: Any) -> Any:
+        return self._inner.stream_full(messages, **self._merge(kwargs))
+
+
 def _snowflake(value: str, name: str) -> int:
     try:
         return int(str(value).strip())
@@ -480,13 +507,10 @@ class DiscordVoiceBridge:
                 memory_files_config=self.config.memory_files,
                 system_prompt_config=self.config.system_prompt,
             )
-        agent = agent_cls(system.engine, system.model, **kwargs)
         # Calls answer without the model's thinking pass unless the config
         # asks for it (``[discord_voice] thinking``).
-        agent._engine_options = {
-            **getattr(agent, "_engine_options", {}),
-            **call_engine_options(self.dv),
-        }
+        engine = CallEngine(system.engine, call_engine_options(self.dv))
+        agent = agent_cls(engine, system.model, **kwargs)
         wire_agent_security(
             agent,
             bus=system.bus,

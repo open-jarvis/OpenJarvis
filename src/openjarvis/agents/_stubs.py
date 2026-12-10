@@ -18,9 +18,7 @@ from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
 
-# ``chat_template_kwargs`` carries per-request template switches such as
-# Qwen's ``enable_thinking`` to llama.cpp / vLLM style servers.
-_ALLOWED_ENGINE_OPTION_KEYS = frozenset({"num_ctx", "num_gpu", "chat_template_kwargs"})
+_ALLOWED_ENGINE_OPTION_KEYS = frozenset({"num_ctx", "num_gpu"})
 
 
 @dataclass(slots=True)

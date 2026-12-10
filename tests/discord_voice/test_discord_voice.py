@@ -434,22 +434,16 @@ def test_call_thinking_can_be_turned_back_on():
     assert options == {"chat_template_kwargs": {"enable_thinking": True}}
 
 
-def test_agent_forwards_thinking_switch_to_engine():
+def test_call_engine_adds_thinking_switch_to_requests():
     from unittest.mock import MagicMock
 
-    from openjarvis.agents._stubs import BaseAgent
-    from openjarvis.core.types import Message, Role
+    from openjarvis.discord_voice.bridge import CallEngine
 
-    class _Agent(BaseAgent):
-        agent_id = "t"
-
-        def run(self, input, context=None, **kwargs):  # pragma: no cover
-            raise NotImplementedError
-
-    engine = MagicMock()
-    engine.generate.return_value = {"content": "ok", "usage": {}}
-    agent = _Agent(engine, "qwen3.5:9b")
-    agent._engine_options = {"chat_template_kwargs": {"enable_thinking": False}}
-    agent._generate([Message(role=Role.USER, content="hi")])
-    sent = engine.generate.call_args.kwargs
+    inner = MagicMock()
+    inner.engine_id = "llamacpp"
+    engine = CallEngine(inner, {"chat_template_kwargs": {"enable_thinking": False}})
+    engine.generate([], model="qwen3.5:9b", tools=[])
+    sent = inner.generate.call_args.kwargs
     assert sent["chat_template_kwargs"] == {"enable_thinking": False}
+    assert sent["tools"] == []
+    assert engine.engine_id == "llamacpp"
