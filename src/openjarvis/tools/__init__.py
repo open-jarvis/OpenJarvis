@@ -55,6 +55,7 @@ _BUILTIN_TOOL_MODULES = (
     "browser_axtree",
     "proactive_tools",
     "dashboard_tools",
+    "managed_agent_tools",
 )
 
 for _name in _BUILTIN_TOOL_MODULES:
