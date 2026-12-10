@@ -372,7 +372,10 @@ def _transcribe_audio(
     if hotwords and getattr(backend, "supports_hotwords", False):
         kwargs["hotwords"] = hotwords
     try:
-        return backend.transcribe(audio_bytes, **kwargs).text.strip() or None
+        started = time.monotonic()
+        text = backend.transcribe(audio_bytes, **kwargs).text.strip() or None
+        logger.info("STT %.2fs", time.monotonic() - started)
+        return text
     except Exception as exc:
         console.print(f"[red]Transcription error: {_terminal_safe_text(exc)}[/red]")
         return None
@@ -476,7 +479,9 @@ def speak(
             synth_kwargs = active_session.synth_kwargs_for(backend, console)
             # Only the first chunk decides whether this backend works; once it
             # is playing, falling back would restart the reply from the top.
+            started = time.monotonic()
             first = active_session._synthesize(backend, chunks[0], synth_kwargs)
+            logger.info("TTS first chunk %.2fs", time.monotonic() - started)
         except Exception as exc:
             console.print(
                 f"[dim yellow]Voice backend "

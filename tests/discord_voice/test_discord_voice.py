@@ -345,7 +345,7 @@ def _bridge(monkeypatch, heard):
     async def say(call, text):
         said.append(text)
 
-    async def answer(call, command):
+    async def answer(call, command, **kwargs):
         answered.append(command)
 
     monkeypatch.setattr(b, "_say", say, raising=False)

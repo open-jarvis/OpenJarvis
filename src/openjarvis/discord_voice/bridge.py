@@ -52,6 +52,13 @@ _CONFIRM_ANSWER_SECONDS = 30
 _SEGMENT_POLL_SECONDS = 0.1
 
 
+def _secs(end: Optional[float], start: Optional[float]) -> str:
+    """Format ``end - start`` for timing logs; "n/a" when either is unknown."""
+    if end is None or start is None:
+        return "n/a"
+    return f"{end - start:.2f}s"
+
+
 def call_engine_options(dv: Any) -> dict[str, Any]:
     """Engine options for agents answering on a call: the thinking switch."""
     return {"chat_template_kwargs": {"enable_thinking": bool(dv.thinking)}}
@@ -332,8 +339,9 @@ class DiscordVoiceBridge:
                     call, "I'll hang up now. Join the channel again if you need me."
                 )
                 return
+            speech_ended = time.monotonic()
             heard = await asyncio.to_thread(self._transcribe, wav)
-            logger.info("Heard: %r", heard)
+            logger.info("Heard (STT %.2fs): %r", time.monotonic() - speech_ended, heard)
             if call.awaiting_confirmation:
                 call.stop_speaking()
                 call.confirm_answers.put(heard)
@@ -359,13 +367,26 @@ class DiscordVoiceBridge:
                     await self._say(call, "One moment, I'm still on the last request.")
                     continue
                 call.busy = True
-                asyncio.create_task(self._answer(call, decision.text))
+                asyncio.create_task(
+                    self._answer(call, decision.text, speech_ended=speech_ended)
+                )
 
-    async def _answer(self, call: _Call, command: str) -> None:
+    async def _answer(
+        self, call: _Call, command: str, *, speech_ended: Optional[float] = None
+    ) -> None:
         try:
+            agent_started = time.monotonic()
             reply = await asyncio.to_thread(self._run_agent, call, command)
+            agent_done = time.monotonic()
             if not call.ended.is_set():
-                await self._say(call, speakable(reply) or "Done.")
+                first_audio = await self._say(call, speakable(reply) or "Done.")
+                logger.info(
+                    "Turn timing: agent %.2fs, TTS to first audio %s, "
+                    "speech end to first audio %s",
+                    agent_done - agent_started,
+                    _secs(first_audio, agent_done),
+                    _secs(first_audio, speech_ended),
+                )
                 if not call.cut:
                     call.conversation.open_follow_up(time.monotonic())
         except Exception:
@@ -412,8 +433,10 @@ class DiscordVoiceBridge:
         logger.error("No working TTS backend")
         return b""
 
-    async def _say(self, call: _Call, text: str) -> None:
+    async def _say(self, call: _Call, text: str) -> Optional[float]:
+        """Speak *text*; returns when (monotonic) the first audio started."""
         chunks = _split_for_speech(text)
+        first_audio: Optional[float] = None
         async with call.speak_lock:
             call.cut = False
             upcoming = asyncio.ensure_future(
@@ -428,7 +451,10 @@ class DiscordVoiceBridge:
                 if call.cut or call.ended.is_set():
                     break
                 if pcm:
+                    if first_audio is None:
+                        first_audio = time.monotonic()
                     await self._play(call, pcm)
+        return first_audio
 
     async def _play(self, call: _Call, pcm: bytes) -> None:
         import discord

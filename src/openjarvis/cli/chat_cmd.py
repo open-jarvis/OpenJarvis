@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 from typing import List, Optional
 
 import click
@@ -595,7 +596,13 @@ def chat(
                 for msg in history[:-1]:
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
+                agent_started = time.monotonic()
                 response = agent.run(user_input, context=agent_context)
+                logger.info(
+                    "Agent %.2fs (%s turns)",
+                    time.monotonic() - agent_started,
+                    getattr(response, "turns", "?"),
+                )
                 content = (
                     response.content if hasattr(response, "content") else str(response)
                 )
