@@ -45,6 +45,10 @@ class MemoryStoreRequest(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
 
 
+class MemoryUpdateRequest(BaseModel):
+    content: str
+
+
 class MemorySearchRequest(BaseModel):
     query: str
     top_k: int = 5
@@ -331,6 +335,109 @@ async def memory_config(request: Request):
         }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+# -- individual entries: list / override / delete (the Memory page) ----------
+
+# SQLite stores ``created_at`` as a Julian day; the UI wants unix seconds.
+_UNIX_EPOCH_JULIAN_DAY = 2440587.5
+_MEMORY_LIST_LIMIT = 500
+
+
+def _memory_db_path(request: Request) -> tuple[Any, str]:
+    """The configured memory backend and its SQLite file, or an HTTP error."""
+    backend = _get_memory_backend(request)
+    if backend is None:
+        raise HTTPException(status_code=503, detail="Memory is not configured")
+    db_path = getattr(backend, "_db_path", "")
+    if not db_path:
+        raise HTTPException(
+            status_code=501,
+            detail="This memory backend does not support editing entries",
+        )
+    return backend, db_path
+
+
+def _memory_rows(db_path: str, where: str = "", params: tuple = ()) -> list[dict]:
+    import sqlite3
+
+    if not Path(db_path).exists():
+        return []
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            "SELECT id, content, source, metadata, created_at FROM documents "
+            f"{where} ORDER BY created_at DESC, rowid DESC LIMIT {_MEMORY_LIST_LIMIT}",
+            params,
+        ).fetchall()
+    finally:
+        conn.close()
+    entries = []
+    for doc_id, content, source, metadata, created_at in rows:
+        try:
+            meta = json.loads(metadata or "{}")
+        except (TypeError, ValueError):
+            meta = {}
+        entries.append(
+            {
+                "id": doc_id,
+                "content": content,
+                "source": source or "",
+                "metadata": meta if isinstance(meta, dict) else {},
+                "created_at": (
+                    (float(created_at) - _UNIX_EPOCH_JULIAN_DAY) * 86400
+                    if created_at is not None
+                    else 0.0
+                ),
+            }
+        )
+    return entries
+
+
+def _memory_entry(db_path: str, doc_id: str) -> dict:
+    rows = _memory_rows(db_path, "WHERE id = ?", (doc_id,))
+    if not rows:
+        raise HTTPException(status_code=404, detail="Memory entry not found")
+    return rows[0]
+
+
+@memory_router.get("/entries")
+def memory_entries(request: Request, query: str = ""):
+    """List stored memories, newest first, optionally filtered by text."""
+    _backend, db_path = _memory_db_path(request)
+    if query.strip():
+        return {
+            "entries": _memory_rows(
+                db_path, "WHERE instr(lower(content), lower(?)) > 0", (query.strip(),)
+            )
+        }
+    return {"entries": _memory_rows(db_path)}
+
+
+@memory_router.put("/entries/{doc_id}")
+def memory_entry_update(doc_id: str, req: MemoryUpdateRequest, request: Request):
+    """Override a memory's text. Source and metadata are kept; the entry gets
+    a new id because the backend has no in-place update."""
+    content = req.content.strip()
+    if not content:
+        raise HTTPException(status_code=422, detail="Memory text cannot be empty")
+    backend, db_path = _memory_db_path(request)
+    old = _memory_entry(db_path, doc_id)
+    new_id = backend.store(
+        content, source=old["source"], metadata=old["metadata"] or None
+    )
+    backend.delete(doc_id)
+    return _memory_entry(db_path, new_id)
+
+
+@memory_router.delete("/entries/{doc_id}")
+def memory_entry_delete(doc_id: str, request: Request):
+    """Delete one memory so Jarvis no longer recalls it."""
+    backend, db_path = _memory_db_path(request)
+    _memory_entry(db_path, doc_id)
+    if not backend.delete(doc_id):
+        raise HTTPException(status_code=404, detail="Memory entry not found")
+    return {"status": "deleted", "id": doc_id}
 
 
 @memory_router.post("/index")

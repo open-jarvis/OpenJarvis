@@ -257,7 +257,7 @@ PAGES = {
     "agents": "/agents",
     "integrations": "/data-sources",
     "settings": "/settings",
-    "memory": "/settings",
+    "memory": "/memory",
     "system": "/logs",
     "logs": "/logs",
 }

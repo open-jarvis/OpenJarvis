@@ -7,7 +7,7 @@ const NAV = [
   { label: 'Overview', path: '/dashboard' },
   { label: 'Chat', path: '/' },
   { label: 'Agents', path: '/agents' },
-  { label: 'Memory', path: '/settings' },
+  { label: 'Memory', path: '/memory' },
   { label: 'Integrations', path: '/data-sources' },
   { label: 'System', path: '/logs' },
 ] as const;

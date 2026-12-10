@@ -1175,6 +1175,38 @@ export async function storeMemory(content: string, metadata?: Record<string, unk
   if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to store memory'));
 }
 
+export interface MemoryEntry {
+  id: string;
+  content: string;
+  source: string;
+  metadata: Record<string, unknown>;
+  /** Unix seconds. */
+  created_at: number;
+}
+
+export async function listMemoryEntries(query: string = ''): Promise<MemoryEntry[]> {
+  const params = query.trim() ? `?query=${encodeURIComponent(query.trim())}` : '';
+  const res = await apiFetch(`/v1/memory/entries${params}`);
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to load memories'));
+  const data = await res.json();
+  return data.entries;
+}
+
+export async function updateMemoryEntry(id: string, content: string): Promise<MemoryEntry> {
+  const res = await apiFetch(`/v1/memory/entries/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to update memory'));
+  return res.json();
+}
+
+export async function deleteMemoryEntry(id: string): Promise<void> {
+  const res = await apiFetch(`/v1/memory/entries/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to delete memory'));
+}
+
 export async function indexMemoryPath(path: string): Promise<{ chunks_indexed: number; note?: string }> {
   const res = await apiFetch(`/v1/memory/index`, {
     method: 'POST',
