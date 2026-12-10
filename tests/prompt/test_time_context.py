@@ -181,3 +181,34 @@ def test_agent_without_time_leaves_user_message_alone() -> None:
         MagicMock(), "m", prompt_builder=builder, temperature=0.7, max_tokens=64
     )
     assert agent._build_messages("hi")[-1].content == "hi"
+
+
+# --- memory files edited while the agent is running ---------------------------
+
+
+def test_builder_picks_up_edited_memory_files(tmp_path) -> None:
+    from openjarvis.core.config import MemoryFilesConfig
+    from openjarvis.prompt.builder import memory_files_changed
+
+    memory = tmp_path / "MEMORY.md"
+    memory.write_text("Likes tea.", encoding="utf-8")
+    builder = SystemPromptBuilder(
+        "You are Jarvis.",
+        memory_files_config=MemoryFilesConfig(
+            soul_path=str(tmp_path / "SOUL.md"),
+            memory_path=str(memory),
+            user_path=str(tmp_path / "USER.md"),
+        ),
+        system_prompt_config=SystemPromptConfig(include_current_time=False),
+    )
+    assert "Likes tea." in builder.build()
+    memory.write_text("Likes coffee.", encoding="utf-8")
+    # Plain writes stay frozen (prompt-cache stability)...
+    assert "Likes tea." in builder.build()
+    # ...until an edit through the Memory page announces the change.
+    memory_files_changed()
+    prompt = builder.build()
+    assert "Likes coffee." in prompt and "Likes tea." not in prompt
+    (tmp_path / "USER.md").write_text("Name: Nikos", encoding="utf-8")
+    memory_files_changed()
+    assert "## User Profile\n\nName: Nikos" in builder.build()

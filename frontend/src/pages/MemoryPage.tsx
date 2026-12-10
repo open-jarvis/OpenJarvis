@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Brain, Check, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import { Brain, Check, Eraser, FileText, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
 import {
   deleteMemoryEntry,
   listMemoryEntries,
+  listMemoryFiles,
   storeMemory,
   updateMemoryEntry,
+  updateMemoryFile,
   type MemoryEntry,
+  type MemoryFile,
 } from '../lib/api';
 
 function formatDate(unixSeconds: number): string {
@@ -121,7 +124,192 @@ export function MemoryEntryRow({
   );
 }
 
+const FILE_HINTS: Record<MemoryFile['name'], string> = {
+  soul: 'Who Jarvis is: his personality and how he behaves.',
+  memory: 'Notes Jarvis always keeps in mind, in every conversation.',
+  user: 'Facts about you that Jarvis should always know.',
+};
+
+export interface MemoryFileCardProps {
+  file: MemoryFile;
+  mode: 'view' | 'edit' | 'confirm-clear';
+  draft?: string;
+  busy?: boolean;
+  onEdit: () => void;
+  onDraftChange: (text: string) => void;
+  onSave: () => void;
+  onCancel: () => void;
+  onAskClear: () => void;
+  onClear: () => void;
+}
+
+/** One of SOUL / MEMORY / USER: always part of Jarvis's system prompt. */
+export function MemoryFileCard({
+  file,
+  mode,
+  draft = '',
+  busy = false,
+  onEdit,
+  onDraftChange,
+  onSave,
+  onCancel,
+  onAskClear,
+  onClear,
+}: MemoryFileCardProps) {
+  const text = mode === 'edit' ? draft : file.content;
+  const tooLong = text.length > file.max_chars;
+  return (
+    <li
+      className="rounded-xl p-4"
+      style={{ background: 'var(--color-surface)', border: '1px solid var(--color-border)' }}
+    >
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h3 className="flex items-center gap-1 text-sm font-medium" style={{ color: 'var(--color-text)' }}>
+            <FileText size={14} /> {file.label}
+          </h3>
+          <p className="text-xs" style={{ color: 'var(--color-text-tertiary)' }}>
+            {FILE_HINTS[file.name]} <span title={file.path}>{file.path.split('/').pop()}</span>
+          </p>
+        </div>
+        <span className="text-xs shrink-0" style={{ color: tooLong ? 'var(--color-warning)' : 'var(--color-text-tertiary)' }}>
+          {text.length} / {file.max_chars} chars
+        </span>
+      </div>
+      {mode === 'edit' ? (
+        <textarea
+          aria-label={`${file.label} text`}
+          className="mt-3 w-full rounded-lg p-2 text-sm font-mono"
+          rows={8}
+          style={inputStyle}
+          value={draft}
+          onChange={(e) => onDraftChange(e.target.value)}
+          autoFocus
+        />
+      ) : file.content.trim() ? (
+        <pre className="mt-3 text-sm whitespace-pre-wrap font-sans" style={{ color: 'var(--color-text)' }}>
+          {file.content}
+        </pre>
+      ) : (
+        <p className="mt-3 text-sm italic" style={{ color: 'var(--color-text-tertiary)' }}>
+          Empty
+        </p>
+      )}
+      {tooLong && (
+        <p className="mt-2 text-xs" style={{ color: 'var(--color-warning)' }}>
+          Longer than {file.max_chars} characters: the middle is cut when Jarvis reads it.
+        </p>
+      )}
+      <div className="mt-3 flex items-center justify-end gap-2">
+        {mode === 'view' && (
+          <>
+            <button type="button" onClick={onEdit} className="flex items-center gap-1 px-2 py-1 rounded-md text-xs cursor-pointer" style={buttonStyle}>
+              <Pencil size={12} /> Edit
+            </button>
+            {file.content && (
+              <button type="button" onClick={onAskClear} className="flex items-center gap-1 px-2 py-1 rounded-md text-xs cursor-pointer" style={{ ...buttonStyle, color: 'var(--color-error)' }}>
+                <Eraser size={12} /> Clear
+              </button>
+            )}
+          </>
+        )}
+        {mode === 'edit' && (
+          <>
+            <button type="button" onClick={onSave} disabled={busy} className="flex items-center gap-1 px-2 py-1 rounded-md text-xs cursor-pointer disabled:opacity-50" style={{ ...buttonStyle, color: 'var(--color-accent)' }}>
+              <Check size={12} /> Save
+            </button>
+            <button type="button" onClick={onCancel} disabled={busy} className="flex items-center gap-1 px-2 py-1 rounded-md text-xs cursor-pointer" style={buttonStyle}>
+              <X size={12} /> Cancel
+            </button>
+          </>
+        )}
+        {mode === 'confirm-clear' && (
+          <>
+            <span className="text-xs" style={{ color: 'var(--color-error)' }}>
+              Erase everything in {file.label}?
+            </span>
+            <button type="button" onClick={onClear} disabled={busy} className="flex items-center gap-1 px-2 py-1 rounded-md text-xs cursor-pointer" style={{ ...buttonStyle, color: 'var(--color-error)' }}>
+              <Eraser size={12} /> Clear
+            </button>
+            <button type="button" onClick={onCancel} disabled={busy} className="flex items-center gap-1 px-2 py-1 rounded-md text-xs cursor-pointer" style={buttonStyle}>
+              Keep
+            </button>
+          </>
+        )}
+      </div>
+    </li>
+  );
+}
+
 type RowState = { id: string; mode: 'edit' | 'confirm-delete'; draft: string } | null;
+type FileState = { name: string; mode: 'edit' | 'confirm-clear'; draft: string } | null;
+
+function MemoryFilesSection() {
+  const [files, setFiles] = useState<MemoryFile[]>([]);
+  const [state, setState] = useState<FileState>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      setFiles(await listMemoryFiles());
+      setError('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const save = async (name: string, content: string) => {
+    setBusy(true);
+    try {
+      await updateMemoryFile(name, content);
+      setState(null);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!files.length && !error) return null;
+  return (
+    <section className="mb-10">
+      <h2 className="mb-1 text-sm font-semibold" style={{ color: 'var(--color-text)' }}>
+        Memory files
+      </h2>
+      <p className="mb-3 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+        Jarvis reads these in every conversation. Changes apply from his next reply.
+      </p>
+      {error && (
+        <p role="alert" className="mb-3 text-sm" style={{ color: 'var(--color-error)' }}>
+          {error}
+        </p>
+      )}
+      <ul className="flex flex-col gap-3">
+        {files.map((file) => (
+          <MemoryFileCard
+            key={file.name}
+            file={file}
+            mode={state?.name === file.name ? state.mode : 'view'}
+            draft={state?.name === file.name ? state.draft : ''}
+            busy={busy}
+            onEdit={() => setState({ name: file.name, mode: 'edit', draft: file.content })}
+            onDraftChange={(draft) => setState({ name: file.name, mode: 'edit', draft })}
+            onSave={() => save(file.name, state?.draft ?? '')}
+            onCancel={() => setState(null)}
+            onAskClear={() => setState({ name: file.name, mode: 'confirm-clear', draft: '' })}
+            onClear={() => save(file.name, '')}
+          />
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 export function MemoryPage() {
   const [entries, setEntries] = useState<MemoryEntry[]>([]);
@@ -179,6 +367,15 @@ export function MemoryPage() {
             forgets it.
           </p>
         </header>
+
+        <MemoryFilesSection />
+
+        <h2 className="mb-1 text-sm font-semibold" style={{ color: 'var(--color-text)' }}>
+          Remembered facts
+        </h2>
+        <p className="mb-3 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+          Things Jarvis saved along the way. He looks these up when they are relevant.
+        </p>
 
         <div className="mb-4 flex gap-2">
           <textarea

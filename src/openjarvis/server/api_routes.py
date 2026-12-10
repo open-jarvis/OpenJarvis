@@ -440,6 +440,88 @@ def memory_entry_delete(doc_id: str, request: Request):
     return {"status": "deleted", "id": doc_id}
 
 
+# -- persona memory files: SOUL / MEMORY / USER (the Memory page) -----------
+
+# name -> (label, MemoryFilesConfig path attribute, SystemPromptConfig cap)
+_MEMORY_FILES = {
+    "soul": ("Persona", "soul_path", "soul_max_chars"),
+    "memory": ("Agent memory", "memory_path", "memory_max_chars"),
+    "user": ("About you", "user_path", "user_max_chars"),
+}
+
+
+def _memory_file_specs(request: Request) -> dict[str, dict]:
+    """The configured memory files (persona-aware); paths come from config only."""
+    from openjarvis.core.config import SystemPromptConfig
+    from openjarvis.prompt.builder import SystemPromptBuilder
+
+    config = getattr(request.app.state, "config", None)
+    if config is None:
+        from openjarvis.core.config import load_config
+
+        config = load_config()
+    mf = SystemPromptBuilder._resolve_persona(config.memory_files)
+    sp = getattr(config, "system_prompt", None) or SystemPromptConfig()
+    specs = {}
+    for name, (label, path_attr, cap_attr) in _MEMORY_FILES.items():
+        path_str = getattr(mf, path_attr, "")
+        if path_str:
+            specs[name] = {
+                "name": name,
+                "label": label,
+                "path": str(Path(path_str).expanduser()),
+                "max_chars": getattr(sp, cap_attr),
+            }
+    return specs
+
+
+def _memory_file_view(spec: dict) -> dict:
+    path = Path(spec["path"])
+    exists = path.is_file()
+    return {
+        **spec,
+        "exists": exists,
+        "content": path.read_text(encoding="utf-8") if exists else "",
+    }
+
+
+@memory_router.get("/files")
+def memory_files(request: Request):
+    """The persona memory files Jarvis reads into every system prompt."""
+    return {
+        "files": [
+            _memory_file_view(spec) for spec in _memory_file_specs(request).values()
+        ]
+    }
+
+
+@memory_router.put("/files/{name}")
+def memory_file_update(name: str, req: MemoryUpdateRequest, request: Request):
+    """Override one memory file's text (empty text clears it)."""
+    import os
+    import tempfile
+
+    from openjarvis.prompt.builder import memory_files_changed
+
+    spec = _memory_file_specs(request).get(name)
+    if spec is None:
+        raise HTTPException(status_code=404, detail="Unknown memory file")
+    path = Path(spec["path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(req.content)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except Exception:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    memory_files_changed()
+    return _memory_file_view(spec)
+
+
 @memory_router.post("/index")
 def memory_index(req: MemoryIndexRequest, request: Request):
     """Index files from a path into memory."""

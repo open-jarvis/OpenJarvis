@@ -1207,6 +1207,33 @@ export async function deleteMemoryEntry(id: string): Promise<void> {
   if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to delete memory'));
 }
 
+export interface MemoryFile {
+  name: 'soul' | 'memory' | 'user';
+  label: string;
+  path: string;
+  /** Longer text is cut off when it goes into the prompt. */
+  max_chars: number;
+  exists: boolean;
+  content: string;
+}
+
+export async function listMemoryFiles(): Promise<MemoryFile[]> {
+  const res = await apiFetch(`/v1/memory/files`);
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to load memory files'));
+  const data = await res.json();
+  return data.files;
+}
+
+export async function updateMemoryFile(name: string, content: string): Promise<MemoryFile> {
+  const res = await apiFetch(`/v1/memory/files/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to save memory file'));
+  return res.json();
+}
+
 export async function indexMemoryPath(path: string): Promise<{ chunks_indexed: number; note?: string }> {
   const res = await apiFetch(`/v1/memory/index`, {
     method: 'POST',
