@@ -10,6 +10,7 @@
 #   ./download-ollama.sh universal-apple-darwin
 #   ./download-ollama.sh x86_64-unknown-linux-gnu
 #   ./download-ollama.sh aarch64-pc-windows-msvc
+#   ./download-ollama.sh x86_64-pc-windows-msvc
 #
 # Ollama distributes platform binaries as archives (.tgz / .tar.zst).
 # This script downloads, extracts the `ollama` CLI binary, renames it
@@ -65,8 +66,15 @@ esac
 OUT_FILE="$BINARIES_DIR/ollama-${TARGET}${SUFFIX}"
 RUNTIME_DIR="$BINARIES_DIR/ollama-runtime-${TARGET}"
 
-# ARM64 inference also needs the archive's DLLs and lib/ollama runners.
-if [ -f "$OUT_FILE" ] && { [ "$TARGET" != "aarch64-pc-windows-msvc" ] || [ -d "$RUNTIME_DIR/lib/ollama" ]; }; then
+# Windows inference also needs the archive's DLLs and lib/ollama runners
+# (llama-server.exe and its ggml backends): ollama.exe alone starts but
+# fails every chat with "llama-server binary not found".
+NEEDS_RUNTIME=false
+case "$TARGET" in
+    *-pc-windows-msvc) NEEDS_RUNTIME=true ;;
+esac
+
+if [ -f "$OUT_FILE" ] && { [ "$NEEDS_RUNTIME" = false ] || [ -f "$RUNTIME_DIR/lib/ollama/llama-server.exe" ]; }; then
     echo "Already exists: $OUT_FILE"
     echo "Delete it first to re-download."
     exit 0
@@ -151,8 +159,8 @@ if [ "$TARGET" = "universal-apple-darwin" ]; then
     fi
 fi
 
-if [ "$TARGET" = "aarch64-pc-windows-msvc" ]; then
-    if [ ! -d "$OLLAMA_TMP_DIR/lib/ollama" ]; then
+if [ "$NEEDS_RUNTIME" = true ]; then
+    if [ ! -f "$OLLAMA_TMP_DIR/lib/ollama/llama-server.exe" ]; then
         echo "Windows Ollama archive is missing its lib/ollama inference runtime"
         exit 1
     fi
@@ -166,6 +174,11 @@ if [ "$TARGET" = "aarch64-pc-windows-msvc" ]; then
         esac
         cp -R "$resource" "$RUNTIME_DIR/"
     done
+    # The x64 archive carries ~2 GB of CUDA (cuda_v12, cuda_v13) backends,
+    # more than an NSIS or MSI installer can hold. Ship the CPU and Vulkan
+    # backends only; users who want CUDA can install Ollama itself, which
+    # resolve_bin prefers over the bundled copy on x64.
+    rm -rf "$RUNTIME_DIR"/lib/ollama/cuda_* "$RUNTIME_DIR"/lib/ollama/rocm_*
 fi
 
 cp "$OLLAMA_BIN" "$OUT_FILE"

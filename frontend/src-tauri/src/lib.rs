@@ -188,22 +188,31 @@ fn home_dir() -> String {
         .unwrap_or_default()
 }
 
+/// The Ollama sidecar Tauri installs beside the desktop executable on
+/// Windows, if its inference runtime (`lib\ollama\llama-server.exe` and the
+/// ggml DLLs) was installed with it. `ollama.exe` alone starts `serve` but
+/// fails every chat with "llama-server binary not found", so an install
+/// without the runtime (desktop builds before the x64 runtime was bundled)
+/// does not count.
+#[cfg(target_os = "windows")]
+fn bundled_windows_ollama() -> Option<String> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let sidecar = dir.join("ollama.exe");
+    let runtime = dir.join("lib").join("ollama").join("llama-server.exe");
+    (sidecar.is_file() && runtime.is_file()).then(|| sidecar.to_string_lossy().into_owned())
+}
+
 /// Resolve full path to a binary by checking common locations.
 /// macOS .app bundles don't inherit the shell PATH, so we probe manually.
 fn resolve_bin(name: &str) -> String {
     let home = home_dir();
 
-    // Tauri installs the Windows ARM64 sidecar beside the desktop executable.
-    // Prefer the bundled runtime over an unrelated Ollama install on PATH.
+    // On Windows ARM64 prefer the bundled runtime over any other Ollama:
+    // it is complete and native, while an x64 install would run emulated.
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     if name == "ollama" {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                let sidecar = dir.join("ollama.exe");
-                if sidecar.is_file() {
-                    return sidecar.to_string_lossy().into_owned();
-                }
-            }
+        if let Some(sidecar) = bundled_windows_ollama() {
+            return sidecar;
         }
     }
 
@@ -244,6 +253,18 @@ fn resolve_bin(name: &str) -> String {
     for path in &candidates {
         if std::path::Path::new(path).exists() {
             return path.clone();
+        }
+    }
+
+    // On Windows x64 the bundled runtime ships CPU and Vulkan backends only
+    // (CUDA would not fit in the installer), so an Ollama install found above
+    // wins. Use the bundled copy before PATH, where another tool's ollama.exe
+    // may sit. Windows would also find it last through CreateProcess, which
+    // searches the application directory, but only after `where` fails.
+    #[cfg(all(target_os = "windows", not(target_arch = "aarch64")))]
+    if name == "ollama" {
+        if let Some(sidecar) = bundled_windows_ollama() {
+            return sidecar;
         }
     }
 

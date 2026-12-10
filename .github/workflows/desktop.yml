@@ -30,6 +30,34 @@ permissions:
   contents: write
 
 jobs:
+  # The x64 release bundles Ollama's lib/ollama runtime beside ollama.exe.
+  # Check on PRs that the download script still produces a runnable runtime;
+  # the release job repeats this against the staged bundle resources.
+  test-windows-x64-ollama:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download x64 Ollama with its runtime
+        shell: bash
+        run: frontend/src-tauri/scripts/download-ollama.sh x86_64-pc-windows-msvc
+
+      - name: Smoke-check x64 Ollama runtime
+        shell: bash
+        run: |
+          BIN=frontend/src-tauri/binaries
+          RUNTIME="$BIN/ollama-runtime-x86_64-pc-windows-msvc"
+          "$BIN/ollama-x86_64-pc-windows-msvc.exe" --version
+          "$RUNTIME/lib/ollama/llama-server.exe" --version
+          if compgen -G "$RUNTIME/lib/ollama/cuda_*" > /dev/null; then
+            echo "::error::CUDA backends must not be bundled (installer size limit)"
+            exit 1
+          fi
+          du -sh "$RUNTIME"
+
   # Build an unsigned test installer on PRs; this job never publishes releases
   # or uses signing credentials. Exercise the existing x64 backend on ARM too.
   test-windows-arm64:
@@ -523,8 +551,12 @@ jobs:
               externalBin: ['binaries/ollama'],
             },
           };
-          if (process.env.OLLAMA_TARGET === 'aarch64-pc-windows-msvc') {
-            config.bundle.resources = { 'binaries/ollama-runtime-aarch64-pc-windows-msvc/': './' };
+          // Windows Ollama needs lib/ollama (llama-server.exe and its DLLs)
+          // beside ollama.exe; without it every chat fails.
+          if (process.env.OLLAMA_TARGET.endsWith('-pc-windows-msvc')) {
+            config.bundle.resources = {
+              [`binaries/ollama-runtime-${process.env.OLLAMA_TARGET}/`]: './',
+            };
           }
           writeFileSync('frontend/src-tauri/tauri.release.conf.json', JSON.stringify(config));
           NODE
@@ -622,6 +654,35 @@ jobs:
             frontend/src-tauri/target/aarch64-pc-windows-msvc/release/openjarvis-desktop.exe \
             frontend/src-tauri/binaries/ollama-aarch64-pc-windows-msvc.exe \
             frontend/src-tauri/binaries/ollama-runtime-aarch64-pc-windows-msvc/lib/ollama/llama-server.exe
+
+      - name: Verify bundled Windows Ollama runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          OLLAMA_TARGET: ${{ matrix.target }}
+        run: |
+          BIN=frontend/src-tauri/binaries
+          RUNTIME="$BIN/ollama-runtime-$OLLAMA_TARGET"
+          for file in "$BIN/ollama-$OLLAMA_TARGET.exe" "$RUNTIME/lib/ollama/llama-server.exe"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing Windows Ollama file: $file"
+              exit 1
+            fi
+          done
+          "$BIN/ollama-$OLLAMA_TARGET.exe" --version
+          "$RUNTIME/lib/ollama/llama-server.exe" --version
+          # The NSIS installer must carry the runtime, not just ollama.exe.
+          # Tauri stages bundle resources beside the release executable:
+          # target/<triple>/release with --target (ARM64), else target/release (x64).
+          STAGED="frontend/src-tauri/target/$OLLAMA_TARGET/release/lib/ollama/llama-server.exe"
+          if [[ ! -e "$STAGED" ]]; then
+            STAGED="frontend/src-tauri/target/release/lib/ollama/llama-server.exe"
+          fi
+          if [[ ! -s "$STAGED" ]]; then
+            echo "::error::Tauri did not stage the Ollama runtime as a resource: $STAGED"
+            exit 1
+          fi
+          "$STAGED" --version
 
   verify-release:
     needs: [build-and-release]
