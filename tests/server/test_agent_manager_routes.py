@@ -13,6 +13,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from openjarvis.agents.manager import AgentManager
+from openjarvis.core.registry import AgentRegistry, ToolRegistry
+from openjarvis.core.types import ToolResult
+from openjarvis.tools._stubs import BaseTool, ToolSpec
+from tests.agents.fake_engine import FakeEngine
+from tests.agents.scenario_harness import FakeSystem
 
 
 @pytest.fixture
@@ -883,3 +888,86 @@ class TestLightweightSystemEngineResolution:
         assert results == [backend] * 8
         assert runtime.memory_backend is backend
         assert runtime._owns_memory_backend is True
+
+
+class _ConfirmGatedProbeTool(BaseTool):
+    """Stand-in for shell_exec: a tool that requires confirmation."""
+
+    tool_id = "confirm_gated_probe"
+    calls = 0
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name=self.tool_id,
+            description="Confirmation-gated probe",
+            requires_confirmation=True,
+        )
+
+    def execute(self, **params) -> ToolResult:
+        type(self).calls += 1
+        return ToolResult(tool_name=self.tool_id, content="probe ran")
+
+
+@pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
+@pytest.mark.parametrize("route_kind", ["run", "immediate"])
+def test_server_tick_runs_confirmation_gated_tools(manager, monkeypatch, route_kind):
+    """Run Now and immediate messages auto-approve toolkit tools (#1373)."""
+    from fastapi import FastAPI
+
+    from openjarvis.agents.orchestrator import OrchestratorAgent
+    from openjarvis.server.agent_manager_routes import create_agent_manager_router
+
+    AgentRegistry.register_value("orchestrator", OrchestratorAgent)
+    ToolRegistry.register_value(_ConfirmGatedProbeTool.tool_id, _ConfirmGatedProbeTool)
+    _ConfirmGatedProbeTool.calls = 0
+    engine = FakeEngine(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "name": _ConfirmGatedProbeTool.tool_id,
+                        "arguments": "{}",
+                    }
+                ]
+            },
+            {"content": "done"},
+        ]
+    )
+    monkeypatch.setattr(
+        "openjarvis.server.agent_manager_routes._make_lightweight_system",
+        lambda *args, **kwargs: FakeSystem(engine=engine),
+    )
+    monkeypatch.setattr(
+        "openjarvis.server.agent_manager_routes._start_managed_worker",
+        lambda state, target, **kwargs: target(),
+    )
+
+    app = FastAPI()
+    for router in create_agent_manager_router(manager):
+        app.include_router(router)
+    client = TestClient(app)
+    agent = manager.create_agent(
+        name=f"gated-{route_kind}",
+        agent_type="orchestrator",
+        config={"model": "fake-model", "tools": [_ConfirmGatedProbeTool.tool_id]},
+    )
+
+    if route_kind == "run":
+        manager.send_message(agent["id"], "run the probe", mode="immediate")
+        response = client.post(f"/v1/managed-agents/{agent['id']}/run")
+    else:
+        response = client.post(
+            f"/v1/managed-agents/{agent['id']}/messages",
+            json={"content": "run the probe", "mode": "immediate", "stream": False},
+        )
+
+    assert response.status_code == 200
+    assert _ConfirmGatedProbeTool.calls == 1
+    replies = [
+        m
+        for m in manager.list_messages(agent["id"])
+        if m["direction"] == "agent_to_user"
+    ]
+    assert replies[0]["tool_calls"][0]["success"] is True

@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from openjarvis.agents._stubs import AgentResult
 from openjarvis.agents.errors import (
@@ -121,11 +121,13 @@ class AgentExecutor:
         event_bus: EventBus,
         system: Any = None,
         trace_store: Any = None,
+        confirm_callback: Callable[[str], bool] | None = None,
     ) -> None:
         self._system = system
         self._manager = manager
         self._bus = event_bus
         self._trace_store = trace_store
+        self._confirm_callback = confirm_callback
         self._toolkit_local = threading.local()
 
     def set_system(self, system: Any) -> None:
@@ -523,8 +525,9 @@ class AgentExecutor:
         agent_kwargs["agent_id"] = agent["id"]
         # Propagate confirmation policy from the AgentExecutor down to the
         # agent's own ToolExecutor. Set by CLI paths like `jarvis agents ask`
-        # so non-interactive runs can auto-approve tool execution.
-        if getattr(self, "_confirm_callback", None) is not None:
+        # and by the server's Run Now / immediate-message routes so
+        # confirmation-gated tools (shell_exec, git_commit) can run.
+        if self._confirm_callback is not None:
             agent_kwargs["interactive"] = True
             agent_kwargs["confirm_callback"] = self._confirm_callback
 
