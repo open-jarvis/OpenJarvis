@@ -93,6 +93,35 @@ def _gcal_api_event_patch(
     return resp.json()
 
 
+def _gcal_api_event_insert(
+    token: str, calendar_id: str, body: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Create a calendar event (no invitation emails are sent)."""
+    resp = httpx.post(
+        _events_url(calendar_id),
+        headers={"Authorization": f"Bearer {token}"},
+        params={"sendUpdates": "none"},
+        json=body,
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gcal_api_event_delete(
+    token: str, calendar_id: str, event_id: str
+) -> Dict[str, Any]:
+    """Delete a calendar event (no cancellation emails are sent)."""
+    resp = httpx.delete(
+        _events_url(calendar_id, event_id),
+        headers={"Authorization": f"Bearer {token}"},
+        params={"sendUpdates": "none"},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return {}
+
+
 def _gcal_api_calendars_list(token: str) -> Dict[str, Any]:
     """Call the Calendar ``calendarList.list`` endpoint.
 

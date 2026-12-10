@@ -2,8 +2,12 @@
 
 The Google connectors declare these tool specs (``mcp_tools()``) but nothing
 executed them, so agents could only search the last sync. These tools answer
-from the live APIs using the tokens saved by ``jarvis connect``. All of them
-are read-only except ``gmail_send_email``, which always asks the user first.
+from the live APIs using the tokens saved by ``jarvis connect``.
+
+Changes: ``calendar_create_event`` and ``calendar_update_event`` run without
+asking (the user wants Jarvis to keep the calendar himself); they never invite
+or email anyone. ``calendar_delete_event`` and ``gmail_send_email`` always ask
+the user first.
 """
 
 from __future__ import annotations
@@ -99,7 +103,10 @@ class _CalendarTool(BaseTool):
             resp = call_with_refresh(
                 _gcal_api_events_list, connector._credentials_path, cal_id, **window
             )
-            events.extend(resp.get("items", []))
+            for event in resp.get("items", []):
+                # Remember the calendar so update/delete can find the event.
+                event["_calendar_id"] = cal_id
+                events.append(event)
         return sorted(events, key=_event_start)
 
     def execute(self, **params: Any) -> ToolResult:
@@ -125,15 +132,25 @@ class _CalendarTool(BaseTool):
         raise NotImplementedError
 
     def _result(self, events: List[Dict[str, Any]], empty: str) -> ToolResult:
-        from openjarvis.connectors.gcalendar import _format_event
-
-        text = "\n\n".join(_format_event(e) for e in events) or empty
+        text = "\n\n".join(_describe_event(e) for e in events) or empty
         return ToolResult(
             tool_name=self.tool_id,
             content=text,
             success=True,
             metadata={"count": len(events)},
         )
+
+
+def _describe_event(event: Dict[str, Any]) -> str:
+    """An event as text, with the IDs calendar_update/delete_event need."""
+    from openjarvis.connectors.gcalendar import _format_event
+
+    lines = [_format_event(event)]
+    if event.get("id"):
+        lines.append(f"Event ID: {event['id']}")
+    if event.get("_calendar_id"):
+        lines.append(f"Calendar: {event['_calendar_id']}")
+    return "\n".join(lines)
 
 
 def _event_start(event: Dict[str, Any]) -> str:
@@ -219,6 +236,276 @@ class CalendarNextMeetingTool(_CalendarTool):
         if timed:
             return self._result(timed[:1], "")
         return self._result([], "No meetings in the next 60 days.")
+
+
+# ---------------------------------------------------------------------------
+# Calendar changes
+# ---------------------------------------------------------------------------
+
+_TIME_FORMAT_HINT = (
+    "Use ISO 8601: 2026-12-12T15:00 for a time (local time unless an offset "
+    "is given) or 2026-12-12 for an all-day event."
+)
+
+
+def _parse_when(value: str) -> Any:
+    """``date`` for YYYY-MM-DD, aware ``datetime`` otherwise (local if naive)."""
+    from datetime import date
+
+    text = value.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return date.fromisoformat(text)
+    moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.astimezone()
+
+
+def _when_body(value: Any) -> Dict[str, str]:
+    if isinstance(value, datetime):
+        return {"dateTime": value.isoformat(timespec="seconds")}
+    return {"date": value.isoformat()}
+
+
+def _event_times(
+    start_text: str, end_text: str, duration_minutes: Any, default_length: Any
+) -> Dict[str, Dict[str, str]]:
+    """Start/end bodies; ValueError with a readable message on bad input."""
+    try:
+        start = _parse_when(start_text)
+        end = _parse_when(end_text) if end_text else None
+    except ValueError:
+        raise ValueError(f"Could not read the time. {_TIME_FORMAT_HINT}") from None
+    if end is None:
+        end = start + _length_for(start, duration_minutes, default_length)
+    if isinstance(start, datetime) != isinstance(end, datetime):
+        raise ValueError("Start and end must both be times or both be dates.")
+    if end <= start:
+        raise ValueError("The event must end after it starts.")
+    return {"start": _when_body(start), "end": _when_body(end)}
+
+
+def _length_for(start: Any, duration_minutes: Any, default_length: Any) -> Any:
+    """How long an event starting at ``start`` lasts when no end is given.
+
+    ``default_length`` is the length to keep (an existing event's), or None.
+    """
+    one_day = timedelta(days=1)
+    known = default_length if isinstance(default_length, timedelta) else None
+    if not isinstance(start, datetime):  # all-day: whole days, at least one
+        return known if known and known >= one_day and not known % one_day else one_day
+    minutes = _clamp(duration_minutes, 0, 1, 24 * 60)
+    if minutes:
+        return timedelta(minutes=minutes)
+    return known if known and known < one_day else timedelta(hours=1)
+
+
+def _event_length(event: Dict[str, Any]) -> Any:
+    """The existing event's length as a timedelta, or None if unreadable."""
+    try:
+        start = _parse_when(_event_start(event))
+        end_raw = event.get("end", {})
+        end = _parse_when(end_raw.get("dateTime") or end_raw.get("date") or "")
+        return end - start
+    except (ValueError, TypeError):
+        return None
+
+
+_EVENT_FIELDS = {
+    "summary": {"type": "string", "description": "Event title."},
+    "start": {
+        "type": "string",
+        "description": "Start, e.g. 2026-12-12T15:00 or 2026-12-12 (all day).",
+    },
+    "end": {
+        "type": "string",
+        "description": "Optional end, same format as start.",
+    },
+    "duration_minutes": {
+        "type": "integer",
+        "description": "Length when no end is given (default 60).",
+    },
+    "location": {"type": "string", "description": "Optional location."},
+    "description": {"type": "string", "description": "Optional notes."},
+}
+
+
+class _CalendarChangeTool(_CalendarTool):
+    _spec_description = ""
+    _spec_properties: Dict[str, Any] = {}
+    _spec_required: List[str] = []
+    _confirm = False
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name=self.tool_id,
+            description=self._spec_description,
+            parameters={
+                "type": "object",
+                "properties": {
+                    **self._spec_properties,
+                    "calendar_id": {
+                        "type": "string",
+                        "description": "Calendar to use (default: primary).",
+                    },
+                },
+                "required": self._spec_required,
+            },
+            category="productivity",
+            requires_confirmation=self._confirm,
+        )
+
+    def _fail(self, message: str) -> ToolResult:
+        return ToolResult(tool_name=self.tool_id, content=message, success=False)
+
+    def _done(self, verb: str, event: Dict[str, Any], cal_id: str) -> ToolResult:
+        event = {**event, "_calendar_id": cal_id}
+        return ToolResult(
+            tool_name=self.tool_id,
+            content=f"Event {verb}.\n{_describe_event(event)}",
+            success=True,
+            metadata={"id": event.get("id", ""), "calendar_id": cal_id},
+        )
+
+
+def _text_fields(params: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        key: str(params[key]).strip()
+        for key in ("summary", "location", "description")
+        if params.get(key) is not None
+    }
+
+
+@ToolRegistry.register("calendar_create_event")
+class CalendarCreateEventTool(_CalendarChangeTool):
+    """Add an event to Google Calendar (no confirmation, no invitations)."""
+
+    tool_id = "calendar_create_event"
+    _spec_description = (
+        "Add an event to the user's Google Calendar. Work out the exact date "
+        "from the current date first (e.g. 'next Friday'). Give `start` and "
+        "either `end` or `duration_minutes`; a date without a time makes an "
+        "all-day event. No one is invited. Tell the user what you added."
+    )
+    _spec_properties = _EVENT_FIELDS
+    _spec_required = ["summary", "start"]
+
+    def _run(
+        self, connector: Any, calendar_id: str, params: Dict[str, Any]
+    ) -> ToolResult:
+        from openjarvis.connectors.gcalendar import _gcal_api_event_insert
+        from openjarvis.connectors.google_auth import call_with_refresh
+
+        fields = {k: v for k, v in _text_fields(params).items() if v}
+        if not fields.get("summary"):
+            return self._fail("A title (`summary`) is required.")
+        start = str(params.get("start", "") or "")
+        if not start.strip():
+            return self._fail(f"A start is required. {_TIME_FORMAT_HINT}")
+        try:
+            times = _event_times(
+                start,
+                str(params.get("end", "") or ""),
+                params.get("duration_minutes"),
+                timedelta(hours=1),
+            )
+        except ValueError as exc:
+            return self._fail(str(exc))
+        cal_id = calendar_id or "primary"
+        created = call_with_refresh(
+            _gcal_api_event_insert,
+            connector._credentials_path,
+            cal_id,
+            {**fields, **times},
+        )
+        return self._done("added", created, cal_id)
+
+
+@ToolRegistry.register("calendar_update_event")
+class CalendarUpdateEventTool(_CalendarChangeTool):
+    """Change an existing Google Calendar event (no confirmation)."""
+
+    tool_id = "calendar_update_event"
+    _spec_description = (
+        "Change an event in the user's Google Calendar: move it, rename it, "
+        "or change its location or notes. Find it first with "
+        "calendar_search_events or calendar_get_events_today and pass its "
+        "Event ID and Calendar. Give only the fields to change; moving the "
+        "start keeps the event's length unless `end` is given."
+    )
+    _spec_properties = {
+        "event_id": {"type": "string", "description": "Event ID to change."},
+        **_EVENT_FIELDS,
+    }
+    _spec_required = ["event_id"]
+
+    def _run(
+        self, connector: Any, calendar_id: str, params: Dict[str, Any]
+    ) -> ToolResult:
+        from openjarvis.connectors.gcalendar import (
+            _gcal_api_event_get,
+            _gcal_api_event_patch,
+        )
+        from openjarvis.connectors.google_auth import call_with_refresh
+
+        event_id = str(params.get("event_id", "") or "").strip()
+        if not event_id:
+            return self._fail("`event_id` is required (find it with a search).")
+        body: Dict[str, Any] = _text_fields(params)
+        if "summary" in body and not body["summary"]:
+            return self._fail("The title cannot be empty.")
+        start = str(params.get("start", "") or "")
+        end = str(params.get("end", "") or "")
+        duration = params.get("duration_minutes")
+        if not body and not start and not end and duration is None:
+            return self._fail("Nothing to change: give at least one field.")
+        cal_id = calendar_id or "primary"
+        path = connector._credentials_path
+        if start or end or duration is not None:
+            current = call_with_refresh(_gcal_api_event_get, path, cal_id, event_id)
+            if not start:
+                start = _event_start(current)
+            try:
+                body.update(_event_times(start, end, duration, _event_length(current)))
+            except ValueError as exc:
+                return self._fail(str(exc))
+        updated = call_with_refresh(_gcal_api_event_patch, path, cal_id, event_id, body)
+        return self._done("updated", updated, cal_id)
+
+
+@ToolRegistry.register("calendar_delete_event")
+class CalendarDeleteEventTool(_CalendarChangeTool):
+    """Delete a Google Calendar event (always confirmed first)."""
+
+    tool_id = "calendar_delete_event"
+    _spec_description = (
+        "Delete an event from the user's Google Calendar. Find it first with "
+        "calendar_search_events and pass its Event ID and Calendar. The user "
+        "must approve before it is deleted."
+    )
+    _spec_properties = {
+        "event_id": {"type": "string", "description": "Event ID to delete."},
+    }
+    _spec_required = ["event_id"]
+    _confirm = True
+
+    def _run(
+        self, connector: Any, calendar_id: str, params: Dict[str, Any]
+    ) -> ToolResult:
+        from openjarvis.connectors.gcalendar import _gcal_api_event_delete
+        from openjarvis.connectors.google_auth import call_with_refresh
+
+        event_id = str(params.get("event_id", "") or "").strip()
+        if not event_id:
+            return self._fail("`event_id` is required (find it with a search).")
+        cal_id = calendar_id or "primary"
+        call_with_refresh(
+            _gcal_api_event_delete, connector._credentials_path, cal_id, event_id
+        )
+        return ToolResult(
+            tool_name=self.tool_id,
+            content=f"Event {event_id} deleted from {cal_id}.",
+            success=True,
+        )
 
 
 # ---------------------------------------------------------------------------

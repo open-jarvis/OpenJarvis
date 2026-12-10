@@ -281,3 +281,140 @@ def test_find_contact_email(fake_google, monkeypatch):
     assert result.success
     assert result.content == "Maria Papadopoulou: maria@example.com"
     assert ContactsFindEmailTool().execute(name="zoe").metadata["count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Calendar writes
+# ---------------------------------------------------------------------------
+
+
+def test_search_results_show_event_and_calendar_ids(fake_google):
+    _, responses = fake_google
+    responses["_gcal_api_calendars_list"] = {"items": [{"id": "work@g"}]}
+    responses["_gcal_api_events_list"] = {
+        "items": [_event("Dentist", {"dateTime": "2026-12-12T15:00:00+02:00"})]
+    }
+
+    result = CalendarSearchEventsTool().execute(query="dentist")
+
+    assert "Event ID: Dentist" in result.content
+    assert "Calendar: work@g" in result.content
+
+
+def test_create_timed_event_defaults_to_one_hour(fake_google):
+    from openjarvis.tools.google_live import CalendarCreateEventTool
+
+    calls, responses = fake_google
+    responses["_gcal_api_event_insert"] = lambda cal, body: {"id": "new1", **body}
+
+    result = CalendarCreateEventTool().execute(
+        summary="Dentist", start="2026-12-12T15:00:00+02:00", location="Athens"
+    )
+
+    assert result.success, result.content
+    ((name, (cal, body), _),) = calls
+    assert name == "_gcal_api_event_insert" and cal == "primary"
+    assert body["summary"] == "Dentist" and body["location"] == "Athens"
+    assert body["start"] == {"dateTime": "2026-12-12T15:00:00+02:00"}
+    assert body["end"] == {"dateTime": "2026-12-12T16:00:00+02:00"}
+    assert "Event ID: new1" in result.content
+
+
+def test_create_naive_time_gets_local_timezone(fake_google):
+    from openjarvis.tools.google_live import CalendarCreateEventTool
+
+    calls, responses = fake_google
+    responses["_gcal_api_event_insert"] = lambda cal, body: {"id": "n", **body}
+
+    CalendarCreateEventTool().execute(
+        summary="Call", start="2026-12-12T09:30", duration_minutes=15
+    )
+
+    body = calls[0][1][1]
+    start = body["start"]["dateTime"]
+    assert start.startswith("2026-12-12T09:30:00") and len(start) > 19
+    assert body["end"]["dateTime"].startswith("2026-12-12T09:45:00")
+
+
+def test_create_all_day_event(fake_google):
+    from openjarvis.tools.google_live import CalendarCreateEventTool
+
+    calls, responses = fake_google
+    responses["_gcal_api_event_insert"] = lambda cal, body: {"id": "n", **body}
+
+    result = CalendarCreateEventTool().execute(summary="Trip", start="2026-12-20")
+
+    assert result.success, result.content
+    body = calls[0][1][1]
+    assert body["start"] == {"date": "2026-12-20"}
+    assert body["end"] == {"date": "2026-12-21"}
+
+
+def test_create_rejects_bad_input(fake_google):
+    from openjarvis.tools.google_live import CalendarCreateEventTool
+
+    tool = CalendarCreateEventTool()
+    assert not tool.execute(summary="", start="2026-12-20").success
+    assert not tool.execute(summary="X", start="next tuesday").success
+    assert not tool.execute(
+        summary="X", start="2026-12-20T10:00", end="2026-12-20T09:00"
+    ).success
+
+
+def test_update_patches_only_given_fields(fake_google):
+    from openjarvis.tools.google_live import CalendarUpdateEventTool
+
+    calls, responses = fake_google
+    responses["_gcal_api_event_get"] = {
+        "id": "e1",
+        "summary": "Dentist",
+        "start": {"dateTime": "2026-12-12T15:00:00+02:00"},
+        "end": {"dateTime": "2026-12-12T15:30:00+02:00"},
+    }
+    responses["_gcal_api_event_patch"] = lambda cal, eid, body: {
+        "id": eid,
+        "summary": "Dentist",
+        **body,
+    }
+
+    result = CalendarUpdateEventTool().execute(
+        event_id="e1", start="2026-12-12T17:00:00+02:00"
+    )
+
+    assert result.success, result.content
+    name, (cal, eid, body), _ = calls[-1]
+    assert name == "_gcal_api_event_patch" and (cal, eid) == ("primary", "e1")
+    # Moving the start keeps the event's 30-minute length.
+    assert body == {
+        "start": {"dateTime": "2026-12-12T17:00:00+02:00"},
+        "end": {"dateTime": "2026-12-12T17:30:00+02:00"},
+    }
+
+
+def test_update_needs_a_change(fake_google):
+    from openjarvis.tools.google_live import CalendarUpdateEventTool
+
+    assert not CalendarUpdateEventTool().execute(event_id="e1").success
+
+
+def test_delete_requires_confirmation_and_calls_api(fake_google):
+    from openjarvis.tools.google_live import CalendarDeleteEventTool
+
+    calls, responses = fake_google
+    responses["_gcal_api_event_delete"] = {}
+
+    assert CalendarDeleteEventTool().spec.requires_confirmation
+    result = CalendarDeleteEventTool().execute(event_id="e1", calendar_id="w@g")
+
+    assert result.success
+    assert calls == [("_gcal_api_event_delete", ("w@g", "e1"), {})]
+
+
+def test_create_and_update_do_not_ask():
+    from openjarvis.tools.google_live import (
+        CalendarCreateEventTool,
+        CalendarUpdateEventTool,
+    )
+
+    assert not CalendarCreateEventTool().spec.requires_confirmation
+    assert not CalendarUpdateEventTool().spec.requires_confirmation
