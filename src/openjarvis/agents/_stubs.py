@@ -230,8 +230,19 @@ class BaseAgent(ABC):
             and any(m.role == Role.SYSTEM for m in context.conversation.messages)
         )
 
+        clock_note = ""
         if self._prompt_builder is not None:
-            effective_system_prompt = self._prompt_builder.build()
+            # The local time goes on the latest user message, not the system
+            # prompt: a system prompt that changes every minute makes local
+            # servers re-read ~1k tokens of cached prompt on most requests.
+            try:
+                effective_system_prompt = self._prompt_builder.build(clock=False)
+                note = self._prompt_builder.current_time_note()
+                clock_note = note if isinstance(note, str) else ""
+            except (TypeError, AttributeError):
+                # Builders without the clock split keep the time in the
+                # system prompt, as before.
+                effective_system_prompt = self._prompt_builder.build()
         elif system_prompt:
             effective_system_prompt = system_prompt
         elif _context_has_system:
@@ -271,7 +282,8 @@ class BaseAgent(ABC):
             )
         if context_messages:
             messages.extend(context_messages)
-        messages.append(Message(role=Role.USER, content=input))
+        content = f"{input}\n\n{clock_note}" if clock_note else input
+        messages.append(Message(role=Role.USER, content=content))
         return messages
 
     def _generate(self, messages: list[Message], **extra_kwargs: Any) -> dict:

@@ -116,3 +116,68 @@ def test_dst_and_fractional_offsets(zone, now, offset, local):
     section = current_time_section(zone, now=now)
     assert offset in section
     assert local in section
+
+
+# --- clock out of the system prompt (prompt-cache friendly) -------------------
+
+
+def test_section_without_clock_keeps_zone_and_rules() -> None:
+    section = current_time_section("Africa/Cairo", now=NOW, clock=False)
+    assert "Africa/Cairo (UTC+02:00)" in section
+    assert "Unless the user asks otherwise" in section
+    assert "10:54" not in section
+
+
+def test_clock_note_has_local_time_and_zone() -> None:
+    from openjarvis.prompt.time_context import current_time_note
+
+    note = current_time_note("Africa/Cairo", now=NOW)
+    assert "2026-11-06 10:54" in note
+    assert "Friday" in note
+
+
+def test_builder_without_clock_is_stable_across_minutes(monkeypatch) -> None:
+    import openjarvis.prompt.time_context as tc
+
+    builder = SystemPromptBuilder(
+        "You are Jarvis.", system_prompt_config=SystemPromptConfig()
+    )
+    monkeypatch.setattr(tc, "_now", lambda zone: NOW)
+    first = builder.build(clock=False)
+    monkeypatch.setattr(tc, "_now", lambda zone: NOW.replace(minute=59))
+    assert builder.build(clock=False) == first
+    assert "## Current Time" in first
+
+
+def test_agent_puts_clock_on_latest_user_message() -> None:
+    from unittest.mock import MagicMock
+
+    from openjarvis.agents.orchestrator import OrchestratorAgent
+    from openjarvis.core.types import Role
+
+    builder = SystemPromptBuilder(
+        "You are Jarvis.", system_prompt_config=SystemPromptConfig()
+    )
+    agent = OrchestratorAgent(
+        MagicMock(), "m", prompt_builder=builder, temperature=0.7, max_tokens=64
+    )
+    messages = agent._build_messages("What time is it?")
+    system, user = messages[0], messages[-1]
+    assert system.role == Role.SYSTEM and user.role == Role.USER
+    assert "## Current Time" in system.content
+    assert "current local time is" not in system.content
+    assert user.content.startswith("What time is it?")
+    assert "Current local time:" in user.content
+
+
+def test_agent_without_time_leaves_user_message_alone() -> None:
+    from unittest.mock import MagicMock
+
+    from openjarvis.agents.orchestrator import OrchestratorAgent
+
+    cfg = SystemPromptConfig(include_current_time=False)
+    builder = SystemPromptBuilder("You are Jarvis.", system_prompt_config=cfg)
+    agent = OrchestratorAgent(
+        MagicMock(), "m", prompt_builder=builder, temperature=0.7, max_tokens=64
+    )
+    assert agent._build_messages("hi")[-1].content == "hi"
