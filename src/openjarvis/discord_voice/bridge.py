@@ -52,6 +52,11 @@ _CONFIRM_ANSWER_SECONDS = 30
 _SEGMENT_POLL_SECONDS = 0.1
 
 
+def call_engine_options(dv: Any) -> dict[str, Any]:
+    """Engine options for agents answering on a call: the thinking switch."""
+    return {"chat_template_kwargs": {"enable_thinking": bool(dv.thinking)}}
+
+
 def _snowflake(value: str, name: str) -> int:
     try:
         return int(str(value).strip())
@@ -476,6 +481,12 @@ class DiscordVoiceBridge:
                 system_prompt_config=self.config.system_prompt,
             )
         agent = agent_cls(system.engine, system.model, **kwargs)
+        # Calls answer without the model's thinking pass unless the config
+        # asks for it (``[discord_voice] thinking``).
+        agent._engine_options = {
+            **getattr(agent, "_engine_options", {}),
+            **call_engine_options(self.dv),
+        }
         wire_agent_security(
             agent,
             bus=system.bus,

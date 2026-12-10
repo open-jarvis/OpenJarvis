@@ -1692,6 +1692,10 @@ class DiscordVoiceConfig:
     # After each reply (or "Jarvis" alone), speech starting within this many
     # seconds needs no wake word, for back-and-forth talk; 0 turns it off.
     follow_up_seconds: float = 10.0
+    # Qwen-style "thinking" (reasoning before the answer) on calls. Off by
+    # default so spoken replies start quickly; chat on the PC keeps the
+    # model's default (thinking on).
+    thinking: bool = False
 
 
 @dataclass(slots=True)

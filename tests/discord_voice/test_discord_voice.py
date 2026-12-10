@@ -411,3 +411,45 @@ def test_reply_opens_follow_up_window(monkeypatch):
     assert said == ["Sunny"] and not call.busy
     now = mod.time.monotonic()
     assert call.conversation.decide("and tomorrow?", now).kind == COMMAND
+
+
+# --- thinking on calls -----------------------------------------------------------
+
+
+def test_calls_turn_thinking_off_by_default():
+    from openjarvis.core.config import DiscordVoiceConfig
+    from openjarvis.discord_voice.bridge import call_engine_options
+
+    assert DiscordVoiceConfig().thinking is False
+    assert call_engine_options(DiscordVoiceConfig()) == {
+        "chat_template_kwargs": {"enable_thinking": False}
+    }
+
+
+def test_call_thinking_can_be_turned_back_on():
+    from openjarvis.core.config import DiscordVoiceConfig
+    from openjarvis.discord_voice.bridge import call_engine_options
+
+    options = call_engine_options(DiscordVoiceConfig(thinking=True))
+    assert options == {"chat_template_kwargs": {"enable_thinking": True}}
+
+
+def test_agent_forwards_thinking_switch_to_engine():
+    from unittest.mock import MagicMock
+
+    from openjarvis.agents._stubs import BaseAgent
+    from openjarvis.core.types import Message, Role
+
+    class _Agent(BaseAgent):
+        agent_id = "t"
+
+        def run(self, input, context=None, **kwargs):  # pragma: no cover
+            raise NotImplementedError
+
+    engine = MagicMock()
+    engine.generate.return_value = {"content": "ok", "usage": {}}
+    agent = _Agent(engine, "qwen3.5:9b")
+    agent._engine_options = {"chat_template_kwargs": {"enable_thinking": False}}
+    agent._generate([Message(role=Role.USER, content="hi")])
+    sent = engine.generate.call_args.kwargs
+    assert sent["chat_template_kwargs"] == {"enable_thinking": False}
