@@ -212,7 +212,8 @@ def chat(
 
     register_builtin_models()
 
-    resolved = get_engine(config, engine_key)
+    # Give a local engine that is still loading its model a moment.
+    resolved = get_engine(config, engine_key, wait=30.0)
     if resolved is None:
         console.print("[red]No inference engine available.[/red]")
         sys.exit(1)

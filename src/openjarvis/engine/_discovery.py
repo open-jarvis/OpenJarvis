@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Tuple
 
@@ -177,6 +178,7 @@ def get_engine(
     config: JarvisConfig,
     engine_key: str | None = None,
     model: str | None = None,
+    wait: float = 0.0,
 ) -> Tuple[str, InferenceEngine] | None:
     """Get a specific engine by key, or the default with a named fallback.
 
@@ -192,11 +194,31 @@ def get_engine(
     engine" message (see #532). When *model* is ``None`` selection stays
     model-agnostic (unchanged behaviour).
 
+    When *wait* is positive and the target engine (the explicit key, or the
+    configured default) is local, its health is polled for up to *wait*
+    seconds before giving up or falling back. A local server that is still
+    loading its model at boot (llama-server answers 503 until then) would
+    otherwise lose the race and be replaced by a cloud engine and a model the
+    user never chose.
+
     Returns ``(key, engine_instance)`` or ``None`` if no engine is available.
     """
 
     def _usable(engine: InferenceEngine) -> bool:
         return engine.health() and (model is None or engine.can_serve(model))
+
+    def _usable_waiting(key: str, engine: InferenceEngine) -> bool:
+        if _usable(engine):
+            return True
+        if wait <= 0 or getattr(engine, "is_cloud", False):
+            return False
+        logger.info("Waiting up to %.0fs for engine %r to come up", wait, key)
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            time.sleep(1.0)
+            if _usable(engine):
+                return True
+        return False
 
     if engine_key:
         if not EngineRegistry.contains(engine_key):
@@ -204,7 +226,7 @@ def get_engine(
             return None
         try:
             engine = _make_engine(engine_key, config)
-            if _usable(engine):
+            if _usable_waiting(engine_key, engine):
                 return (engine_key, engine)
         except Exception as exc:
             logger.debug("Engine %r health check failed: %s", engine_key, exc)
@@ -223,7 +245,7 @@ def get_engine(
         try:
             engine = _make_engine(default_key, config)
             default_is_cloud = bool(getattr(engine, "is_cloud", default_is_cloud))
-            if _usable(engine):
+            if _usable_waiting(default_key, engine):
                 return (default_key, engine)
         except Exception as exc:
             logger.debug("Engine %r health check failed: %s", default_key, exc)

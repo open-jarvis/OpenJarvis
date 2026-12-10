@@ -268,7 +268,9 @@ def serve(
     selection_model = (
         model_name or config.server.model or config.intelligence.default_model or None
     )
-    resolved = get_engine(config, engine_key, model=selection_model)
+    # Wait for a local engine that is still starting (e.g. llama-server
+    # loading its GGUF at boot) instead of falling back to the cloud.
+    resolved = get_engine(config, engine_key, model=selection_model, wait=120.0)
     if resolved is None:
         console.print(
             "[red bold]No inference engine available.[/red bold]\n\n"

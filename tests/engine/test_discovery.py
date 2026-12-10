@@ -170,6 +170,40 @@ class TestGetEngine:
         assert result is not None
         assert result[0] == "good"
 
+    def test_waits_for_local_default_still_loading(self) -> None:
+        """A local default that comes up within *wait* beats a cloud fallback.
+
+        At boot llama-server answers 503 until its model has loaded; serve
+        used to fall back to a cloud engine and an unrelated model.
+        """
+        _reg("loading-local", "loading-local")
+        _reg("up-cloud", "up-cloud")
+
+        class _Loading(_FakeEngine):
+            def __init__(self, **kw) -> None:  # noqa: ANN003
+                super().__init__(**kw)
+                self.calls = 0
+
+            def health(self) -> bool:
+                self.calls += 1
+                return self.calls >= 3
+
+        class _Cloud(_FakeEngine):
+            is_cloud = True
+
+        cfg = JarvisConfig()
+        cfg.engine.default = "loading-local"
+
+        def _make(k, c):  # noqa: ANN001
+            return _Loading() if k == "loading-local" else _Cloud(healthy=True)
+
+        with (
+            mock.patch("openjarvis.engine._discovery._make_engine", side_effect=_make),
+            mock.patch("openjarvis.engine._discovery.time.sleep"),
+        ):
+            assert get_engine(cfg)[0] == "up-cloud"  # no wait: old behaviour
+            assert get_engine(cfg, wait=30.0)[0] == "loading-local"
+
     def test_explicit_unavailable_key_does_not_substitute(self, caplog) -> None:
         _reg("requested", "requested")
         _reg("running", "running")
