@@ -1628,6 +1628,17 @@ class SpeechConfig:
     language: str = ""  # Empty = auto-detect
     device: str = "auto"  # "auto", "cpu", "cuda"
     compute_type: str = "float16"  # "float16", "int8", "float32"
+    # Skip silence/noise before decoding (Silero VAD); cuts hallucinated words.
+    vad_filter: bool = True
+    # Comma-separated words always hinted to Whisper, e.g. names it mishears:
+    # "Jarvis, OpenJarvis, Discord". The wake word is added on its own.
+    hotwords: str = ""
+    # CPU threads for Whisper; 0 = CTranslate2's default of 4.
+    cpu_threads: int = 0
+    # Encode only the speech instead of Whisper's fixed 30 s window: 5-10x
+    # faster for short commands. Doubtful output retries the normal way.
+    # Needs ``language`` set.
+    short_window: bool = True
     # Text-to-speech. ``voice_id`` is interpreted by ``tts_backend`` only --
     # voice IDs are not portable between backends, so if voice output falls
     # back to a different backend that backend's own default voice is used.
