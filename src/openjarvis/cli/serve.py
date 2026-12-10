@@ -497,6 +497,11 @@ def serve(
                 # connections don't close mid-request (#461).
                 if mcp_clients:
                     agent._mcp_clients = mcp_clients
+                # Prime the engine's prompt cache so the first chat after a
+                # restart doesn't pay to read the tool schemas.
+                from openjarvis.agents.warmup import warm_up_in_background
+
+                warm_up_in_background(agent)
         except Exception as exc:
             import traceback
 

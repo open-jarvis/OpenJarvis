@@ -345,6 +345,43 @@ class BaseAgent(ABC):
             metadata=md,
         )
 
+    def warm_up(self) -> bool:
+        """Prime the engine's prompt cache with this agent's fixed prefix.
+
+        Sends the system prompt and tool schemas a real run would send and
+        asks for a single token, so the first real question only has to
+        process its own words. Local servers (llama.cpp) otherwise spend
+        several seconds reading ~5k tokens of tool schemas on a cold start.
+        Never raises; returns whether the engine answered. Cloud models are
+        skipped: there the request would cost money and caching is the
+        provider's business.
+        """
+        try:
+            from openjarvis.server.cloud_router import is_cloud_model
+
+            if is_cloud_model(self._model):
+                return True
+            messages = self._build_messages(
+                "Hello",
+                None,
+                system_prompt=getattr(self, "_system_prompt", None),
+            )
+            kwargs: Dict[str, Any] = {}
+            executor = getattr(self, "_executor", None)
+            if executor is not None and getattr(self, "_tools", None):
+                kwargs["tools"] = executor.get_openai_tools()
+            self._engine.generate(
+                messages,
+                model=self._model,
+                temperature=self._temperature,
+                max_tokens=1,
+                **kwargs,
+            )
+            return True
+        except Exception as exc:
+            logger.info("Prompt-cache warm-up skipped: %s", exc)
+            return False
+
     def _generate_with_room(self, messages: list[Message], **extra_kwargs: Any) -> dict:
         """``_generate``, retried once with a bigger budget if thinking ran out.
 

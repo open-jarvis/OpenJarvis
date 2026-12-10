@@ -186,6 +186,7 @@ class DiscordVoiceBridge:
         self.voice.warm_up()
         if self._system is None:
             self._system = await asyncio.to_thread(self._build_system)
+            await asyncio.to_thread(self._warm_prompt_cache)
         if self._calendar_task is None and self.dv.call_minutes_before > 0:
             self._calendar_task = asyncio.create_task(self._calendar_loop())
         if self._test_call:
@@ -466,7 +467,17 @@ class DiscordVoiceBridge:
         attach_activity_recorder(system.bus, "discord")
         return system
 
-    def _make_agent(self, call: _Call) -> Any:
+    def _warm_prompt_cache(self) -> None:
+        """Prime llama-server with a call agent's prompt so the first spoken
+        question doesn't wait for ~5k tokens of tool schemas to be read."""
+        from openjarvis.agents.warmup import warm_up_in_background
+
+        try:
+            warm_up_in_background(self._make_agent(None))
+        except Exception as exc:
+            logger.info("Prompt-cache warm-up skipped: %s", exc)
+
+    def _make_agent(self, call: Optional[_Call]) -> Any:
         import inspect
 
         import openjarvis.agents  # noqa: F401 - registers agents

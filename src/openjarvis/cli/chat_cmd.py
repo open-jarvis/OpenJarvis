@@ -380,6 +380,11 @@ def chat(
                     # Agents like NativeReActAgent do not accept engine_options
                     # in __init__; session opts live on BaseAgent._engine_options.
                     setattr(agent, "_engine_options", dict(engine_kwargs))
+                if agent is not None:
+                    # Prime the engine's prompt cache while the user types.
+                    from openjarvis.agents.warmup import warm_up_in_background
+
+                    warm_up_in_background(agent)
         except Exception as exc:
             console.print(
                 f"[yellow]Agent '{_safe_rich_label(agent_key)}' failed: "
