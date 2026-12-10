@@ -1040,3 +1040,59 @@ class TestOrchestratorLoopGuardPerRun:
             result = agent.run("What is 2+2?")
             assert result.tool_results[0].success is True
             assert result.tool_results[0].content == "4"
+
+
+# ---------------------------------------------------------------------------
+# Thinking that runs out of tokens
+# ---------------------------------------------------------------------------
+
+
+class TestOrchestratorTruncatedThinking:
+    def test_empty_truncated_reply_retries_with_more_room_and_tools(self):
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.generate.side_effect = [
+            {"content": "", "usage": {}, "finish_reason": "length"},
+            {"content": "391", "usage": {}, "finish_reason": "stop"},
+        ]
+        agent = OrchestratorAgent(
+            engine,
+            "m",
+            tools=[_CalculatorStub()],
+            temperature=0.7,
+            max_tokens=1024,
+        )
+        result = agent.run("17*23?")
+        assert result.content == "391"
+        assert engine.generate.call_count == 2
+        retry = engine.generate.call_args_list[1].kwargs
+        assert retry["max_tokens"] == 2048
+        assert retry["tools"]
+        # The empty reply is not fed back as a "continue" turn.
+        sent = engine.generate.call_args_list[1].args[0]
+        assert not any(m.content == "Continue from where you left off." for m in sent)
+
+    def test_truncated_retry_happens_once(self):
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.generate.return_value = {
+            "content": "",
+            "usage": {},
+            "finish_reason": "length",
+        }
+        agent = OrchestratorAgent(
+            engine, "m", tools=[_CalculatorStub()], temperature=0.7, max_tokens=1024
+        )
+        agent.run("hard question")
+        assert engine.generate.call_count == 2
+
+    def test_retry_budget_is_capped(self):
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.generate.side_effect = [
+            {"content": "", "usage": {}, "finish_reason": "length"},
+            {"content": "ok", "usage": {}, "finish_reason": "stop"},
+        ]
+        agent = OrchestratorAgent(engine, "m", temperature=0.7, max_tokens=6000)
+        agent.run("q")
+        assert engine.generate.call_args_list[1].kwargs["max_tokens"] == 8192

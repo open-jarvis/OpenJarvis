@@ -8,6 +8,7 @@ base for agents that accept tools.
 
 from __future__ import annotations
 
+import logging
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -18,7 +19,11 @@ from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
 
+logger = logging.getLogger(__name__)
+
 _ALLOWED_ENGINE_OPTION_KEYS = frozenset({"num_ctx", "num_gpu"})
+# Largest budget a truncated-thinking retry may ask for.
+_RETRY_MAX_TOKENS_CEILING = 8192
 
 
 @dataclass(slots=True)
@@ -294,11 +299,14 @@ class BaseAgent(ABC):
             if key in _ALLOWED_ENGINE_OPTION_KEYS
         }
         gen_kwargs.update(extra_kwargs)
+        # Callers may raise the budget for one request (see
+        # ``_generate_with_room``); otherwise the agent's own cap applies.
+        max_tokens = gen_kwargs.pop("max_tokens", self._max_tokens)
         result = self._engine.generate(
             messages,
             model=self._model,
             temperature=self._temperature,
-            max_tokens=self._max_tokens,
+            max_tokens=max_tokens,
             **gen_kwargs,
         )
 
@@ -337,6 +345,29 @@ class BaseAgent(ABC):
             metadata=md,
         )
 
+    def _generate_with_room(self, messages: list[Message], **extra_kwargs: Any) -> dict:
+        """``_generate``, retried once with a bigger budget if thinking ran out.
+
+        Reasoning models (Qwen3.5 with thinking on) can spend the whole
+        ``max_tokens`` budget thinking and return no visible content and no
+        tool call. Asking them to "continue" does not help: the reasoning is
+        not carried over, so they start thinking again and hit the cap again.
+        Retrying the same request (same tools) with twice the room, up to
+        ``_RETRY_MAX_TOKENS_CEILING``, lets the thought finish.
+        """
+        result = self._generate(messages, **extra_kwargs)
+        if (
+            result.get("finish_reason") == "length"
+            and not (result.get("content") or "").strip()
+            and not result.get("tool_calls")
+        ):
+            room = min(self._max_tokens * 2, _RETRY_MAX_TOKENS_CEILING)
+            logger.info(
+                "Reply ran out of tokens while thinking; retrying with %d", room
+            )
+            result = self._generate(messages, **{**extra_kwargs, "max_tokens": room})
+        return result
+
     def _check_continuation(
         self,
         result: dict,
@@ -353,7 +384,9 @@ class BaseAgent(ABC):
         finish_reason = result.get("finish_reason", "")
 
         for _ in range(max_continuations):
-            if finish_reason != "length":
+            # Nothing visible to continue from: the budget went to thinking,
+            # which a "continue" turn would only restart.
+            if finish_reason != "length" or not content.strip():
                 break
             # Append what we have so far and ask the model to continue
             from openjarvis.core.types import Message, Role
