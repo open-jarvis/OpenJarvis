@@ -136,8 +136,8 @@ def test_recording_is_denoised(monkeypatch) -> None:
         record_until_silence(noise=AmbientNoise(), silence_seconds=0.5)
     )
 
-    # The leading fan-only stretch gets much quieter once denoised.
-    lead = 10 * CHUNK * 2
+    # The fan-only lead-in kept before speech gets much quieter once denoised.
+    lead = 5 * CHUNK * 2
     assert _rms(clean[:lead]) < _rms(raw[:lead]) * 0.3
 
 
@@ -187,3 +187,54 @@ def test_barge_in_ignores_fan_noise_but_hears_the_user() -> None:
         monitor.feed(_pcm(_voice() + _fan(level=1000)))
     assert monitor.triggered.is_set()
     assert noise.floor == floor_before  # playback never teaches the floor
+
+
+def _seconds(n: float) -> int:
+    return int(n * RATE / CHUNK)
+
+
+def test_speech_that_starts_late_is_not_cut_off(monkeypatch) -> None:
+    # Hands-free waits for speech as long as it takes, then records the
+    # whole sentence: neither the wait nor a 5 s cap may cut it short.
+    wait, talk = _seconds(4), _seconds(7)
+    chunks = (
+        [_pcm(_fan()) for _ in range(wait)]
+        + [_pcm(_voice() + _fan()) for _ in range(talk)]
+        + [_pcm(_fan()) for _ in range(200)]
+    )
+    stream = _Stream(chunks)
+    _install(monkeypatch, stream)
+
+    audio = record_until_silence(
+        require_speech=True,
+        noise=AmbientNoise(),
+        silence_seconds=0.5,
+        startup_silence_seconds=None,
+        denoise=False,
+    )
+
+    assert stream.reads == wait + talk + _seconds(0.5)
+    samples = len(_wav_samples(audio)) // 2
+    # The whole sentence plus at most a short lead-in, not the 4 s wait.
+    assert talk * CHUNK <= samples <= (talk + _seconds(0.5) + _seconds(0.6)) * CHUNK
+
+
+def test_long_speech_does_not_raise_the_noise_floor(monkeypatch) -> None:
+    # Talking for longer than the floor's 3 s memory must not make the
+    # talking itself look like background noise.
+    talk = _seconds(6)
+    chunks = (
+        [_pcm(_fan()) for _ in range(10)]
+        + [_pcm(_voice() + _fan()) for _ in range(talk)]
+        + [_pcm(_fan()) for _ in range(200)]
+    )
+    stream = _Stream(chunks)
+    _install(monkeypatch, stream)
+    noise = AmbientNoise()
+
+    record_until_silence(
+        require_speech=True, noise=noise, silence_seconds=0.5, denoise=False
+    )
+
+    assert stream.reads == 10 + talk + _seconds(0.5)
+    assert noise.floor < 1000

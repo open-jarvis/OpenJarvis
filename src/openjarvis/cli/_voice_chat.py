@@ -327,9 +327,16 @@ def is_affirmative(reply: str) -> bool:
 
 
 def _transcribe_utterance(
-    console: Any, session: VoiceSession, *, hotwords: Optional[str] = None
+    console: Any,
+    session: VoiceSession,
+    *,
+    hotwords: Optional[str] = None,
+    wait_forever: bool = False,
 ) -> Optional[str] | object:
     """Record one utterance and transcribe it.
+
+    With ``wait_forever`` the microphone stays open until speech starts, so
+    nothing is lost while it would otherwise be closed and reopened.
 
     Returns the text, ``None`` when nothing usable was heard, or ``VOICE_EXIT``
     on Ctrl-C. Silence is never sent to the STT model.
@@ -345,8 +352,11 @@ def _transcribe_utterance(
         )
         return VOICE_EXIT
     try:
+        extra: dict[str, Any] = (
+            {"startup_silence_seconds": None} if wait_forever else {}
+        )
         audio_bytes = record_until_silence(
-            require_speech=True, noise=session.noise_filter()
+            require_speech=True, noise=session.noise_filter(), **extra
         )
     except KeyboardInterrupt:
         return VOICE_EXIT
@@ -396,7 +406,9 @@ def listen_hands_free(
         "[/dim cyan]"
     )
     while True:
-        text = _transcribe_utterance(console, session, hotwords=wake_word)
+        text = _transcribe_utterance(
+            console, session, hotwords=wake_word, wait_forever=True
+        )
         if text is VOICE_EXIT:
             return VOICE_EXIT
         if not isinstance(text, str):

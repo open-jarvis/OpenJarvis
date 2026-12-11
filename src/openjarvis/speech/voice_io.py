@@ -18,7 +18,8 @@ _CHUNK = 1024
 _SILENCE_THRESHOLD = 500  # RMS below this → silence
 _SILENCE_SECONDS = 1.5  # seconds of silence before auto-stop
 _STARTUP_SILENCE_SECONDS = 5.0  # give up early if speech never begins
-_MAX_RECORD_SECONDS = 5  # hard cap: the command is sent after at most 5 s
+_MAX_RECORD_SECONDS = 30  # safety ceiling, counted from when speech starts
+_PREROLL_SECONDS = 0.5  # audio kept from just before speech starts
 _NOISE_MARGIN = 2.5  # speech must be this many times louder than the noise floor
 
 
@@ -178,7 +179,7 @@ def record_until_silence(
     sample_rate: int = _SAMPLE_RATE,
     silence_threshold: int = _SILENCE_THRESHOLD,
     silence_seconds: float = _SILENCE_SECONDS,
-    startup_silence_seconds: float = _STARTUP_SILENCE_SECONDS,
+    startup_silence_seconds: Optional[float] = _STARTUP_SILENCE_SECONDS,
     max_seconds: float = _MAX_RECORD_SECONDS,
     require_speech: bool = False,
     noise: Optional[AmbientNoise] = None,
@@ -194,7 +195,13 @@ def record_until_silence(
     background noise is learned while recording: "silence" then means "no
     louder than the noise", so a whirring PC neither starts a recording nor
     keeps one from ending, and with ``denoise`` the noise is subtracted from
-    the audio before it is returned.
+    the audio before it is returned. The noise is only learned before speech
+    starts, so a long sentence never comes to look like background noise.
+
+    ``startup_silence_seconds`` is how long to wait for speech to begin
+    (``None``: wait as long as it takes). ``max_seconds`` counts from when
+    speech begins; the recording keeps the last ``_PREROLL_SECONDS`` before
+    it so the first word is not clipped.
     Raises RuntimeError if sounddevice is not installed.
     """
     try:
@@ -207,11 +214,18 @@ def record_until_silence(
 
     chunks_per_second = sample_rate / _CHUNK
     silence_chunks = int(silence_seconds * chunks_per_second)
-    startup_silence_chunks = max(1, int(startup_silence_seconds * chunks_per_second))
-    max_chunks = int(max_seconds * chunks_per_second)
+    startup_silence_chunks = (
+        None
+        if startup_silence_seconds is None
+        else max(1, int(startup_silence_seconds * chunks_per_second))
+    )
+    max_chunks = max(1, int(max_seconds * chunks_per_second))
+    preroll_chunks = max(1, int(_PREROLL_SECONDS * chunks_per_second))
 
+    preroll: deque[bytes] = deque(maxlen=preroll_chunks)
     frames: list[bytes] = []
     silence_count = 0
+    waited = 0
     has_speech = False
 
     with sd.RawInputStream(
@@ -220,27 +234,42 @@ def record_until_silence(
         dtype="int16",
         blocksize=_CHUNK,
     ) as stream:
-        for _ in range(max_chunks):
+        while True:
             raw, _ = stream.read(_CHUNK)
             data = bytes(raw)
-            frames.append(data)
-
             amplitude = _rms(data)
-            threshold: float = silence_threshold
-            if noise is not None:
-                threshold = max(threshold, noise.observe(data, amplitude))
-            if amplitude > threshold:
-                has_speech = True
-                silence_count = 0
-            elif not has_speech and len(frames) >= startup_silence_chunks:
-                break
-            elif has_speech:
-                silence_count += 1
-                if silence_count >= silence_chunks:
-                    break
 
-    if require_speech and not has_speech:
-        return b""
+            if not has_speech:
+                threshold: float = silence_threshold
+                if noise is not None:
+                    threshold = max(threshold, noise.observe(data, amplitude))
+                preroll.append(data)
+                waited += 1
+                if amplitude > threshold:
+                    has_speech = True
+                    frames = list(preroll)
+                elif startup_silence_chunks is not None and (
+                    waited >= startup_silence_chunks
+                ):
+                    break
+                continue
+
+            # Speaking: compare against the floor learned before speech began.
+            frames.append(data)
+            threshold = silence_threshold
+            if noise is not None:
+                threshold = noise.threshold(threshold)
+            if amplitude > threshold:
+                silence_count = 0
+            else:
+                silence_count += 1
+            if silence_count >= silence_chunks or len(frames) >= max_chunks:
+                break
+
+    if not has_speech:
+        if require_speech:
+            return b""
+        frames = list(preroll)
     if noise is not None and denoise:
         frames = [noise.denoise(b"".join(frames))]
     return _frames_to_wav(frames, sample_rate)

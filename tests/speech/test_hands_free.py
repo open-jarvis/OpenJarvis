@@ -139,3 +139,22 @@ def test_confirm_by_voice(monkeypatch, texts, recordings, approved):
     assert confirm_by_voice(prompt, _Console(), session) is approved
     # The exact command is read out before approval.
     assert "ls" in spoken[0] and "{" not in spoken[0]
+
+
+def test_wake_word_listening_waits_for_speech_without_a_time_limit(monkeypatch):
+    session, _, _ = _session(monkeypatch, ["Jarvis.", "open the files app"])
+    seen: list[dict] = []
+    clips = [b"wav", b"wav"]
+
+    def record(**kwargs):
+        seen.append(kwargs)
+        return clips.pop(0)
+
+    monkeypatch.setattr("openjarvis.speech.voice_io.record_until_silence", record)
+
+    listen_hands_free(_Console(), session)
+
+    # Waiting for "Jarvis" never times out (no gap where the mic is closed);
+    # the command after "Yes?" still gives up if the user says nothing.
+    assert seen[0]["startup_silence_seconds"] is None
+    assert seen[1].get("startup_silence_seconds", 5.0) is not None
