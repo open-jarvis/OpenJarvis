@@ -136,6 +136,17 @@ class ElevenLabsTTSBackend(TTSBackend):
     def __init__(
         self, *, api_key: str = "", model: str = "", voice_id: str = ""
     ) -> None:
+        if (
+            not api_key
+            and not os.environ.get("ELEVENLABS_API_KEY")
+            and not os.environ.get("PYTEST_CURRENT_TEST")
+        ):
+            try:
+                from openjarvis.core.env import load_env_files
+
+                load_env_files()
+            except Exception:
+                pass
         self._api_key = _normalize_api_key(
             api_key or os.environ.get("ELEVENLABS_API_KEY", "")
         )
@@ -149,6 +160,7 @@ class ElevenLabsTTSBackend(TTSBackend):
         text: str,
         *,
         voice_id: str = "",
+        model: str = "",
         speed: float = 1.0,
         output_format: str = "mp3",
     ) -> TTSResult:
@@ -158,13 +170,14 @@ class ElevenLabsTTSBackend(TTSBackend):
         if _KOKORO_VOICE_RE.match(voice_id):
             voice_id = ""
         voice_id = voice_id or self._voice_id or _DEFAULT_VOICE_ID
+        active_model = model or self._model
         fmt = output_format if output_format in _OUTPUT_FORMATS else "mp3"
 
         audio = _elevenlabs_synthesize(
             self._api_key,
             text,
             voice_id=voice_id,
-            model=self._model,
+            model=active_model,
             output_format=fmt,
             speed=speed,
         )
@@ -176,7 +189,7 @@ class ElevenLabsTTSBackend(TTSBackend):
             format=fmt,
             voice_id=voice_id,
             sample_rate=_PCM_SAMPLE_RATE if fmt != "mp3" else 44100,
-            metadata={"backend": "elevenlabs", "model": self._model},
+            metadata={"backend": "elevenlabs", "model": active_model},
         )
 
     def available_voices(self) -> List[str]:

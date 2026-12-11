@@ -215,6 +215,12 @@ def main() -> None:
                     _stream.reconfigure(encoding="utf-8", errors="replace")
                 except (AttributeError, OSError):
                     pass
+    try:
+        from openjarvis.core.env import load_env_files
+
+        load_env_files()
+    except Exception:
+        pass
     cli()
 
 
