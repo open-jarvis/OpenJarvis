@@ -48,6 +48,23 @@ def _reg(key: str, eid: str) -> None:
     EngineRegistry.register_value(key, cls)
 
 
+def test_ollama_discovery_normalizes_env_and_explicit_hosts(monkeypatch):
+    from openjarvis.engine.ollama import OllamaEngine
+
+    EngineRegistry.register_value("ollama", OllamaEngine)
+    monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:21434")
+    config = JarvisConfig()
+    from_env = _make_engine("ollama", config)
+    config.engine.ollama.host = "127.0.0.1:31434/"
+    explicit = _make_engine("ollama", config)
+    try:
+        assert from_env._host == "http://127.0.0.1:21434"
+        assert explicit._host == "http://127.0.0.1:31434"
+    finally:
+        explicit.close()
+        from_env.close()
+
+
 class TestDiscoverEngines:
     def test_only_healthy_returned(self) -> None:
         _reg("healthy", "healthy")

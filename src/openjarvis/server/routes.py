@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import uuid
 import weakref
 from collections.abc import Iterator
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -32,6 +35,8 @@ from openjarvis.server.models import (
 )
 
 router = APIRouter()
+
+_transit_feed = None
 
 
 def _to_messages(chat_messages) -> list[Message]:
@@ -1516,6 +1521,387 @@ async def health(request: Request):
     if not healthy:
         raise HTTPException(status_code=503, detail="Engine unhealthy")
     return {"status": "ok"}
+
+
+def _get_transit_feed():
+    global _transit_feed
+    if _transit_feed is None:
+        from openjarvis.mcp.israel_transport import IsraelTransitFeed
+
+        _transit_feed = IsraelTransitFeed()
+    return _transit_feed
+
+
+def _extract_service_date(query: str) -> str:
+    match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", query)
+    if match:
+        try:
+            datetime.strptime(match.group(1), "%Y-%m-%d")
+            return match.group(1)
+        except ValueError:
+            pass
+    return datetime.now(ZoneInfo("Asia/Jerusalem")).strftime("%Y-%m-%d")
+
+
+def _extract_time_after(query: str) -> str:
+    match = re.search(r"\b(\d{1,2}:\d{2})(?::\d{2})?\b", query)
+    if match:
+        hour_minute = match.group(1)
+        hour, minute = (int(part) for part in hour_minute.split(":"))
+        return f"{hour:02d}:{minute:02d}:00"
+    return datetime.now(ZoneInfo("Asia/Jerusalem")).strftime("%H:%M:00")
+
+
+def _format_gtfs_clock(value: str | None) -> str:
+    if not value:
+        return "שעה לא ידועה"
+    seconds = 0
+    try:
+        parts = value.strip().split(":")
+        if len(parts) != 3:
+            return value
+        hours, minutes, seconds_part = (int(part) for part in parts)
+        seconds = hours * 3600 + minutes * 60 + seconds_part
+    except ValueError:
+        return value
+    if seconds >= 24 * 3600:
+        hours = (seconds // 3600) - 24
+        minutes = (seconds % 3600) // 60
+        return f"{hours:02d}:{minutes:02d} (למחרת)"
+    hours = seconds // 3600
+    minutes = (seconds % 3600) // 60
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def _extract_stop_name(query: str) -> str:
+    cleaned = re.sub(r"[0-9]+:\d{2}(?::\d{2})?", " ", query)
+    cleaned = re.sub(r"\d{4}-\d{2}-\d{2}", " ", cleaned)
+    cleaned = re.sub(r"[^\w\sא-ת''\"'-]", " ", cleaned)
+    noise = {
+        "מה",
+        "מתי",
+        "אילו",
+        "איזה",
+        "אוטובוס",
+        "אוטובוסים",
+        "הרכבת",
+        "רכבת",
+        "תחנת",
+        "תחנה",
+        "יציאות",
+        "יציאה",
+        "היציאות",
+        "נסיעה",
+        "נסיעות",
+        "תחבורה",
+        "היום",
+        "עכשיו",
+        "לוח",
+        "זמנים",
+        "מתוכננים",
+        "בשעה",
+        "אחרי",
+        "מ",
+        "ל",
+        "ב",
+        "את",
+        "של",
+        "יש",
+        "קווים",
+        "קו",
+        "לקו",
+        "הבא",
+        "האוטובוס",
+        "משרד",
+        "התחבורה",
+    }
+    words = []
+    for word in cleaned.split():
+        normalized = word.strip("'\"-").casefold()
+        if not normalized or normalized in noise:
+            continue
+        if normalized.startswith("מתל"):
+            normalized = normalized[1:]
+        elif normalized.startswith(("ב", "ל", "מ")) and len(normalized) > 3:
+            normalized = normalized[1:]
+        if normalized in noise:
+            continue
+        words.append(normalized)
+    return " ".join(words).strip()
+
+
+def _format_departures(answer: dict[str, Any]) -> str:
+    matched = answer.get("matched_stop") or {}
+    stop_name = matched.get("stop_name") or answer.get("stop_name") or "התחנה"
+    departures = answer.get("departures") or []
+    if not departures:
+        return (
+            f"לא נמצאו יציאות מתוכננות בתחנה {stop_name} "
+            f"לתאריך {answer.get('service_date') or 'היום'}."
+        )
+    lines = [
+        f"יציאות מתוכננות מתחנת {stop_name}"
+        f" ({answer.get('service_date') or 'תאריך היום'}):"
+    ]
+    for departure in departures[:5]:
+        route = departure.get("route_short_name")
+        time = departure.get("departure_time") or departure.get("arrival_time")
+        headsign = departure.get("trip_headsign")
+        parts = [f"{time}" if time else "שעה לא ידועה"]
+        if route:
+            parts.append(f"קו {route}")
+        if headsign:
+            parts.append(str(headsign))
+        lines.append("- " + " · ".join(parts))
+    lines.append("המידע הוא לוח זמנים GTFS רשמי מתוכנן, ולא תחזית זמן אמת.")
+    return "\n".join(lines)
+
+
+def _handle_transit_query(query: str) -> dict[str, Any]:
+    from openjarvis.mcp.israel_transport import FeedUnavailable
+
+    feed = _get_transit_feed()
+    service_date = _extract_service_date(query)
+    time_after = _extract_time_after(query)
+
+    requested_pair_lines = re.findall(r"(47|48|89)", query)
+    has_university = "אוניברסיטה" in query
+    has_afeka = "אפקה" in query or "אפקה" in query or "מכללת" in query
+    if has_university and has_afeka:
+        route_lines = list(dict.fromkeys(requested_pair_lines)) or ["47", "48", "89"]
+        pair_results = []
+        for line in route_lines:
+            outbound = feed.get_named_pair_departures(
+                route_short_name=line,
+                origin_stop_name="רכבת האוניברסיטה",
+                destination_stop_name="מכללת אפקה",
+                service_date=service_date,
+                time_after=time_after,
+                max_results=5,
+            )
+            reverse = feed.get_named_pair_departures(
+                route_short_name=line,
+                origin_stop_name="מכללת אפקה",
+                destination_stop_name="רכבת האוניברסיטה",
+                service_date=service_date,
+                time_after=time_after,
+                max_results=5,
+            )
+            pair_results.append(
+                {
+                    "line": line,
+                    "outbound": outbound,
+                    "reverse": reverse,
+                }
+            )
+        answer_lines = [
+            f"קוים 47,48,89 בין תחנת הרכבת האוניברסיטה למכללת אפקה "
+            f"לתאריך {service_date}:"
+        ]
+        found = False
+        for pair in pair_results:
+            line = pair["line"]
+            outbound = pair["outbound"].get("direct_trips") or []
+            reverse = pair["reverse"].get("direct_trips") or []
+            if outbound:
+                found = True
+                answer_lines.append(f"קו {line} לכיוון מכללת אפקה:")
+                for trip in outbound[:5]:
+                    origin_time = _format_gtfs_clock(trip["origin"]["departure_time"])
+                    destination_time = _format_gtfs_clock(trip["destination"]["arrival_time"])
+                    answer_lines.append(
+                        f"- {origin_time} -> {destination_time}"
+                    )
+            if reverse:
+                found = True
+                answer_lines.append(f"קו {line} לכיוון תחנת הרכבת האוניברסיטה:")
+                for trip in reverse[:5]:
+                    origin_time = _format_gtfs_clock(trip["origin"]["departure_time"])
+                    destination_time = _format_gtfs_clock(trip["destination"]["arrival_time"])
+                    answer_lines.append(
+                        f"- {origin_time} -> {destination_time}"
+                    )
+        if not found:
+            answer_lines = [
+                f"לא נמצאו יציאות מתוכננות ישירות בקווים המבוקשים "
+                f"בין תחנת הרכבת האוניברסיטה למכללת אפקה בתאריך {service_date} "
+                f"אחרי {time_after}."
+            ]
+        answer_lines.append(
+            "המידע הוא לוח זמנים GTFS רשמי מתוכנן, ולא תחזית זמן אמת."
+        )
+        return {
+            "mode": "static_gtfs",
+            "answer": "\n".join(answer_lines),
+            "data": pair_results,
+        }
+
+    route_match = re.search(
+        r"(?:קו|line)\s*([0-9]+[א-תA-Za-z]*)",
+        query,
+        flags=re.IGNORECASE,
+    )
+    agency_matches = {
+        "דן": "דן",
+        "אגד": "אגד",
+        "אפיקים": "אפיקים",
+        "קווים": "קווים",
+        "מטרופולין": "מטרופולין",
+        "נתיב אקספרס": "נתיב אקספרס",
+        "רכבת ישראל": "רכבת ישראל",
+    }
+    agency = next(
+        (
+            agency_name
+            for agency_name in agency_matches
+            if agency_name in query
+        ),
+        None,
+    )
+
+    try:
+        if route_match:
+            route_type = "2" if "רכבת" in query else "3"
+            routes = feed.search_routes(
+                query=route_match.group(1),
+                route_type=route_type,
+                max_results=50,
+            )
+            route_rows = routes.get("routes") or []
+            if not route_rows:
+                return {
+                    "mode": "static_gtfs",
+                    "answer": f"לא נמצא קו {route_match.group(1)} בפיד הרשמי.",
+                    "data": routes,
+                }
+            location_query = _extract_stop_name(query)
+            location_filtered = []
+            if location_query:
+                location_tokens = location_query.casefold().split()
+                for route in route_rows:
+                    route_text = " ".join(
+                        str(route.get(key) or "")
+                        for key in ("route_long_name", "route_desc", "agency_name")
+                    ).casefold()
+                    if all(token in route_text for token in location_tokens):
+                        location_filtered.append(route)
+            candidates = location_filtered or route_rows
+            candidate = candidates[0]
+            route_departures = feed.get_route_departures(
+                route_id=candidate["route_id"],
+                location_query=location_query or None,
+                service_date=service_date,
+                time_after=time_after,
+                max_results=5,
+            )
+            departures = route_departures.get("departures") or []
+            if departures:
+                lines = [
+                    f"יציאות מתוכננות לקו {candidate.get('route_short_name') or route_match.group(1)}"
+                    f"{(' באזור ' + location_query) if location_query else ''}"
+                    f" לתאריך {service_date}:"
+                ]
+                for departure in departures:
+                    stop_name = departure.get("stop_name") or "תחנה"
+                    time = departure.get("departure_time") or departure.get("arrival_time")
+                    headsign = departure.get("trip_headsign")
+                    parts = [time or "שעה לא ידועה", f"תחנה: {stop_name}"]
+                    if headsign:
+                        parts.append(str(headsign))
+                    lines.append("- " + " · ".join(parts))
+                lines.append(
+                    "המידע הוא לוח זמנים GTFS רשמי מתוכנן, ולא תחזית זמן אמת."
+                )
+                return {
+                    "mode": "static_gtfs",
+                    "answer": "\n".join(lines),
+                    "data": route_departures,
+                }
+            lines = [f"נמצאו קווים {route_match.group(1)} בפיד הרשמי:"]
+            for route in route_rows[:5]:
+                lines.append(
+                    "- "
+                    + " · ".join(
+                        value
+                        for value in (
+                            route.get("agency_name"),
+                            route.get("route_short_name"),
+                            route.get("route_long_name"),
+                        )
+                        if value
+                    )
+                )
+            lines.append("המידע הוא לוח זמנים מתוכנן, לא תחזית זמן אמת.")
+            return {
+                "mode": "static_gtfs",
+                "answer": "\n".join(lines),
+                "data": routes,
+            }
+
+        if agency:
+            route_type = "2" if agency == "רכבת ישראל" else "3"
+            routes = feed.search_routes(
+                query=agency,
+                route_type=route_type,
+                max_results=10,
+            )
+            route_rows = routes.get("routes") or []
+            if route_rows:
+                lines = [f"קווים של {agency} שנמצאו בפיד הרשמי:"]
+                for route in route_rows[:5]:
+                    lines.append(
+                        "- "
+                        + " · ".join(
+                            value
+                            for value in (
+                                route.get("route_short_name"),
+                                route.get("route_long_name"),
+                            )
+                            if value
+                        )
+                    )
+                lines.append("המידע הוא לוח זמנים מתוכנן, לא תחזית זמן אמת.")
+                return {
+                    "mode": "static_gtfs",
+                    "answer": "\n".join(lines),
+                    "data": routes,
+                }
+
+        stop_name = _extract_stop_name(query)
+        if not stop_name:
+            return {
+                "mode": "static_gtfs",
+                "answer": "לא צוינה תחנה ברורה מספיק לשאילתה.",
+                "data": {},
+            }
+
+        departures = feed.get_departures_by_name(
+            stop_name=stop_name,
+            service_date=service_date,
+            time_after=time_after,
+            max_results=5,
+        )
+        return {
+            "mode": "static_gtfs",
+            "answer": _format_departures(departures),
+            "data": departures,
+        }
+    except (FeedUnavailable, OSError, ValueError) as exc:
+        return {
+            "mode": "unavailable",
+            "answer": f"לא הצלחתי לקבל נתוני תחבורה כרגע: {exc}",
+            "data": {},
+        }
+
+
+@router.post("/v1/transit/query")
+async def transit_query(request: Request):
+    body = await request.json()
+    query = body.get("query", "")
+    if not isinstance(query, str) or not query.strip():
+        raise HTTPException(status_code=400, detail="'query' field is required")
+    result = await asyncio.to_thread(_handle_transit_query, query.strip())
+    return result
 
 
 # ---------------------------------------------------------------------------

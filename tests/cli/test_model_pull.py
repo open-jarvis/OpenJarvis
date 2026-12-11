@@ -7,6 +7,7 @@ from contextlib import closing
 from unittest import mock
 
 import httpx
+import pytest
 from click.testing import CliRunner
 from rich.console import Console
 
@@ -151,3 +152,56 @@ class TestPullCliMultiEngine:
 
         assert result.exit_code != 0
         assert "huggingface_hub" in result.output or "pip install" in result.output
+
+
+class TestSchemeLessOllamaHost:
+    """OLLAMA_HOST in Ollama's own form (no scheme) must work for pull paths.
+
+    Before the fix, httpx raised UnsupportedProtocol on these paths.
+    """
+
+    @staticmethod
+    def _capture_stream(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+        seen: dict[str, str] = {}
+
+        def fake_stream(method: str, url: str, **kwargs: object) -> closing:
+            seen["url"] = url
+            response = httpx.Response(
+                200,
+                request=httpx.Request(method, url),
+                content=b'{"status": "success"}\n',
+            )
+            return closing(response)
+
+        monkeypatch.setattr(httpx, "stream", fake_stream)
+        return seen
+
+    def test_pull_command_with_scheme_less_env_host(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path
+    ) -> None:
+        from openjarvis.cli.model import pull
+
+        monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+        monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
+        seen = self._capture_stream(monkeypatch)
+
+        result = CliRunner().invoke(pull, ["qwen3.5:2b", "--engine", "ollama"])
+
+        assert result.exit_code == 0, result.output
+        assert seen["url"] == "http://127.0.0.1:11434/api/pull"
+
+    def test_init_model_download_with_scheme_less_env_host(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import io
+
+        from rich.console import Console
+
+        from openjarvis.cli.init_cmd import _do_download
+
+        monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
+        seen = self._capture_stream(monkeypatch)
+
+        _do_download("ollama", "qwen3.5:2b", None, Console(file=io.StringIO()))
+
+        assert seen["url"] == "http://127.0.0.1:11434/api/pull"

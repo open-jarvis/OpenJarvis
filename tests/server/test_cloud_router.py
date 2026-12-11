@@ -175,3 +175,24 @@ async def test_cloud_key_file_is_utf8_with_windows_default_encoding(
 
     assert keys["OPENAI_API_KEY"] == "fake-openai-key"
     assert keys["ANTHROPIC_API_KEY"] == "fake-anthropic-key"
+
+
+@pytest.mark.asyncio
+async def test_local_ollama_accepts_scheme_less_ollama_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """OLLAMA_HOST in Ollama's own form (no scheme) must still reach Ollama.
+
+    list_local_models() swallows every error, so before the fix this returned
+    an empty list with no sign of why.
+    """
+    import httpx
+    import respx
+
+    monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:11434")
+    assert cloud_router._ollama_host() == "http://127.0.0.1:11434"
+    with respx.mock:
+        respx.get("http://127.0.0.1:11434/api/tags").mock(
+            return_value=httpx.Response(200, json={"models": [{"name": "qwen3.5:9b"}]})
+        )
+        assert await cloud_router.list_local_models() == ["qwen3.5:9b"]
