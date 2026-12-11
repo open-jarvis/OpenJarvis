@@ -257,6 +257,8 @@ def instantiate_registered_tool(
         return tool_cls(channel=channel_backend)
     if name == "llm":
         return tool_cls(engine=engine, model=model)
+    if name == "photo_describe":
+        return tool_cls(engine=engine, model=model)
     from openjarvis.tools._paths import file_tool_kwargs
 
     return tool_cls(**file_tool_kwargs(name, app_config))

@@ -355,6 +355,10 @@ class QueryOrchestrator:
                     from openjarvis.tools.llm_tool import LLMTool
 
                     tools.append(LLMTool(s.engine, model=s.model))
+                elif name == "photo_describe" and ToolRegistry.contains(name):
+                    tools.append(
+                        ToolRegistry.create(name, engine=s.engine, model=s.model)
+                    )
                 elif name in {
                     "file_read",
                     "file_write",

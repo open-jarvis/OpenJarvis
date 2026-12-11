@@ -39,6 +39,7 @@ _BUILTIN_TOOL_MODULES = (
     "db_query",
     "pdf_tool",
     "image_tool",
+    "photo_tools",
     "audio_tool",
     "knowledge_tools",
     "text_to_speech",
