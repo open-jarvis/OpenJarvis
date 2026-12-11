@@ -447,3 +447,37 @@ def test_call_engine_adds_thinking_switch_to_requests():
     assert sent["chat_template_kwargs"] == {"enable_thinking": False}
     assert sent["tools"] == []
     assert engine.engine_id == "llamacpp"
+
+
+def test_voice_query_asks_for_tools_before_the_short_answer():
+    # With thinking off, a bare "answer in short sentences" note made the
+    # model reply "Let me check your calendar" and never call the tool.
+    from openjarvis.discord_voice.conversation import voice_query
+
+    query = voice_query("check my calendar for upcoming events")
+    assert query.endswith("check my calendar for upcoming events")
+    note = query.lower()
+    assert "call it now" in note
+    assert "never just say you will" in note
+    assert note.index("tool") < note.index("short spoken sentences")
+
+
+def test_serve_logging_keeps_the_bridge_info_lines():
+    # The CLI sets the "openjarvis" logger to WARNING; the service's call
+    # logs ("Heard", "Turn timing") must still reach the journal.
+    import logging
+
+    from openjarvis.cli.discord_cmd import _configure_logging
+
+    names = ("openjarvis", "openjarvis.discord_voice", "discord")
+    saved = {n: logging.getLogger(n).level for n in names}
+    try:
+        logging.getLogger("openjarvis").setLevel(logging.WARNING)
+        _configure_logging(debug=False)
+        assert logging.getLogger("openjarvis.discord_voice.bridge").isEnabledFor(
+            logging.INFO
+        )
+        assert not logging.getLogger("discord.gateway").isEnabledFor(logging.INFO)
+    finally:
+        for name, level in saved.items():
+            logging.getLogger(name).setLevel(level)

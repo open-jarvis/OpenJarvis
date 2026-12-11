@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import base64
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List
 
 from openjarvis.core.registry import ToolRegistry
@@ -145,12 +145,51 @@ def _describe_event(event: Dict[str, Any]) -> str:
     """An event as text, with the IDs calendar_update/delete_event need."""
     from openjarvis.connectors.gcalendar import _format_event
 
-    lines = [_format_event(event)]
+    when = _spoken_when(event)
+    lines = [
+        f"When: {when}" if when and line.startswith("When: ") else line
+        for line in _format_event(event).split("\n")
+    ]
     if event.get("id"):
         lines.append(f"Event ID: {event['id']}")
     if event.get("_calendar_id"):
         lines.append(f"Calendar: {event['_calendar_id']}")
     return "\n".join(lines)
+
+
+def _long_date(day: Any, *, year: bool = True) -> str:
+    text = f"{day:%A} {day.day} {day:%B}"
+    return f"{text} {day.year}" if year else text
+
+
+def _spoken_when(event: Dict[str, Any]) -> str:
+    """When an event happens, weekday included ("Monday 14 December 2026,
+    14:00–15:00"), so the model never has to work out the day itself."""
+    start = event.get("start", {})
+    end = event.get("end", {})
+    try:
+        if start.get("dateTime"):
+            begin = datetime.fromisoformat(start["dateTime"].replace("Z", "+00:00"))
+            text = f"{_long_date(begin)}, {begin:%H:%M}"
+            if end.get("dateTime"):
+                until = datetime.fromisoformat(end["dateTime"].replace("Z", "+00:00"))
+                if until.date() == begin.date():
+                    return f"{text}–{until:%H:%M}"
+                return f"{text} – {_long_date(until)}, {until:%H:%M}"
+            return text
+        if start.get("date"):
+            first = date.fromisoformat(start["date"])
+            # Google's all-day end date is exclusive.
+            last = date.fromisoformat(end["date"]) - timedelta(days=1)
+            if end.get("date") and last > first:
+                return (
+                    f"{_long_date(first, year=first.year != last.year)} – "
+                    f"{_long_date(last)} (all day)"
+                )
+            return f"{_long_date(first)} (all day)"
+    except (KeyError, ValueError):
+        pass
+    return ""
 
 
 def _event_start(event: Dict[str, Any]) -> str:
@@ -214,6 +253,41 @@ class CalendarSearchEventsTool(_CalendarTool):
         return self._result(events[:limit], f"No events matching {query!r}.")
 
 
+@ToolRegistry.register("calendar_list_events")
+class CalendarListEventsTool(_CalendarTool):
+    """Every event in a span of days: "upcoming", "this week", a date range."""
+
+    tool_id = "calendar_list_events"
+    _spec_name = "calendar_list_events"
+
+    def _run(
+        self, connector: Any, calendar_id: str, params: Dict[str, Any]
+    ) -> ToolResult:
+        start_date = str(params.get("start_date", "") or "").strip()
+        if start_date:
+            try:
+                start = datetime.combine(
+                    date.fromisoformat(start_date), datetime.min.time()
+                ).astimezone()
+            except ValueError:
+                return ToolResult(
+                    tool_name=self.tool_id,
+                    content="start_date must be a date as YYYY-MM-DD.",
+                    success=False,
+                )
+        else:
+            start = datetime.now().astimezone()
+        days = _clamp(params.get("days"), 7, 1, 60)
+        events = self._events(
+            connector,
+            calendar_id,
+            time_min=_rfc3339(start),
+            time_max=_rfc3339(start + timedelta(days=days)),
+            max_results=100,
+        )
+        return self._result(events, f"No events in those {days} days.")
+
+
 @ToolRegistry.register("calendar_next_meeting")
 class CalendarNextMeetingTool(_CalendarTool):
     """The next timed (not all-day) event, live from Google Calendar."""
@@ -250,8 +324,6 @@ _TIME_FORMAT_HINT = (
 
 def _parse_when(value: str) -> Any:
     """``date`` for YYYY-MM-DD, aware ``datetime`` otherwise (local if naive)."""
-    from datetime import date
-
     text = value.strip()
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         return date.fromisoformat(text)

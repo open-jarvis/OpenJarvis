@@ -536,8 +536,34 @@ class GCalendarConnector(BaseConnector):
     # ------------------------------------------------------------------
 
     def mcp_tools(self) -> List[ToolSpec]:
-        """Expose three MCP tool specs for real-time Google Calendar queries."""
+        """Expose four MCP tool specs for real-time Google Calendar queries."""
         return [
+            ToolSpec(
+                name="calendar_list_events",
+                description=(
+                    "List every Google Calendar event in a span of days, from "
+                    "all calendars. Use it for upcoming events, this week, "
+                    "next week, the weekend or any date range."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "start_date": {
+                            "type": "string",
+                            "description": (
+                                "First day, YYYY-MM-DD. Leave out to start now."
+                            ),
+                        },
+                        "days": {
+                            "type": "integer",
+                            "description": "How many days to cover (1-60).",
+                            "default": 7,
+                        },
+                    },
+                    "required": [],
+                },
+                category="productivity",
+            ),
             ToolSpec(
                 name="calendar_get_events_today",
                 description=(
@@ -564,7 +590,9 @@ class GCalendarConnector(BaseConnector):
                 name="calendar_search_events",
                 description=(
                     "Search Google Calendar events by keyword. "
-                    "Matches against event titles, descriptions, and locations."
+                    "Matches against event titles, descriptions, and locations, "
+                    "never dates: for upcoming events or a date range use "
+                    "calendar_list_events."
                 ),
                 parameters={
                     "type": "object",

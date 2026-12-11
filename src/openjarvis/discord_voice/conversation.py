@@ -93,9 +93,14 @@ def confirmation_speech(prompt: str) -> str:
     return f"Confirmation needed. {spoken} Say yes to proceed, or no to cancel."
 
 
+# Tools come first in this note on purpose: calls run without the model's
+# thinking pass, and a note that only asked for a short answer made it reply
+# "Let me check your calendar" and stop without ever calling the tool.
 VOICE_CALL_NOTE = (
-    "[This is a live voice call: answer in one to three short spoken "
-    "sentences, no markdown, lists or links.] "
+    "[Live voice call. If the request needs a tool (calendar, email, web, "
+    "files, PC), call it now, in this turn; never just say you will. After "
+    "that, give the answer in one to three short spoken sentences, no "
+    "markdown, lists or links.] "
 )
 
 

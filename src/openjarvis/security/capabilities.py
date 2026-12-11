@@ -247,8 +247,13 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "browser_type": [Capability.NETWORK_FETCH],
     "calculator": [],
     "calendar_get_events_today": [Capability.NETWORK_FETCH],
+    "calendar_list_events": [Capability.NETWORK_FETCH],
     "calendar_next_meeting": [Capability.NETWORK_FETCH],
     "calendar_search_events": [Capability.NETWORK_FETCH],
+    # Write to Google Calendar over its API (delete asks the user first).
+    "calendar_create_event": [Capability.NETWORK_FETCH],
+    "calendar_update_event": [Capability.NETWORK_FETCH],
+    "calendar_delete_event": [Capability.NETWORK_FETCH],
     "gmail_get_thread": [Capability.NETWORK_FETCH],
     "gmail_list_unread": [Capability.NETWORK_FETCH],
     "gmail_search_emails": [Capability.NETWORK_FETCH],

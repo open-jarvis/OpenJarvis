@@ -13,6 +13,22 @@ def discord() -> None:
     """Talk to Jarvis in a Discord voice channel."""
 
 
+def _configure_logging(debug: bool) -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    # discord.py logs every gateway event at INFO; keep the bridge's own lines.
+    logging.getLogger("discord").setLevel(logging.WARNING)
+    # The CLI caps the "openjarvis" logger at WARNING, which hid every call
+    # log ("Heard", "Turn timing") from the journal.
+    logging.getLogger("openjarvis.discord_voice").setLevel(
+        logging.DEBUG if debug else logging.INFO
+    )
+    if debug:
+        # Not discord.gateway: at DEBUG it logs the voice session key.
+        logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
+
+
 @discord.command("serve")
 @click.option(
     "--test-call",
@@ -27,15 +43,7 @@ def serve(test_call: str, debug: bool) -> None:
     from openjarvis.discord_voice import DiscordVoiceError
     from openjarvis.discord_voice.credentials import load_token
 
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
-    # discord.py logs every gateway event at INFO; keep the bridge's own lines.
-    logging.getLogger("discord").setLevel(logging.WARNING)
-    if debug:
-        logging.getLogger("openjarvis.discord_voice").setLevel(logging.DEBUG)
-        # Not discord.gateway: at DEBUG it logs the voice session key.
-        logging.getLogger("discord.voice_state").setLevel(logging.DEBUG)
+    _configure_logging(debug)
     config = load_config()
     try:
         from openjarvis.discord_voice.bridge import DiscordVoiceBridge

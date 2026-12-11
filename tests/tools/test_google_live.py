@@ -9,6 +9,7 @@ import pytest
 
 from openjarvis.tools.google_live import (
     CalendarEventsTodayTool,
+    CalendarListEventsTool,
     CalendarNextMeetingTool,
     CalendarSearchEventsTool,
     GmailGetThreadTool,
@@ -418,3 +419,91 @@ def test_create_and_update_do_not_ask():
 
     assert not CalendarCreateEventTool().spec.requires_confirmation
     assert not CalendarUpdateEventTool().spec.requires_confirmation
+
+
+# -- listing a date range ("upcoming", "this week") and readable dates --------
+
+
+def test_list_events_covers_the_requested_days(fake_google):
+    from datetime import datetime
+
+    calls, responses = fake_google
+    responses["_gcal_api_events_list"] = {
+        "items": [_event("Dentist", {"dateTime": "2026-12-15T09:00:00+02:00"})]
+    }
+
+    result = CalendarListEventsTool().execute(
+        start_date="2026-12-14", days=7, calendar_id="primary"
+    )
+
+    assert result.success and "Dentist" in result.content
+    (window,) = [kw for name, _, kw in calls if name == "_gcal_api_events_list"]
+    start = datetime.fromisoformat(window["time_min"])
+    end = datetime.fromisoformat(window["time_max"])
+    assert (start.year, start.month, start.day, start.hour) == (2026, 12, 14, 0)
+    assert (end - start).days == 7
+    assert "query" not in window
+
+
+def test_list_events_defaults_to_the_next_week_from_now(fake_google):
+    from datetime import datetime
+
+    calls, responses = fake_google
+    responses["_gcal_api_events_list"] = {"items": []}
+
+    result = CalendarListEventsTool().execute(calendar_id="primary")
+
+    assert result.success and "No events" in result.content
+    (window,) = [kw for name, _, kw in calls if name == "_gcal_api_events_list"]
+    start = datetime.fromisoformat(window["time_min"])
+    now = datetime.now().astimezone()
+    assert abs((start - now).total_seconds()) < 60
+    assert (datetime.fromisoformat(window["time_max"]) - start).days == 7
+
+
+def test_list_events_rejects_a_bad_date(fake_google):
+    result = CalendarListEventsTool().execute(start_date="next week")
+    assert not result.success and "YYYY-MM-DD" in result.content
+
+
+def test_search_spec_points_date_questions_to_list_events():
+    description = CalendarSearchEventsTool().spec.description
+    assert "calendar_list_events" in description
+
+
+def test_events_show_the_weekday(fake_google):
+    _, responses = fake_google
+    responses["_gcal_api_events_list"] = {
+        "items": [
+            {
+                "id": "a",
+                "summary": "Review",
+                "start": {"dateTime": "2026-12-14T14:00:00+02:00"},
+                "end": {"dateTime": "2026-12-14T15:00:00+02:00"},
+            },
+            {
+                "id": "b",
+                "summary": "Trip",
+                "start": {"date": "2026-12-16"},
+                "end": {"date": "2026-12-18"},
+            },
+            {
+                "id": "c",
+                "summary": "Holiday",
+                "start": {"date": "2026-12-25"},
+                "end": {"date": "2026-12-26"},
+            },
+        ]
+    }
+
+    content = (
+        CalendarListEventsTool()
+        .execute(start_date="2026-12-14", days=14, calendar_id="primary")
+        .content
+    )
+
+    assert "When: Monday 14 December 2026, 14:00–15:00" in content
+    trip = "When: Wednesday 16 December – Thursday 17 December 2026 (all day)"
+    assert trip in content
+    assert "When: Friday 25 December 2026 (all day)" in content
+    assert "T14:00:00" not in content
