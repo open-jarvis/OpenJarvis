@@ -237,6 +237,11 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "agent_list": [Capability.SYSTEM_ADMIN],
     "agent_send": [Capability.SYSTEM_ADMIN],
     "agent_spawn": [Capability.SYSTEM_ADMIN],
+    # Agents-page (managed) agents: listing, running and reading their
+    # results sit with the other agent-control tools.
+    "managed_agents_list": [Capability.SYSTEM_ADMIN],
+    "delegate_to_agent": [Capability.SYSTEM_ADMIN],
+    "agent_check_result": [Capability.SYSTEM_ADMIN],
     "apply_patch": [Capability.FILE_WRITE],
     "audio_transcribe": [Capability.FILE_READ, Capability.NETWORK_FETCH],
     "browser_axtree": [Capability.NETWORK_FETCH],
