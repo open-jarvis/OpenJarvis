@@ -216,7 +216,7 @@ class TestSchedulerBasic:
             )
             for index in range(2)
         ]
-        first_id, second_id = agents[0]["id"], agents[1]["id"]
+        first_id = agents[0]["id"]
 
         class _BlockingExecutor:
             def execute_tick(self, agent_id):
@@ -238,7 +238,9 @@ class TestSchedulerBasic:
         scheduler.start()
         try:
             assert first_started.wait(timeout=2)
-            assert second_started.wait(timeout=2), "second agent tick waited for the blocked first tick"
+            assert second_started.wait(timeout=2), (
+                "second agent tick waited for the blocked first tick"
+            )
             assert not release_first.is_set()
         finally:
             release_first.set()
@@ -305,14 +307,19 @@ class TestSchedulerBasic:
         scheduler.start()
         try:
             assert tick_started.wait(timeout=2)
-            assert reconciled.wait(timeout=2), "reconcile did not run while tick was blocked"
+            assert reconciled.wait(timeout=2), (
+                "reconcile did not run while tick was blocked"
+            )
             assert not release.is_set()
         finally:
             release.set()
             scheduler.stop(timeout=5)
 
     def test_tick_completions_from_threads_count_exactly(self, manager):
-        """Concurrent completions trigger learning once per threshold with no lost counts."""
+        """Concurrent completions trigger learning once per threshold.
+
+        No counts may be lost.
+        """
         from openjarvis.agents.scheduler import AgentScheduler
         from openjarvis.core.events import EventType
 

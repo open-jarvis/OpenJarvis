@@ -175,7 +175,10 @@ class AgentScheduler:
         if reconcile_thread is not None:
             reconcile_thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if reconcile_thread.is_alive():
-                logger.warning("Agent scheduler reconcile thread did not stop within %.1fs", timeout)
+                logger.warning(
+                    "Agent scheduler reconcile thread did not stop within %.1fs",
+                    timeout,
+                )
                 return False
             if self._reconcile_thread is reconcile_thread:
                 self._reconcile_thread = None
