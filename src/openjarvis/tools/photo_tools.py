@@ -454,6 +454,37 @@ class PhotoEditTool(_PhotoPathMixin, BaseTool):
 # photo_describe
 # ---------------------------------------------------------------------------
 
+_VISION_MAX_EDGE = 1024
+
+
+def _image_bytes_for_vision(path: Path) -> bytes:
+    """Return the image as JPEG no larger than ``_VISION_MAX_EDGE`` px.
+
+    Vision models spend time in proportion to image size, so a 12-megapixel
+    photo is shrunk first. Without Pillow, or for a small image, the original
+    bytes are sent unchanged.
+    """
+    raw = path.read_bytes()
+    Image = _load_pillow()
+    if Image is None:
+        return raw
+    import io
+
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if max(img.size) <= _VISION_MAX_EDGE:
+                return raw
+            from PIL import ImageOps
+
+            small = ImageOps.exif_transpose(img).convert("RGB")
+            small.thumbnail((_VISION_MAX_EDGE, _VISION_MAX_EDGE), Image.LANCZOS)
+            buf = io.BytesIO()
+            small.save(buf, format="JPEG", quality=90)
+            return buf.getvalue()
+    except Exception:
+        return raw
+
+
 _DEFAULT_QUESTION = (
     "Describe this photo in detail: subject, composition, lighting, colours, "
     "mood, and any technical problems (blur, noise, exposure, tilt)."
@@ -507,6 +538,8 @@ class PhotoDescribeTool(_PhotoPathMixin, BaseTool):
             },
             category="media",
             required_capabilities=["file:read"],
+            # Vision models on CPU can take minutes per image.
+            timeout_seconds=300.0,
         )
 
     def _resolve_engine(self, model: str) -> Tuple[Any, str]:
@@ -539,7 +572,7 @@ class PhotoDescribeTool(_PhotoPathMixin, BaseTool):
                 "[intelligence] default_model to a vision model such as gemma3."
             )
         try:
-            encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+            encoded = base64.b64encode(_image_bytes_for_vision(path)).decode("ascii")
         except OSError as exc:
             return self._fail(f"Could not read image: {exc}")
 

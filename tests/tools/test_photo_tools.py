@@ -154,6 +154,19 @@ class TestPhotoDescribe:
             base64.b64encode(photo.read_bytes()).decode("ascii")
         ]
 
+    def test_large_image_is_downscaled(self, tmp_path):
+        big = tmp_path / "big.png"
+        Image.new("RGB", (3000, 1500), (10, 20, 30)).save(big)
+        engine = _FakeEngine()
+        tool = PhotoDescribeTool(engine, model="m", allowed_dirs=[])
+        assert tool.execute(path=str(big)).success
+        import io
+
+        sent = base64.b64decode(engine.calls[0][0][0].images[0])
+        with Image.open(io.BytesIO(sent)) as img:
+            assert img.size == (1024, 512)
+        assert tool.spec.timeout_seconds >= 300
+
     def test_model_param_overrides(self, photo):
         engine = _FakeEngine()
         tool = PhotoDescribeTool(engine, model="qwen3", allowed_dirs=[])
