@@ -253,6 +253,33 @@ class CalendarSearchEventsTool(_CalendarTool):
         return self._result(events[:limit], f"No events matching {query!r}.")
 
 
+_PERIODS = ("tomorrow", "this_week", "next_week", "this_weekend")
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _period_window(period: str, now: datetime) -> tuple[datetime, datetime]:
+    """Start and end of a named period; weeks run Monday to Sunday.
+
+    Day arithmetic is done on local wall-clock time so a daylight-saving
+    change never shifts midnight by an hour.
+    """
+    wall = now.replace(tzinfo=None)
+    midnight = wall.replace(hour=0, minute=0, second=0, microsecond=0)
+    monday = midnight - timedelta(days=wall.weekday())
+    if period == "tomorrow":
+        start, end = midnight + timedelta(days=1), midnight + timedelta(days=2)
+    elif period == "this_week":
+        start, end = wall, monday + timedelta(days=7)
+    elif period == "next_week":
+        start, end = monday + timedelta(days=7), monday + timedelta(days=14)
+    else:  # this_weekend
+        start, end = max(wall, monday + timedelta(days=5)), monday + timedelta(days=7)
+    return start.astimezone(), end.astimezone()
+
+
 @ToolRegistry.register("calendar_list_events")
 class CalendarListEventsTool(_CalendarTool):
     """Every event in a span of days: "upcoming", "this week", a date range."""
@@ -263,29 +290,43 @@ class CalendarListEventsTool(_CalendarTool):
     def _run(
         self, connector: Any, calendar_id: str, params: Dict[str, Any]
     ) -> ToolResult:
+        period = str(params.get("period", "") or "").strip().lower()
         start_date = str(params.get("start_date", "") or "").strip()
-        if start_date:
-            try:
-                start = datetime.combine(
-                    date.fromisoformat(start_date), datetime.min.time()
-                ).astimezone()
-            except ValueError:
-                return ToolResult(
-                    tool_name=self.tool_id,
-                    content="start_date must be a date as YYYY-MM-DD.",
-                    success=False,
-                )
+        if period:
+            if period not in _PERIODS:
+                return self._fail(f"period must be one of: {', '.join(_PERIODS)}.")
+            start, end = _period_window(period, _now())
+            empty = f"No events {period.replace('_', ' ')}."
         else:
-            start = datetime.now().astimezone()
-        days = _clamp(params.get("days"), 7, 1, 60)
+            if start_date:
+                try:
+                    start = datetime.combine(
+                        date.fromisoformat(start_date), datetime.min.time()
+                    ).astimezone()
+                except ValueError:
+                    return self._fail("start_date must be a date as YYYY-MM-DD.")
+            else:
+                start = _now()
+            days = _clamp(params.get("days"), 7, 1, 60)
+            end = (start.replace(tzinfo=None) + timedelta(days=days)).astimezone()
+            empty = f"No events in those {days} days."
         events = self._events(
             connector,
             calendar_id,
             time_min=_rfc3339(start),
-            time_max=_rfc3339(start + timedelta(days=days)),
+            time_max=_rfc3339(end),
             max_results=100,
         )
-        return self._result(events, f"No events in those {days} days.")
+        # Say which days were read, so the model notices when it asked for
+        # the wrong range instead of reading out the wrong events.
+        last = (end - timedelta(microseconds=1)).date()
+        covering = f"Covering {_long_date(start.date())} to {_long_date(last)}."
+        result = self._result(events, empty)
+        result.content = f"{covering}\n\n{result.content}"
+        return result
+
+    def _fail(self, message: str) -> ToolResult:
+        return ToolResult(tool_name=self.tool_id, content=message, success=False)
 
 
 @ToolRegistry.register("calendar_next_meeting")

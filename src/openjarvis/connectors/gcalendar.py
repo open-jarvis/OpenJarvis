@@ -548,10 +548,24 @@ class GCalendarConnector(BaseConnector):
                 parameters={
                     "type": "object",
                     "properties": {
+                        "period": {
+                            "type": "string",
+                            "enum": [
+                                "tomorrow",
+                                "this_week",
+                                "next_week",
+                                "this_weekend",
+                            ],
+                            "description": (
+                                "A named period (weeks run Monday to Sunday). "
+                                "Overrides start_date and days."
+                            ),
+                        },
                         "start_date": {
                             "type": "string",
                             "description": (
-                                "First day, YYYY-MM-DD. Leave out to start now."
+                                "First day, YYYY-MM-DD; set it for any range "
+                                "that does not start today."
                             ),
                         },
                         "days": {

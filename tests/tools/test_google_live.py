@@ -507,3 +507,66 @@ def test_events_show_the_weekday(fake_google):
     assert trip in content
     assert "When: Friday 25 December 2026 (all day)" in content
     assert "T14:00:00" not in content
+
+
+@pytest.mark.parametrize(
+    "period, first, last",
+    [
+        # Friday 11 December 2026, 13:00.
+        ("next_week", "2026-12-14T00:00", "2026-12-21T00:00"),
+        ("this_week", "2026-12-11T13:00", "2026-12-14T00:00"),
+        ("this_weekend", "2026-12-12T00:00", "2026-12-14T00:00"),
+        ("tomorrow", "2026-12-12T00:00", "2026-12-13T00:00"),
+    ],
+)
+def test_list_events_periods_use_calendar_weeks(
+    fake_google, monkeypatch, period, first, last
+):
+    from datetime import datetime
+
+    friday = datetime(2026, 12, 11, 13, 0).astimezone()
+    monkeypatch.setattr("openjarvis.tools.google_live._now", lambda: friday)
+    calls, responses = fake_google
+    responses["_gcal_api_events_list"] = {"items": []}
+
+    result = CalendarListEventsTool().execute(period=period, calendar_id="primary")
+
+    assert result.success
+    (window,) = [kw for name, _, kw in calls if name == "_gcal_api_events_list"]
+    assert window["time_min"].startswith(first)
+    assert window["time_max"].startswith(last)
+
+
+def test_list_events_weekend_asked_on_sunday_starts_now(fake_google, monkeypatch):
+    from datetime import datetime
+
+    sunday = datetime(2026, 12, 13, 10, 0).astimezone()
+    monkeypatch.setattr("openjarvis.tools.google_live._now", lambda: sunday)
+    calls, responses = fake_google
+    responses["_gcal_api_events_list"] = {"items": []}
+
+    CalendarListEventsTool().execute(period="this_weekend", calendar_id="primary")
+
+    (window,) = [kw for name, _, kw in calls if name == "_gcal_api_events_list"]
+    assert window["time_min"].startswith("2026-12-13T10:00")
+    assert window["time_max"].startswith("2026-12-14T00:00")
+
+
+def test_list_events_rejects_an_unknown_period(fake_google):
+    result = CalendarListEventsTool().execute(period="fortnight")
+    assert not result.success and "next_week" in result.content
+
+
+def test_list_events_says_which_days_it_covered(fake_google):
+    _, responses = fake_google
+    responses["_gcal_api_events_list"] = {"items": []}
+
+    content = (
+        CalendarListEventsTool()
+        .execute(start_date="2026-12-20", days=5, calendar_id="primary")
+        .content
+    )
+
+    assert content.startswith(
+        "Covering Sunday 20 December 2026 to Thursday 24 December 2026."
+    )
