@@ -61,4 +61,22 @@ describe('setModels', () => {
 
     expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
   });
+
+  it('uses a cloud default model even though /v1/models omits it', async () => {
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().updateSettings({ defaultModel: 'claude-sonnet-5-5' });
+
+    useAppStore.getState().setModels([model('llama3:latest')]);
+
+    expect(useAppStore.getState().selectedModel).toBe('claude-sonnet-5-5');
+  });
+
+  it('keeps a selected cloud model when the local list refreshes', async () => {
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().setSelectedModel('claude-opus-5-5');
+
+    useAppStore.getState().setModels([model('llama3:latest')]);
+
+    expect(useAppStore.getState().selectedModel).toBe('claude-opus-5-5');
+  });
 });
