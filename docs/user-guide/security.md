@@ -468,6 +468,7 @@ enforce_tool_confirmation = true
 | `mode` | `str` | `"warn"` | Action on findings: `warn`, `redact`, or `block` |
 | `secret_scanner` | `bool` | `true` | Run `SecretScanner` on all text |
 | `pii_scanner` | `bool` | `true` | Run `PIIScanner` on all text |
+| `pii_allow` | `list[str]` | `[]` | PII types to leave alone, e.g. `["email"]` so the assistant can use and remember email addresses. They then also reach cloud models, if you use one. Names: `email`, `us_ssn`, `credit_card_visa`, `credit_card_mastercard`, `credit_card_amex`, `us_phone`, `ipv4_address`. |
 | `audit_log_path` | `str` | `~/.openjarvis/audit.db` | Path to the SQLite audit log |
 | `enforce_tool_confirmation` | `bool` | `true` | Accepted by the loader but **not currently enforced**. See [System Access](system-access.md#confirmation-behaviour) for when prompts actually happen |
 

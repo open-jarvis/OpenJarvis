@@ -86,6 +86,35 @@ class TestSetupSecurityEnabled:
         )
         sec.audit_logger.close()
 
+    def test_pii_allow_lets_emails_through_but_not_secrets(self) -> None:
+        from openjarvis.core.types import Message, Role
+
+        engine = _make_mock_engine()
+        engine.generate.return_value = {
+            "content": "saved user@example.com and 123-45-6789"
+        }
+        config = _make_config()
+        config.security.mode = "redact"
+        config.security.pii_allow = ["email"]
+
+        sec = setup_security(config, engine, EventBus())
+        response = sec.engine.generate(
+            [
+                Message(
+                    role=Role.USER,
+                    content="key sk-abc123def456ghi789jkl012 email user@example.com",
+                )
+            ],
+            model="mock",
+        )
+
+        sent_messages = engine.generate.call_args.args[0]
+        assert sent_messages[0].content == (
+            "key [REDACTED:openai_key] email user@example.com"
+        )
+        assert response["content"] == "saved user@example.com and [REDACTED:us_ssn]"
+        sec.audit_logger.close()
+
     def test_personal_profile_warns_when_scanner_initialization_fails(
         self, monkeypatch, caplog
     ) -> None:

@@ -46,7 +46,7 @@ def setup_security(
         if config.security.secret_scanner:
             scanners.append(SecretScanner())
         if config.security.pii_scanner:
-            scanners.append(PIIScanner())
+            scanners.append(PIIScanner(allow=config.security.pii_allow))
 
         if scanners:
             mode = RedactionMode(config.security.mode)

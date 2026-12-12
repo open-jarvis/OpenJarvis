@@ -169,6 +169,7 @@ class TestSecurityConfig:
         assert sc.mode == "redact"
         assert sc.secret_scanner is True
         assert sc.pii_scanner is True
+        assert sc.pii_allow == []
         assert sc.enforce_tool_confirmation is True
 
     def test_security_config_on_jarvis_config(self) -> None:

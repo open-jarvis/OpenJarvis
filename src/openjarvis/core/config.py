@@ -1438,6 +1438,8 @@ class SecurityConfig:
     mode: str = "redact"  # "redact" | "warn" | "block"
     secret_scanner: bool = True
     pii_scanner: bool = True
+    # PII types the scanner leaves alone, by pattern name, e.g. ["email"].
+    pii_allow: List[str] = field(default_factory=list)
     audit_log_path: str = field(
         default_factory=lambda: str(get_config_dir() / "audit.db")
     )
@@ -2571,6 +2573,7 @@ scan_input = true
 scan_output = true
 secret_scanner = true
 pii_scanner = true
+# pii_allow = ["email"]   # PII types to leave unredacted
 enforce_tool_confirmation = true
 ssrf_protection = true
 # rate_limit_enabled = false

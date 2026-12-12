@@ -670,6 +670,7 @@ enforce_tool_confirmation = true
 | `scan_output` | bool | `true` | Whether to scan model output. |
 | `secret_scanner` | bool | `true` | Enable secret detection (API keys, tokens, passwords). |
 | `pii_scanner` | bool | `true` | Enable PII detection (emails, SSNs, credit cards). |
+| `pii_allow` | list | `[]` | PII types to leave alone, e.g. `["email"]` so the assistant can use and remember email addresses. They then also reach cloud models, if you use one. Names: `email`, `us_ssn`, `credit_card_visa`, `credit_card_mastercard`, `credit_card_amex`, `us_phone`, `ipv4_address`. |
 | `enforce_tool_confirmation` | bool | `true` | Accepted but **not currently enforced**. Whether you get prompts depends on the entry point. See [System Access](../user-guide/system-access.md#confirmation-behaviour). |
 
 !!! tip "Choosing a security mode"
