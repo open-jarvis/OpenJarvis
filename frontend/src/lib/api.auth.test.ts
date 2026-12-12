@@ -91,7 +91,10 @@ describe('Desktop model list', () => {
     try {
       const { fetchModels } = await freshApi();
       await expect(fetchModels()).resolves.toEqual([{ id: 'qwen3:8b' }]);
-      expect(invoke).toHaveBeenCalledWith('fetch_models', { apiUrl: 'https://jarvis.example' });
+      expect(invoke).toHaveBeenCalledWith('fetch_models', {
+        apiUrl: 'https://jarvis.example',
+        apiKey: 'test-key',
+      });
       const [url, init] = fetchMock.mock.calls[0];
       expect(url).toBe('https://jarvis.example/v1/models');
       expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer test-key');
@@ -109,6 +112,35 @@ describe('Desktop model list', () => {
       const { fetchModels } = await freshApi();
       await expect(fetchModels()).resolves.toEqual([{ id: 'qwen3:8b' }]);
       expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('Desktop native commands', () => {
+  it.each([
+    ['fetchEnergy', 'fetch_energy', {}],
+    ['fetchTelemetry', 'fetch_telemetry', {}],
+    ['fetchTraces', 'fetch_traces', { limit: 50 }],
+    ['fetchSpeechHealth', 'speech_health', {}],
+  ] as const)('%s sends the configured key to %s', async (fn, command, extra) => {
+    const invoke = vi.fn().mockResolvedValue({});
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ apiUrl: 'https://jarvis.example', apiKey: 'test-key' }),
+    );
+    try {
+      const api = await freshApi();
+      await api[fn]();
+      expect(invoke).toHaveBeenCalledWith(command, {
+        apiUrl: 'https://jarvis.example',
+        apiKey: 'test-key',
+        ...extra,
+      });
     } finally {
       vi.doUnmock('@tauri-apps/api/core');
       vi.unstubAllGlobals();

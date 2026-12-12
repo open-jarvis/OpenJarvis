@@ -1755,6 +1755,31 @@ fn api_base() -> String {
     format!("http://127.0.0.1:{}", JARVIS_PORT)
 }
 
+/// GET a JSON endpoint on the local API server.
+///
+/// Sends the configured key as a Bearer token, because the server requires it
+/// on every `/v1/*` route when `OPENJARVIS_API_KEY` is set. A non-success
+/// status is returned as an error so a JSON error body such as
+/// `{"detail": "Missing Authorization header"}` is never mistaken for data.
+async fn api_get_json(url: &str, api_key: Option<String>) -> Result<serde_json::Value, String> {
+    let mut request = reqwest::Client::new().get(url);
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| format!("Connection failed: {}", e))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {}: {}", status.as_u16(), body));
+    }
+    resp.json()
+        .await
+        .map_err(|e| format!("Invalid response: {}", e))
+}
+
 #[tauri::command]
 async fn get_setup_status(state: tauri::State<'_, SharedStatus>) -> Result<SetupStatus, String> {
     Ok(state.lock().await.clone())
@@ -1818,108 +1843,96 @@ async fn check_health(api_url: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn fetch_energy(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_energy(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/telemetry/energy", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/telemetry/energy", base), api_key).await
 }
 
 #[tauri::command]
-async fn fetch_telemetry(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_telemetry(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/telemetry/stats", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/telemetry/stats", base), api_key).await
 }
 
 #[tauri::command]
-async fn fetch_traces(api_url: String, limit: u32) -> Result<serde_json::Value, String> {
+async fn fetch_traces(
+    api_url: String,
+    limit: u32,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/traces?limit={}", base, limit))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/traces?limit={}", base, limit), api_key).await
 }
 
 #[tauri::command]
-async fn fetch_trace(api_url: String, trace_id: String) -> Result<serde_json::Value, String> {
+async fn fetch_trace(
+    api_url: String,
+    trace_id: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/traces/{}", base, trace_id))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/traces/{}", base, trace_id), api_key).await
 }
 
 #[tauri::command]
-async fn fetch_learning_stats(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_learning_stats(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/learning/stats", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/learning/stats", base), api_key).await
 }
 
 #[tauri::command]
-async fn fetch_learning_policy(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_learning_policy(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/learning/policy", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/learning/policy", base), api_key).await
 }
 
 #[tauri::command]
-async fn fetch_memory_stats(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_memory_stats(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/memory/stats", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/memory/stats", base), api_key).await
 }
 
 #[tauri::command]
@@ -1927,16 +1940,20 @@ async fn search_memory(
     api_url: String,
     query: String,
     top_k: u32,
+    api_key: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let client = reqwest::Client::new();
-    let resp = client
+    let mut request = reqwest::Client::new()
         .post(format!("{}/v1/memory/search", base))
-        .json(&serde_json::json!({"query": query, "top_k": top_k}))
+        .json(&serde_json::json!({"query": query, "top_k": top_k}));
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let resp = request
         .send()
         .await
         .map_err(|e| format!("Connection failed: {}", e))?;
@@ -1946,33 +1963,29 @@ async fn search_memory(
 }
 
 #[tauri::command]
-async fn fetch_agents(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_agents(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/agents", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/agents", base), api_key).await
 }
 
 #[tauri::command]
-async fn fetch_models(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_models(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/models", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/models", base), api_key).await
 }
 
 #[tauri::command]
@@ -2064,18 +2077,16 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn fetch_savings(api_url: String) -> Result<serde_json::Value, String> {
+async fn fetch_savings(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let base = if api_url.is_empty() {
         api_base()
     } else {
         api_url
     };
-    let resp = reqwest::get(format!("{}/v1/savings", base))
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    resp.json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))
+    api_get_json(&format!("{}/v1/savings", base), api_key).await
 }
 
 /// Transcribe audio via the speech API endpoint.
@@ -2938,16 +2949,11 @@ fn normalize_host(raw: &str) -> String {
 
 /// Check speech backend health.
 #[tauri::command]
-async fn speech_health(api_url: String) -> Result<serde_json::Value, String> {
-    let url = format!("{}/v1/speech/health", api_url);
-    let resp = reqwest::get(&url)
-        .await
-        .map_err(|e| format!("Connection failed: {}", e))?;
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Invalid response: {}", e))?;
-    Ok(body)
+async fn speech_health(
+    api_url: String,
+    api_key: Option<String>,
+) -> Result<serde_json::Value, String> {
+    api_get_json(&format!("{}/v1/speech/health", api_url), api_key).await
 }
 
 // ---------------------------------------------------------------------------
@@ -3515,7 +3521,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_plan, default_local_model, discard_pending_inference_setup_at,
+        api_get_json, boot_plan, default_local_model, discard_pending_inference_setup_at,
         format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
         format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
         matching_installed_model, model_names_match, normalize_host,
@@ -4249,6 +4255,52 @@ mod tests {
             Some("existing-key")
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Serve one HTTP request on a loopback port that answers like
+    /// `AuthMiddleware`: 200 with JSON only when the Bearer key matches.
+    fn spawn_auth_stub(expected_key: &'static str) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            let wanted = format!("authorization: bearer {}", expected_key);
+            let (status, body) = if request.contains(&wanted) {
+                ("200 OK", r#"{"data":[{"id":"qwen3:8b"}]}"#)
+            } else {
+                (
+                    "401 Unauthorized",
+                    r#"{"detail":"Missing Authorization header"}"#,
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                status,
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        format!("http://{}/v1/models", addr)
+    }
+
+    #[tokio::test]
+    async fn native_api_get_sends_the_configured_bearer_key() {
+        let url = spawn_auth_stub("test-key");
+        let body = api_get_json(&url, Some("test-key".into())).await.unwrap();
+        assert_eq!(body["data"][0]["id"], "qwen3:8b");
+    }
+
+    #[tokio::test]
+    async fn native_api_get_reports_a_json_401_as_an_error() {
+        let url = spawn_auth_stub("test-key");
+        let error = api_get_json(&url, None).await.unwrap_err();
+        assert!(error.starts_with("HTTP 401"), "{error}");
     }
 
     #[tokio::test]
