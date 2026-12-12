@@ -11,7 +11,7 @@ contribute code to OpenJarvis.
 
 | Requirement | Version | Notes |
 |---|---|---|
-| Python | 3.10+ | Required |
+| Python | 3.11–3.13 | Required |
 | [uv](https://docs.astral.sh/uv/) | Latest | Package manager |
 | Node.js | 22+ | Only needed for ClaudeCodeAgent and WhatsApp channel |
 
