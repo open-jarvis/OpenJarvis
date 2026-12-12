@@ -52,6 +52,10 @@ class ChannelBridge:
         system: Any = None,
         agent_manager: Any = None,
         deep_research_agent: Any = None,
+        allowed_senders: Optional[Dict[str, str]] = None,
+        require_authorized_senders: Optional[Dict[str, bool]] = None,
+        approval_store: Any = None,
+        approval_executor: Any = None,
     ) -> None:
         self._channels = channels
         self._session_store = session_store
@@ -59,8 +63,24 @@ class ChannelBridge:
         self._system = system
         self._agent_manager = agent_manager
         self._deep_research_agent = deep_research_agent
+        self._allowed_senders = dict(allowed_senders or {})
+        self._require_authorized_senders = dict(
+            require_authorized_senders or {}
+        )
+        self._approval_store = approval_store
+        self._approval_executor = approval_executor
+        self._handlers: List[Any] = []
         self._notification_timestamps: Dict[str, float] = {}
         self._subscribe_notifications()
+
+        for channel in self._channels.values():
+            try:
+                channel.on_message(self._on_channel_message)
+            except Exception:
+                logger.debug(
+                    "Channel adapter does not support incoming message wiring",
+                    exc_info=True,
+                )
 
     # --------------------------------------------------------------
     # Backward-compatible BaseChannel interface
@@ -109,9 +129,72 @@ class ChannelBridge:
         logger.warning("No adapter found for channel %s", channel)
         return False
 
+    def send_to(
+        self,
+        channel_type: str,
+        recipient: str,
+        content: str,
+        *,
+        conversation_id: str = "",
+    ) -> bool:
+        """Send text to a native recipient on a named channel adapter."""
+        ch = self._channels.get(channel_type)
+        if ch is None:
+            logger.warning("No adapter for channel type %s", channel_type)
+            return False
+        return ch.send(
+            recipient,
+            content,
+            conversation_id=conversation_id,
+        )
+
+    def on_message(self, handler: Any) -> None:
+        """Register an external ChannelMessage callback."""
+        self._handlers.append(handler)
+
     # --------------------------------------------------------------
     # Incoming message handling
     # --------------------------------------------------------------
+
+    def _on_channel_message(self, msg: Any) -> Optional[str]:
+        """Route an adapter ChannelMessage through the same chat bridge."""
+        sender_id = msg.sender or msg.conversation_id
+        if not self._sender_allowed(sender_id, msg.channel):
+            return None
+
+        response = self.handle_incoming(
+            sender_id,
+            msg.content,
+            msg.channel,
+            max_length=_DEFAULT_MAX_LENGTH,
+        )
+        if not response:
+            return None
+
+        self.send_to(
+            msg.channel,
+            msg.conversation_id or sender_id,
+            response,
+            conversation_id=msg.message_id,
+        )
+        for handler in self._handlers:
+            try:
+                handler(msg)
+            except Exception:
+                logger.exception("ChannelBridge external handler failed")
+        return None
+
+    def _sender_allowed(self, sender_id: str, channel_type: str) -> bool:
+        """Apply a channel-specific sender allowlist, when configured."""
+        from openjarvis.smart_home.auth import is_sender_allowed
+
+        return is_sender_allowed(
+            sender_id,
+            self._allowed_senders.get(channel_type, ""),
+            require_authorization=bool(
+                self._require_authorized_senders.get(channel_type, False)
+            ),
+        )
 
     def handle_incoming(
         self,
@@ -121,10 +204,17 @@ class ChannelBridge:
         metadata: Optional[Dict[str, Any]] = None,
         max_length: int = _DEFAULT_MAX_LENGTH,
     ) -> str:
+        if not self._sender_allowed(sender_id, channel_type):
+            return ""
+
         self._session_store.get_or_create(sender_id, channel_type)
 
         # Command routing
         stripped = content.strip()
+        approval_reply = self._handle_approval_reply(stripped)
+        if approval_reply is not None:
+            return approval_reply
+
         if stripped.startswith("/"):
             result = self._handle_command(sender_id, stripped, channel_type)
             if result is not None:
@@ -132,6 +222,56 @@ class ChannelBridge:
 
         # Regular chat — route to JarvisSystem.ask()
         return self._handle_chat(sender_id, stripped, channel_type, max_length)
+
+    def _handle_approval_reply(self, content: str) -> Optional[str]:
+        """Process WhatsApp approval tokens before normal agent routing."""
+        try:
+            from openjarvis.tools.approval_store import STATUS_EXECUTED
+            from openjarvis.tools.proactive_tools import (
+                get_store,
+                parse_approval_response,
+            )
+
+            store = self._approval_store or get_store()
+            processed = parse_approval_response(content, store)
+        except Exception:
+            logger.exception("Failed to process approval reply")
+            return None
+
+        if not processed:
+            return None
+
+        lines: List[str] = []
+        for decision in processed:
+            action_id = str(decision.get("id", ""))
+            approved = bool(decision.get("approved"))
+            action = store.get_action(action_id)
+            if action is None:
+                continue
+
+            if not approved:
+                lines.append(f"🚫 הפעולה {action_id} נדחתה.")
+                continue
+
+            if self._approval_executor is not None:
+                try:
+                    success, message = self._approval_executor(action)
+                except Exception as exc:
+                    success, message = False, str(exc)
+            else:
+                success, message = False, "אין משגר פעולות מאושר"
+
+            if success:
+                store.update_status(action_id, STATUS_EXECUTED)
+                lines.append(
+                    f"✅ הפעולה {action_id} בוצעה: {action.description}"
+                )
+            else:
+                lines.append(
+                    f"⚠️ הפעולה {action_id} אושרה אך הביצוע נכשל: {message}"
+                )
+
+        return "\n".join(lines) if lines else None
 
     # --------------------------------------------------------------
     # Command parsing
@@ -366,14 +506,7 @@ class ChannelBridge:
         sender_id: str,
         message: str,
     ) -> None:
-        ch = self._channels.get(channel_type)
-        if ch is None:
-            logger.warning(
-                "No adapter for notification channel %s",
-                channel_type,
-            )
-            return
         try:
-            ch.send(sender_id, message)
+            self.send_to(channel_type, sender_id, message)
         except Exception:
             logger.exception("Failed to send notification to %s", channel_type)

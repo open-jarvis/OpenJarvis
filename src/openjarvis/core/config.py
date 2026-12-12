@@ -1405,6 +1405,8 @@ class WhatsAppChannelConfig:
 
     access_token: str = ""
     phone_number_id: str = ""
+    allowed_senders: str = ""
+    require_authorized_senders: bool = False
 
 
 @dataclass(slots=True)
@@ -1488,6 +1490,8 @@ class WhatsAppBaileysChannelConfig:
     auth_dir: str = ""  # Defaults to ~/.openjarvis/whatsapp_auth
     assistant_name: str = "Jarvis"
     assistant_has_own_number: bool = False
+    allowed_senders: str = ""
+    require_authorized_senders: bool = False
 
 
 @dataclass

@@ -536,6 +536,26 @@ def create_app(
                 bluebubbles_password=webhook_config.get("bluebubbles_password", ""),
                 whatsapp_verify_token=webhook_config.get("whatsapp_verify_token", ""),
                 whatsapp_app_secret=webhook_config.get("whatsapp_app_secret", ""),
+                whatsapp_allowed_senders=webhook_config.get(
+                    "whatsapp_allowed_senders",
+                    "",
+                ),
+                homeassistant_webhook_secret=webhook_config.get(
+                    "homeassistant_webhook_secret",
+                    "",
+                ),
+                homeassistant_whatsapp_recipient=webhook_config.get(
+                    "homeassistant_whatsapp_recipient",
+                    "",
+                ),
+                homeassistant_whatsapp_channel=webhook_config.get(
+                    "homeassistant_whatsapp_channel",
+                    "",
+                ),
+                homeassistant_allowed_events=webhook_config.get(
+                    "homeassistant_allowed_events",
+                    "",
+                ),
             )
             app.include_router(webhook_router)
         except Exception as exc:

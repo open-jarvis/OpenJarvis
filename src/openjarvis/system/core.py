@@ -90,6 +90,7 @@ class JarvisSystem:
     # older positional JarvisSystem(...) calls retain their original meaning.
     mcp_tools: List[BaseTool] = field(default_factory=list)
     rate_limiter: Optional[Any] = None
+    before_tool_call: Optional[Any] = None
 
     @property
     def security(self) -> SecurityContext:

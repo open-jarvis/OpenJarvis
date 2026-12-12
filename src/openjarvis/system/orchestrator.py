@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from openjarvis.core.types import Message, Role
@@ -17,6 +19,102 @@ logger = logging.getLogger(__name__)
 class QueryOrchestrator:
     def __init__(self, system: OrchestratorDeps) -> None:
         self._system = system
+
+    @staticmethod
+    def _parse_tool_payload(content: Any) -> Dict[str, Any]:
+        if isinstance(content, dict):
+            return content
+        if not isinstance(content, str):
+            return {}
+        try:
+            parsed = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _find_mcp_tool(self, name: str) -> Optional[BaseTool]:
+        s = self._system
+        candidates: List[Any] = []
+        candidates.extend(getattr(s, "tools", []) or [])
+        candidates.extend(getattr(s, "mcp_tools", []) or [])
+        for tool in candidates:
+            spec = getattr(tool, "spec", None)
+            if getattr(spec, "name", "") == name:
+                return tool
+        return None
+
+    def _try_home_assistant_read(self, query: str) -> Optional[Dict[str, Any]]:
+        """Resolve read-only HA state queries before model inference."""
+        if not re.search(
+            r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|what\s+is\s+the\s+state|status\s+of|האם\s)",
+            query,
+            re.IGNORECASE,
+        ):
+            return None
+
+        entity_match = re.search(
+            r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
+            r"cover|fan|media_player|alarm_control_panel)\.[a-zA-Z0-9_-]+\b",
+            query,
+        )
+        entity_id = entity_match.group(0) if entity_match else ""
+
+        read_proxy = self._find_mcp_tool("ha_call_read_tool")
+        if not read_proxy:
+            return None
+
+        if not entity_id:
+            search_tool = self._find_mcp_tool("ha_search")
+            if not search_tool:
+                return None
+            search_result = search_tool.execute(
+                query=query,
+                exact_match=False,
+                limit=5,
+                result_fields=["entity_id", "friendly_name", "domain", "state"],
+            )
+            if not search_result.success:
+                return None
+            payload = self._parse_tool_payload(search_result.content)
+            entities = payload.get("entities", []) if isinstance(payload, dict) else []
+            if not isinstance(entities, list) or len(entities) != 1:
+                return None
+            entity_id = str(entities[0].get("entity_id", "") or "")
+            if not entity_id:
+                return None
+
+        state_result = read_proxy.execute(
+            name="ha_get_state",
+            arguments={"entity_id": entity_id},
+        )
+        if not state_result.success:
+            return None
+        payload = self._parse_tool_payload(state_result.content)
+        data = payload.get("data", payload)
+        if not isinstance(data, dict):
+            return None
+        state = str(data.get("state", "") or "")
+        if not state:
+            return None
+        friendly_name = str(
+            data.get("friendly_name")
+            or data.get("entity_id")
+            or entity_id
+        )
+        return {
+            "content": f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
+            "usage": {},
+            "model": "home-assistant-deterministic-read",
+            "engine": "home_assistant",
+            "tool_results": [
+                {
+                    "tool_name": "ha_get_state",
+                    "success": True,
+                    "content": state_result.content,
+                }
+            ],
+            "turns": 1,
+        }
 
     def ask(
         self,
@@ -37,6 +135,10 @@ class QueryOrchestrator:
             temperature = s.config.intelligence.temperature
         if max_tokens is None:
             max_tokens = s.config.intelligence.max_tokens
+
+        ha_read = self._try_home_assistant_read(query)
+        if ha_read is not None:
+            return ha_read
 
         messages = [Message(role=Role.USER, content=query)]
 
@@ -163,6 +265,8 @@ class QueryOrchestrator:
                 agent_kwargs["capability_policy"] = s.capability_policy
             if getattr(s, "rate_limiter", None) is not None:
                 agent_kwargs["rate_limiter"] = s.rate_limiter
+            if getattr(s, "before_tool_call", None) is not None:
+                agent_kwargs["before_tool_call"] = s.before_tool_call
             examples = getattr(s, "_skill_few_shot_examples", None)
             if examples:
                 agent_kwargs["skill_few_shot_examples"] = examples

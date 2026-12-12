@@ -65,6 +65,13 @@ def _whatsapp(c: Any) -> Dict[str, Any]:
         kw["access_token"] = c.access_token
     if c.phone_number_id:
         kw["phone_number_id"] = c.phone_number_id
+    if getattr(c, "allowed_senders", ""):
+        kw["allowed_senders"] = c.allowed_senders
+    kw["require_authorized_senders"] = getattr(
+        c,
+        "require_authorized_senders",
+        False,
+    )
     return kw
 
 
@@ -149,6 +156,13 @@ def _whatsapp_baileys(c: Any) -> Dict[str, Any]:
         kw["auth_dir"] = c.auth_dir
     if c.assistant_name:
         kw["assistant_name"] = c.assistant_name
+    if getattr(c, "allowed_senders", ""):
+        kw["allowed_senders"] = c.allowed_senders
+    kw["require_authorized_senders"] = getattr(
+        c,
+        "require_authorized_senders",
+        False,
+    )
     return kw
 
 

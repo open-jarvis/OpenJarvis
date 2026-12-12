@@ -172,6 +172,8 @@ class OrchestratorAgent(ToolUsingAgent):
         except Exception:
             logger.exception("before_tool_call hook failed for tool %s", tc.name)
             return self._governance_denial(tc.name, "governance check failed")
+        if isinstance(allowed, ToolResult):
+            return allowed
         if allowed is True:
             return None
         if not isinstance(allowed, bool):
@@ -412,6 +414,190 @@ class OrchestratorAgent(ToolUsingAgent):
     # Function-calling mode (original behaviour)
     # ------------------------------------------------------------------
 
+    def _try_home_assistant_action(self, input_text: str) -> Optional[AgentResult]:
+        """Handle unambiguous reversible light/switch commands outside the LLM."""
+        lowered = input_text.lower()
+        if any(
+            marker in lowered
+            for marker in ("לא", "אל ", "בלי", "האם", "אפשר", "?", "do not", "don't")
+        ):
+            return None
+
+        entity_match = re.search(
+            r"\b(?:light|switch)\.[a-zA-Z0-9_-]+\b",
+            input_text,
+        )
+        if entity_match is None:
+            return None
+        entity_id = entity_match.group(0)
+
+        turn_on = bool(
+            re.search(
+                r"(?:הדלק|תדליק|תפעיל|הפעל|turn\s*on|switch\s*on|enable)",
+                lowered,
+            )
+        )
+        turn_off = bool(
+            re.search(
+                r"(?:כבה|תכבה|turn\s*off|switch\s*off|disable)",
+                lowered,
+            )
+        )
+        if turn_on == turn_off:
+            return None
+
+        write_proxy = None
+        for tool in self._tools:
+            spec = getattr(tool, "spec", None)
+            if getattr(spec, "name", "") == "ha_call_write_tool":
+                write_proxy = tool
+                break
+        if write_proxy is None:
+            return None
+
+        domain = entity_id.split(".", 1)[0]
+        service = "turn_on" if turn_on else "turn_off"
+        tool_call = ToolCall(
+            id=f"ha_action_{turn_on}_{turn_off}",
+            name="ha_call_service",
+            arguments=json.dumps(
+                {
+                    "domain": domain,
+                    "service": service,
+                    "entity_id": entity_id,
+                },
+                ensure_ascii=False,
+            ),
+        )
+        denial = self._check_tool_allowed(tool_call)
+        if denial is not None:
+            return AgentResult(
+                content="הפעולה נדחתה על־ידי מנגנון ההרשאות.",
+                tool_results=[denial],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
+        result = write_proxy.execute(
+            name="ha_call_service",
+            arguments={
+                "domain": domain,
+                "service": service,
+                "entity_id": entity_id,
+                "wait": True,
+                "result_fields": ["entity_id", "state", "friendly_name"],
+            },
+        )
+        if not result.success:
+            return AgentResult(
+                content=f"לא הצלחתי לבצע את הפעולה על {entity_id}.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
+
+        payload: Any = result.content
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (json.JSONDecodeError, TypeError):
+                payload = {}
+        expected_state = "on" if turn_on else "off"
+        if isinstance(payload, dict):
+            verified_state = str(
+                payload.get("verified_state")
+                or payload.get("state")
+                or ""
+            )
+        else:
+            verified_state = ""
+        if verified_state and verified_state != expected_state:
+            return AgentResult(
+                content=(
+                    f"הבקשה נשלחה ל־{entity_id}, "
+                    f"אך המצוי אינו אומת כ־{expected_state}."
+                ),
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
+
+        hebrew_action = "הדלקתי" if turn_on else "כיביתי"
+        return AgentResult(
+            content=f"{hebrew_action} את {entity_id}.",
+            tool_results=[result],
+            turns=1,
+            metadata={"home_assistant_action": True},
+        )
+
+    def _try_home_assistant_read(self, input_text: str) -> Optional[AgentResult]:
+        """Handle explicit Home Assistant state reads outside the LLM loop."""
+        if not re.search(
+            r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|"
+            r"what\s+is\s+the\s+state|status\s+of|האם\s)",
+            input_text,
+            re.IGNORECASE,
+        ):
+            return None
+
+        entity_match = re.search(
+            r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
+            r"cover|fan|media_player|alarm_control_panel)\.[a-zA-Z0-9_-]+\b",
+            input_text,
+        )
+        if entity_match is None:
+            return None
+        entity_id = entity_match.group(0)
+
+        read_proxy = None
+        for tool in self._tools:
+            spec = getattr(tool, "spec", None)
+            if getattr(spec, "name", "") == "ha_call_read_tool":
+                read_proxy = tool
+                break
+        if read_proxy is None:
+            return None
+
+        result = read_proxy.execute(
+            name="ha_get_state",
+            arguments={"entity_id": entity_id},
+        )
+        if not result.success:
+            return AgentResult(
+                content=f"לא הצלחתי לקרוא את המצב של {entity_id}.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_read": True},
+            )
+
+        payload: Any = result.content
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (json.JSONDecodeError, TypeError):
+                payload = {}
+        data = payload.get("data", payload) if isinstance(payload, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        state = str(data.get("state", "") or "")
+        if not state:
+            return AgentResult(
+                content=f"לא התקבל state עבור {entity_id}.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_read": True},
+            )
+        friendly_name = str(
+            data.get("friendly_name")
+            or data.get("entity_id")
+            or entity_id
+        )
+        return AgentResult(
+            content=f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
+            tool_results=[result],
+            turns=1,
+            metadata={"home_assistant_read": True},
+        )
+
     def _run_function_calling(
         self,
         input: str,
@@ -419,6 +605,16 @@ class OrchestratorAgent(ToolUsingAgent):
         **kwargs: Any,
     ) -> AgentResult:
         self._emit_turn_start(input)
+
+        ha_action = self._try_home_assistant_action(input)
+        if ha_action is not None:
+            self._emit_turn_end(turns=1, content_length=len(ha_action.content))
+            return ha_action
+
+        ha_read = self._try_home_assistant_read(input)
+        if ha_read is not None:
+            self._emit_turn_end(turns=1, content_length=len(ha_read.content))
+            return ha_read
 
         # Build initial messages
         messages = self._build_messages(

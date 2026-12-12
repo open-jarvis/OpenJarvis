@@ -92,6 +92,7 @@ def _build_serve_tools(
     memory_backend: object = None,
     channel_backend: object = None,
     managed_mcp_tools: list | None = None,
+    approval_executor: object = None,
 ) -> list:
     """Instantiate configured tools for ``jarvis serve`` and wire dependencies."""
     import openjarvis.tools  # noqa: F401  # trigger registration
@@ -121,13 +122,33 @@ def _build_serve_tools(
 
     mcp_tools = managed_mcp_tools or []
     if tools_configured:
-        mcp_tools = [tool for tool in mcp_tools if tool.spec.name in allowed]
+        if "*" not in allowed:
+            try:
+                from openjarvis.smart_home.policy import is_homeassistant_tool
+
+                mcp_tools = [
+                    tool
+                    for tool in mcp_tools
+                    if tool.spec.name in allowed or is_homeassistant_tool(tool)
+                ]
+            except Exception:
+                mcp_tools = [
+                    tool for tool in mcp_tools if tool.spec.name in allowed
+                ]
     if mcp_tools:
         existing = {t.spec.name for t in tools}
         for t in mcp_tools:
             if t.spec.name not in existing:
                 tools.append(t)
                 existing.add(t.spec.name)
+
+    if approval_executor is not None:
+        for tool in tools:
+            if (
+                tool.spec.name == "execute_pending_actions"
+                and hasattr(tool, "_executor_fn")
+            ):
+                tool._executor_fn = approval_executor
 
     return tools
 
@@ -530,6 +551,20 @@ def serve(
         from openjarvis.system import JarvisSystem
 
         channel_agent = config.channel.default_agent or agent_key or "simple"
+        from openjarvis.smart_home.policy import (
+            SmartHomeToolPolicy,
+            execute_homeassistant_action,
+            is_homeassistant_tool,
+        )
+        from openjarvis.tools.proactive_tools import get_store
+
+        homeassistant_tools = [
+            tool for tool in managed_mcp_tools if is_homeassistant_tool(tool)
+        ]
+        approval_store = get_store()
+
+        def _approval_executor(action):
+            return execute_homeassistant_action(action, homeassistant_tools)
 
         _channel_tools: list = []
         if channel_agent:
@@ -547,6 +582,7 @@ def serve(
                             memory_backend=memory_backend,
                             channel_backend=channel_bridge,
                             managed_mcp_tools=managed_mcp_tools,
+                            approval_executor=_approval_executor,
                         )
             except Exception as exc:
                 logger.warning("Channel tools failed to load: %s", exc)
@@ -566,7 +602,11 @@ def serve(
             audit_logger=sec.audit_logger,
             rate_limiter=sec.rate_limiter,
         )
-        _wire_system.wire_channel(channel_bridge)
+        if homeassistant_tools:
+            _wire_system.before_tool_call = SmartHomeToolPolicy(
+                [tool.spec.name for tool in homeassistant_tools],
+                approval_store=approval_store,
+            )
 
     # Set up speech backend
     speech_backend = None
@@ -752,6 +792,29 @@ def serve(
         "bluebubbles_password": _os.environ.get("BLUEBUBBLES_PASSWORD", ""),
         "whatsapp_verify_token": _os.environ.get("WHATSAPP_VERIFY_TOKEN", ""),
         "whatsapp_app_secret": _os.environ.get("WHATSAPP_APP_SECRET", ""),
+        "whatsapp_allowed_senders": (
+            _os.environ.get("WHATSAPP_ALLOWED_SENDERS", "")
+            or getattr(config.channel.whatsapp, "allowed_senders", "")
+            or getattr(config.channel.whatsapp_baileys, "allowed_senders", "")
+        ),
+        "homeassistant_webhook_secret": _os.environ.get(
+            "HOMEASSISTANT_WEBHOOK_SECRET",
+            "",
+        ),
+        "homeassistant_whatsapp_recipient": _os.environ.get(
+            "HOMEASSISTANT_WHATSAPP_RECIPIENT",
+            "",
+        ),
+        "homeassistant_whatsapp_channel": (
+            config.channel.default_channel
+            if config.channel.default_channel
+            in ("whatsapp", "whatsapp_baileys")
+            else ""
+        ),
+        "homeassistant_allowed_events": _os.environ.get(
+            "HOMEASSISTANT_ALLOWED_EVENTS",
+            "",
+        ),
     }
 
     # Wrap existing channel in ChannelBridge orchestrator
@@ -765,13 +828,46 @@ def serve(
             )
 
             session_store = SessionStore()
-            channels = {channel_bridge.channel_id: channel_bridge}
+            actual_channel = channel_bridge
+            channels = {actual_channel.channel_id: actual_channel}
+
+            allowed_senders: dict[str, str] = {}
+            require_authorized_senders: dict[str, bool] = {}
+            if config.channel.default_channel == "whatsapp":
+                allowed_senders["whatsapp"] = getattr(
+                    config.channel.whatsapp,
+                    "allowed_senders",
+                    "",
+                )
+                require_authorized_senders["whatsapp"] = getattr(
+                    config.channel.whatsapp,
+                    "require_authorized_senders",
+                    False,
+                )
+            elif config.channel.default_channel == "whatsapp_baileys":
+                allowed_senders["whatsapp_baileys"] = getattr(
+                    config.channel.whatsapp_baileys,
+                    "allowed_senders",
+                    "",
+                )
+                require_authorized_senders["whatsapp_baileys"] = getattr(
+                    config.channel.whatsapp_baileys,
+                    "require_authorized_senders",
+                    False,
+                )
+
             channel_bridge = ChannelBridge(
                 channels=channels,
                 session_store=session_store,
                 bus=bus,
-                system=None,
+                system=_wire_system if "_wire_system" in locals() else None,
                 agent_manager=agent_manager,
+                allowed_senders=allowed_senders,
+                require_authorized_senders=require_authorized_senders,
+                approval_store=approval_store if "approval_store" in locals() else None,
+                approval_executor=(
+                    _approval_executor if "_approval_executor" in locals() else None
+                ),
             )
         except Exception as exc:
             logger.debug("ChannelBridge init skipped: %s", exc)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from unittest.mock import patch
 
@@ -11,7 +12,7 @@ import pytest
 from openjarvis.agents._stubs import AgentResult
 from openjarvis.core.config import JarvisConfig
 from openjarvis.core.events import EventBus
-from openjarvis.core.types import Message, Role
+from openjarvis.core.types import Message, Role, ToolResult
 from openjarvis.system import QueryOrchestrator
 
 
@@ -52,6 +53,45 @@ class _FakeSystem:
     trace_store: Optional[Any] = None
     trace_collector: Optional[Any] = None
     _skill_few_shot_examples: Optional[List[str]] = None
+
+
+class TestHomeAssistantReadRouting:
+    def test_exact_entity_state_bypasses_llm(self):
+        engine = _FakeEngine({"content": "stale model answer"})
+        calls: Dict[str, Any] = {}
+
+        class _FakeReadProxy:
+            spec = SimpleNamespace(name="ha_call_read_tool")
+
+            def execute(self, **params):
+                calls.update(params)
+                return ToolResult(
+                    tool_name="ha_call_read_tool",
+                    success=True,
+                    content=(
+                        '{"data":{"entity_id":"light.khnyvn_garage_light",'
+                        '"state":"off","friendly_name":"Garage Light"}}'
+                    ),
+                )
+
+        system = _FakeSystem(
+            engine=engine,
+            agent_name="none",
+            tools=[_FakeReadProxy()],
+        )
+        result = QueryOrchestrator(system).ask(
+            "מה מצב light.khnyvn_garage_light?",
+            context=False,
+        )
+
+        assert engine.calls == []
+        assert calls == {
+            "name": "ha_get_state",
+            "arguments": {"entity_id": "light.khnyvn_garage_light"},
+        }
+        assert "off" in result["content"]
+        assert result["engine"] == "home_assistant"
+        assert result["tool_results"][0]["success"] is True
 
 
 class TestAskDirectEngineMode:

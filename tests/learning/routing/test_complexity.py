@@ -17,6 +17,21 @@ from openjarvis.learning.routing.complexity import (
 
 
 class TestScoreComplexity:
+    def test_hebrew_home_control_is_simple(self) -> None:
+        result = score_complexity("הדלק את האור מעל הדלת")
+        assert result.signals["has_code"] is False
+        assert result.signals["has_math"] is False
+        assert result.tier in ("trivial", "simple")
+
+    def test_hebrew_complex_plan_is_reasoning(self) -> None:
+        result = score_complexity(
+            "תכנן אוטומציה: תחילה בדוק את הדלת, ואז הדלק תאורה "
+            "ואחר כך השווה את מצב החיישנים והסבר מה עשית"
+        )
+        assert result.signals["has_reasoning"] is True
+        assert result.signals["has_multi_step"] is True
+        assert result.score >= 0.30
+
     def test_trivial_query(self) -> None:
         result = score_complexity("Hi")
         assert result.tier == "trivial"

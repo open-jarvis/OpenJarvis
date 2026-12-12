@@ -118,6 +118,7 @@ class TestWhatsAppWebhook:
             bridge=mock_bridge,
             whatsapp_verify_token="wa_verify_123",
             whatsapp_app_secret="wa_secret",
+            whatsapp_allowed_senders="15551234567",
         )
         app.include_router(router)
         return app

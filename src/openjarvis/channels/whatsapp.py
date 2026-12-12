@@ -40,6 +40,8 @@ class WhatsAppChannel(BaseChannel):
         access_token: str = "",
         *,
         phone_number_id: str = "",
+        allowed_senders: str = "",
+        require_authorized_senders: bool = False,
         bus: Optional[EventBus] = None,
     ) -> None:
         self._token = access_token or os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
@@ -47,6 +49,11 @@ class WhatsAppChannel(BaseChannel):
             "WHATSAPP_PHONE_NUMBER_ID",
             "",
         )
+        self._allowed_senders = (
+            allowed_senders
+            or os.environ.get("WHATSAPP_ALLOWED_SENDERS", "")
+        )
+        self._require_authorized_senders = require_authorized_senders
         self._bus = bus
         self._handlers: List[ChannelHandler] = []
         self._status = ChannelStatus.DISCONNECTED
@@ -124,6 +131,16 @@ class WhatsAppChannel(BaseChannel):
     def on_message(self, handler: ChannelHandler) -> None:
         """Register a callback for incoming messages."""
         self._handlers.append(handler)
+
+    def is_sender_allowed(self, sender: str) -> bool:
+        """Return whether a WhatsApp sender is authorized."""
+        from openjarvis.smart_home.auth import is_sender_allowed
+
+        return is_sender_allowed(
+            sender,
+            self._allowed_senders,
+            require_authorization=self._require_authorized_senders,
+        )
 
     # -- internal helpers -------------------------------------------------------
 

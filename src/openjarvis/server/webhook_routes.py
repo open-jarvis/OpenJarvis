@@ -7,12 +7,39 @@ import hashlib
 import hmac
 import json
 import logging
+import re
+import time
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
 from starlette.responses import PlainTextResponse
 
 logger = logging.getLogger(__name__)
+
+
+def _normalize_whatsapp_sender(sender: str) -> str:
+    value = str(sender or "").strip()
+    value = re.sub(r"(?i)^whatsapp:", "", value).strip()
+    if value.startswith("+"):
+        value = value[1:]
+    if "@s.whatsapp.net" in value.lower():
+        value = value.split("@", 1)[0]
+    digits = re.sub(r"[^0-9]", "", value)
+    if digits and re.search(r"[0-9]", value) and not re.search(r"[A-Za-z]", value):
+        return digits
+    return value.lower()
+
+
+def _whatsapp_sender_allowed(sender: str, allowed_senders: str) -> bool:
+    allowed = {
+        normalized
+        for item in str(allowed_senders or "").split(",")
+        if (normalized := _normalize_whatsapp_sender(item))
+    }
+    if not allowed:
+        return False
+    normalized_sender = _normalize_whatsapp_sender(sender)
+    return bool(normalized_sender and normalized_sender in allowed)
 
 
 def _log_task_exception(task: asyncio.Task) -> None:
@@ -88,6 +115,11 @@ def create_webhook_router(
     bluebubbles_password: str = "",
     whatsapp_verify_token: str = "",
     whatsapp_app_secret: str = "",
+    whatsapp_allowed_senders: str = "",
+    homeassistant_webhook_secret: str = "",
+    homeassistant_whatsapp_recipient: str = "",
+    homeassistant_whatsapp_channel: str = "",
+    homeassistant_allowed_events: str = "",
     sendblue_channel: Any = None,
 ) -> APIRouter:
     """Create a FastAPI router with webhook endpoints.
@@ -98,6 +130,11 @@ def create_webhook_router(
         bluebubbles_password: BlueBubbles server password.
         whatsapp_verify_token: WhatsApp verification token.
         whatsapp_app_secret: WhatsApp app secret for HMAC.
+        whatsapp_allowed_senders: Optional comma-separated WhatsApp sender allowlist.
+        homeassistant_webhook_secret: Shared secret for proactive HA events.
+        homeassistant_whatsapp_recipient: WhatsApp recipient for HA alerts.
+        homeassistant_whatsapp_channel: Channel type used to deliver HA alerts.
+        homeassistant_allowed_events: Optional comma-separated HA event allowlist.
         sendblue_channel: SendBlueChannel instance for reply-back.
     """
     router = APIRouter(prefix="/webhooks", tags=["webhooks"])
@@ -325,6 +362,9 @@ def create_webhook_router(
         if not whatsapp_app_secret:
             logger.error("WhatsApp webhook rejected: app secret not configured.")
             return Response("Webhook signature verification not configured", 403)
+        if not whatsapp_allowed_senders:
+            logger.error("WhatsApp webhook rejected: sender allowlist not configured.")
+            return Response("Sender allowlist not configured", 403)
         signature = request.headers.get("X-Hub-Signature-256", "")
         expected = (
             "sha256="
@@ -337,7 +377,10 @@ def create_webhook_router(
         if not hmac.compare_digest(signature, expected):
             return Response("Invalid signature", status_code=403)
 
-        payload = json.loads(body_bytes)
+        try:
+            payload = json.loads(body_bytes)
+        except json.JSONDecodeError:
+            return Response("Invalid JSON", status_code=400)
         for entry in payload.get("entry", []):
             for change in entry.get("changes", []):
                 value = change.get("value", {})
@@ -346,18 +389,195 @@ def create_webhook_router(
                         continue
                     sender = message.get("from", "")
                     text = message.get("text", {}).get("body", "")
+                    if not sender or not text:
+                        continue
 
-                    task = asyncio.create_task(
-                        asyncio.to_thread(
-                            bridge.handle_incoming,
+                    if whatsapp_allowed_senders:
+                        if not _whatsapp_sender_allowed(
                             sender,
-                            text,
+                            whatsapp_allowed_senders,
+                        ):
+                            logger.warning(
+                                "Rejected unauthorized WhatsApp Cloud sender"
+                            )
+                            continue
+
+                    active_bridge = bridge or getattr(
+                        request.app.state,
+                        "channel_bridge",
+                        None,
+                    )
+                    if not active_bridge:
+                        continue
+
+                    def _handle_and_send(
+                        sender_id: str = sender,
+                        message_text: str = text,
+                        active: Any = active_bridge,
+                    ) -> None:
+                        response = active.handle_incoming(
+                            sender_id,
+                            message_text,
                             "whatsapp",
                         )
+                        if not response:
+                            return
+                        if hasattr(active, "send_to"):
+                            active.send_to(
+                                "whatsapp",
+                                sender_id,
+                                response,
+                            )
+                        elif hasattr(active, "send"):
+                            active.send(sender_id, response)
+
+                    task = asyncio.create_task(
+                        asyncio.to_thread(_handle_and_send)
                     )
                     task.add_done_callback(_log_task_exception)
 
         return Response("OK", status_code=200)
+
+    # ----------------------------------------------------------
+    # Home Assistant proactive events
+    # ----------------------------------------------------------
+
+    @router.post("/homeassistant")
+    async def homeassistant_event(request: Request) -> Response:
+        if not homeassistant_webhook_secret:
+            logger.error(
+                "Home Assistant webhook rejected: secret not configured."
+            )
+            return Response(
+                "Webhook secret verification not configured",
+                status_code=403,
+            )
+
+        presented = request.headers.get(
+            "X-OpenJarvis-HomeAssistant-Secret",
+            "",
+        )
+        if not presented:
+            presented = request.headers.get(
+                "X-Home-Assistant-Token",
+                "",
+            )
+        if not presented:
+            authorization = request.headers.get("Authorization", "")
+            scheme, _, token = authorization.partition(" ")
+            if scheme.lower() == "bearer":
+                presented = token
+
+        if not hmac.compare_digest(
+            presented,
+            homeassistant_webhook_secret,
+        ):
+            return Response("Invalid Home Assistant webhook secret", 403)
+
+        try:
+            payload = await request.json()
+        except Exception:
+            return Response("Invalid JSON", status_code=400)
+        if not isinstance(payload, dict):
+            return Response("JSON body must be an object", status_code=400)
+
+        from openjarvis.smart_home.events import (
+            format_homeassistant_event,
+            normalize_homeassistant_event,
+        )
+
+        event = normalize_homeassistant_event(payload)
+        event_name = event["title"] or event["entity_id"] or "homeassistant_event"
+
+        allowed_events = {
+            item.strip().lower()
+            for item in homeassistant_allowed_events.split(",")
+            if item.strip()
+        }
+        if allowed_events:
+            candidates = {
+                str(payload.get("event_type", "")).strip().lower(),
+                str(payload.get("type", "")).strip().lower(),
+                str(payload.get("title", "")).strip().lower(),
+                str(payload["entity_id"]).strip().lower()
+                if event["entity_id"]
+                else "",
+            }
+            if not any(candidate in allowed_events for candidate in candidates):
+                return Response(
+                    json.dumps({"delivered": False, "reason": "event_not_allowed"}),
+                    status_code=202,
+                    media_type="application/json",
+                )
+
+        rate_key = f"{event_name}:{event['location']}:{event['timestamp']}"
+        rate_state = getattr(
+            request.app.state,
+            "_homeassistant_alert_timestamps",
+            None,
+        )
+        if rate_state is None:
+            import threading
+
+            rate_state = {}
+            rate_state["_lock"] = threading.Lock()
+            request.app.state._homeassistant_alert_timestamps = rate_state
+        lock = rate_state["_lock"]
+        now = time.time()
+        with lock:
+            last = rate_state.get(rate_key, 0)
+            if now - last < 300:
+                return Response(
+                    json.dumps({"delivered": False, "reason": "rate_limited"}),
+                    status_code=202,
+                    media_type="application/json",
+                )
+            rate_state[rate_key] = now
+
+        recipient = homeassistant_whatsapp_recipient
+        if not recipient:
+            for candidate in whatsapp_allowed_senders.split(","):
+                candidate = candidate.strip()
+                if candidate:
+                    recipient = candidate
+                    break
+
+        active_bridge = bridge or getattr(
+            request.app.state,
+            "channel_bridge",
+            None,
+        )
+        channel_type = homeassistant_whatsapp_channel
+        if not channel_type and active_bridge is not None:
+            available = active_bridge.list_channels()
+            if "whatsapp" in available:
+                channel_type = "whatsapp"
+            elif "whatsapp_baileys" in available:
+                channel_type = "whatsapp_baileys"
+
+        if not active_bridge or not recipient or not channel_type:
+            return Response(
+                json.dumps({"delivered": False, "reason": "not_configured"}),
+                status_code=202,
+                media_type="application/json",
+            )
+
+        message = format_homeassistant_event(payload)
+        delivered = False
+        if hasattr(active_bridge, "send_to"):
+            delivered = active_bridge.send_to(
+                channel_type,
+                recipient,
+                message,
+            )
+        elif hasattr(active_bridge, "send"):
+            delivered = active_bridge.send(recipient, message)
+
+        return Response(
+            json.dumps({"delivered": bool(delivered)}),
+            status_code=200 if delivered else 503,
+            media_type="application/json",
+        )
 
     # ----------------------------------------------------------
     # SendBlue (iMessage / SMS)

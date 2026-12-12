@@ -146,6 +146,16 @@ def load_mcp_tools_from_config(
 
             provider = MCPToolProvider(client)
             discovered = provider.discover()
+            try:
+                from openjarvis.smart_home.policy import mark_homeassistant_tools
+
+                discovered = mark_homeassistant_tools(discovered, name)
+            except Exception:
+                logger.debug(
+                    "Could not tag MCP tools for server '%s'",
+                    name,
+                    exc_info=True,
+                )
 
             include_tools = set(cfg.get("include_tools", []))
             exclude_tools = set(cfg.get("exclude_tools", []))
@@ -153,7 +163,7 @@ def load_mcp_tools_from_config(
                 discovered = [t for t in discovered if t.spec.name in include_tools]
             if exclude_tools:
                 discovered = [t for t in discovered if t.spec.name not in exclude_tools]
-            if allowed_names:
+            if allowed_names and "*" not in allowed_names:
                 discovered = [t for t in discovered if t.spec.name in allowed_names]
 
             tools.extend(discovered)

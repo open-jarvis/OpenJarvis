@@ -519,9 +519,12 @@ class SystemBuilder:
                         external_tools = self._discover_external_mcp(server_cfg)
                         self._mcp_tools.extend(external_tools)
                         if tool_names:
-                            external_tools = [
-                                t for t in external_tools if t.spec.name in tool_names
-                            ]
+                            if "*" not in tool_names:
+                                external_tools = [
+                                    t
+                                    for t in external_tools
+                                    if t.spec.name in tool_names
+                                ]
                         tools.extend(external_tools)
                     except Exception as exc:
                         logger.warning(
@@ -744,6 +747,16 @@ class SystemBuilder:
 
         provider = MCPToolProvider(client)
         discovered = provider.discover()
+        try:
+            from openjarvis.smart_home.policy import mark_homeassistant_tools
+
+            discovered = mark_homeassistant_tools(discovered, name)
+        except Exception:
+            logger.debug(
+                "Could not tag MCP tools for server '%s'",
+                name,
+                exc_info=True,
+            )
 
         include_tools = set(cfg.get("include_tools", []))
         exclude_tools = set(cfg.get("exclude_tools", []))

@@ -601,12 +601,21 @@ sessions_router = APIRouter(prefix="/v1/sessions", tags=["sessions"])
 async def list_sessions(request: Request, limit: int = 20):
     """List active sessions."""
     try:
-        from openjarvis.sessions.store import SessionStore
+        from openjarvis.core.config import load_config
+        from openjarvis.sessions.session import SessionStore
 
-        store = SessionStore()
-        sessions = store.recent(limit=limit)
-        items = [s.to_dict() if hasattr(s, "to_dict") else str(s) for s in sessions]
-        return {"sessions": items}
+        config = getattr(request.app.state, "config", None) or load_config()
+        store = SessionStore(
+            db_path=config.sessions.db_path,
+            max_age_hours=config.sessions.max_age_hours,
+            consolidation_threshold=config.sessions.consolidation_threshold,
+        )
+        try:
+            sessions = store.recent(limit=limit)
+            items = [session.to_dict() for session in sessions]
+            return {"sessions": items}
+        finally:
+            store.close()
     except Exception as exc:
         return {"sessions": [], "error": str(exc)}
 
@@ -615,13 +624,22 @@ async def list_sessions(request: Request, limit: int = 20):
 async def get_session(session_id: str, request: Request):
     """Get a specific session."""
     try:
-        from openjarvis.sessions.store import SessionStore
+        from openjarvis.core.config import load_config
+        from openjarvis.sessions.session import SessionStore
 
-        store = SessionStore()
-        session = store.get(session_id)
-        if session is None:
-            raise HTTPException(status_code=404, detail="Session not found")
-        return session.to_dict() if hasattr(session, "to_dict") else {"id": session_id}
+        config = getattr(request.app.state, "config", None) or load_config()
+        store = SessionStore(
+            db_path=config.sessions.db_path,
+            max_age_hours=config.sessions.max_age_hours,
+            consolidation_threshold=config.sessions.consolidation_threshold,
+        )
+        try:
+            session = store.get(session_id)
+            if session is None:
+                raise HTTPException(status_code=404, detail="Session not found")
+            return session.to_dict()
+        finally:
+            store.close()
     except HTTPException:
         raise
     except Exception as exc:

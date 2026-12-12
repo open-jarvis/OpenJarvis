@@ -148,6 +148,8 @@ class HeuristicRouter(RouterPolicy):
 
         # Rule 5: High urgency overrides everything → smallest model
         if context.urgency > 0.8:
+            if self._default and self._default in available:
+                return self._default
             return _smallest_model(available) or available[0]
 
         # Rule 1: Code detected → prefer model with code/coder in name
@@ -163,6 +165,8 @@ class HeuristicRouter(RouterPolicy):
         # Rule 2: Low complexity → prefer smaller model (checked before the math
         # rule so simple arithmetic doesn't escalate to the largest model)
         if context.complexity_score <= 0.20:
+            if self._default and self._default in available:
+                return self._default
             return _smallest_model(available) or available[0]
 
         # Rule 3: Math detected → prefer larger model

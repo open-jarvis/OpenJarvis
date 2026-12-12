@@ -546,9 +546,9 @@ def _exec_calendar_accept(payload: Dict[str, Any]) -> Tuple[bool, str]:
 
 # Matches: "abc123 yes", "yes abc123", "always yes abc123", "yes all", etc.
 _APPROVAL_RE = re.compile(
-    r"\b(?P<always>always\s+)?(?P<decision>yes|no|approve|deny)\s+(?P<target>[a-f0-9]{12}|all)\b"
+    r"\b(?P<always>always\s+)?(?P<decision>yes|no|approve|deny|כן|לא|אשר|אישור|מאשר|בטל|דחה)\s+(?P<target>[a-f0-9]{12}|all)\b"
     r"|"
-    r"\b(?P<target2>[a-f0-9]{12}|all)\s+(?P<always2>always\s+)?(?P<decision2>yes|no|approve|deny)\b",
+    r"\b(?P<target2>[a-f0-9]{12}|all)\s+(?P<always2>always\s+)?(?P<decision2>yes|no|approve|deny|כן|לא|אשר|אישור|מאשר|בטל|דחה)\b",
     re.IGNORECASE,
 )
 
@@ -579,7 +579,7 @@ def parse_approval_response(
         raw_decision = (m.group("decision") or m.group("decision2") or "").lower()
         always = bool(m.group("always") or m.group("always2"))
 
-        approved = raw_decision in ("yes", "approve")
+        approved = raw_decision in ("yes", "approve", "כן", "אשר", "אישור", "מאשר")
 
         if target == "all":
             pending = s.list_pending()

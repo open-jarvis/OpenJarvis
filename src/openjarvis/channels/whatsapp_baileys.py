@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import threading
@@ -70,11 +71,18 @@ class WhatsAppBaileysChannel(BaseChannel):
         auth_dir: str = "",
         assistant_name: str = "Jarvis",
         assistant_has_own_number: bool = False,
+        allowed_senders: str = "",
+        require_authorized_senders: bool = False,
         bus: Optional[EventBus] = None,
     ) -> None:
         self._auth_dir = auth_dir
         self._assistant_name = assistant_name
         self._assistant_has_own_number = assistant_has_own_number
+        self._allowed_senders = (
+            allowed_senders
+            or os.environ.get("WHATSAPP_ALLOWED_SENDERS", "")
+        )
+        self._require_authorized_senders = require_authorized_senders
         self._bus = bus
         self._handlers: List[ChannelHandler] = []
         self._status = ChannelStatus.DISCONNECTED
@@ -219,10 +227,15 @@ class WhatsAppBaileysChannel(BaseChannel):
             return False
 
         try:
+            jid = channel
+            if jid and "@" not in jid:
+                digits = "".join(character for character in jid if character.isdigit())
+                if digits:
+                    jid = f"{digits}@s.whatsapp.net"
             self._write_command(
                 {
                     "type": "send",
-                    "jid": channel,
+                    "jid": jid,
                     "text": content,
                 }
             )
@@ -243,6 +256,16 @@ class WhatsAppBaileysChannel(BaseChannel):
     def on_message(self, handler: ChannelHandler) -> None:
         """Register a callback for incoming messages."""
         self._handlers.append(handler)
+
+    def is_sender_allowed(self, sender: str) -> bool:
+        """Return whether a WhatsApp sender is authorized."""
+        from openjarvis.smart_home.auth import is_sender_allowed
+
+        return is_sender_allowed(
+            sender,
+            self._allowed_senders,
+            require_authorization=self._require_authorized_senders,
+        )
 
     # -- internal helpers -------------------------------------------------------
 
@@ -298,9 +321,13 @@ class WhatsAppBaileysChannel(BaseChannel):
             logger.info("WhatsApp QR code received -- scan to authenticate")
 
         elif event_type == "message":
+            sender = event.get("sender", "") or event.get("jid", "")
+            if not self.is_sender_allowed(sender):
+                logger.warning("Rejected unauthorized WhatsApp Baileys sender")
+                return
             cm = ChannelMessage(
                 channel="whatsapp_baileys",
-                sender=event.get("sender", ""),
+                sender=sender,
                 content=event.get("text", ""),
                 message_id=event.get("message_id", ""),
                 conversation_id=event.get("jid", ""),

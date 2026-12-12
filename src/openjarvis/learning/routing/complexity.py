@@ -45,6 +45,21 @@ _CREATIVE_PATTERNS = re.compile(
     r"\bcreate\b|\bdesign\b|\bdraft\b|\bcompose\b",
     re.IGNORECASE,
 )
+_HEBREW_CODE_PATTERNS = re.compile(
+    r"קוד|פונקציה|מחלקה|מחלקות|סקריפט|תסריט|תכנת|תתקן|דבג|קובץ",
+)
+_HEBREW_MATH_PATTERNS = re.compile(
+    r"חשב|פתור|משוואה|הוכחה|נגזרת|אינטגרל|מטריצה|חישוב|סיכום|הסתברות",
+)
+_HEBREW_REASONING_PATTERNS = re.compile(
+    r"הסבר|נתח|השווה|מדוע|למה|שלב[- ]בשלב|תכנן|הערך|הנמקה",
+)
+_HEBREW_MULTI_STEP_PATTERNS = re.compile(
+    r"\bשלב\s*\d|תחילה|ואז|לאחר מכן|בשלב הבא|לבסוף",
+)
+_HEBREW_CREATIVE_PATTERNS = re.compile(
+    r"כתוב|צור|עצב|נסח|טייטל|כותרת|שיר|סיפור|מאמר|דו.ח",
+)
 _MULTI_STEP_PAIRS = (
     (re.compile(r"\bthen\b", re.IGNORECASE), re.compile(r"\bthen\b", re.IGNORECASE)),
     (re.compile(r"\bfirst\b", re.IGNORECASE), re.compile(r"\bnext\b", re.IGNORECASE)),
@@ -141,8 +156,12 @@ def score_complexity(query: str) -> ComplexityResult:
     score += 0.20 * length_score
 
     # --- Domain signals (0–0.25) ---
-    has_code = bool(_CODE_PATTERNS.search(query))
-    has_math = bool(_MATH_PATTERNS.search(query))
+    has_code = bool(
+        _CODE_PATTERNS.search(query) or _HEBREW_CODE_PATTERNS.search(query)
+    )
+    has_math = bool(
+        _MATH_PATTERNS.search(query) or _HEBREW_MATH_PATTERNS.search(query)
+    )
     domain_score = 0.0
     if has_code:
         domain_score = max(domain_score, 0.7)
@@ -156,9 +175,16 @@ def score_complexity(query: str) -> ComplexityResult:
     score += 0.25 * domain_score
 
     # --- Reasoning signal (0–0.25) ---
-    has_reasoning = bool(_REASONING_PATTERNS.search(query))
-    has_multi_step = bool(_MULTI_STEP_PATTERNS.search(query)) or any(
-        _ordered_words(query, first, second) for first, second in _MULTI_STEP_PAIRS
+    has_reasoning = bool(
+        _REASONING_PATTERNS.search(query) or _HEBREW_REASONING_PATTERNS.search(query)
+    )
+    has_multi_step = bool(
+        _MULTI_STEP_PATTERNS.search(query)
+        or _HEBREW_MULTI_STEP_PATTERNS.search(query)
+        or any(
+            _ordered_words(query, first, second)
+            for first, second in _MULTI_STEP_PAIRS
+        )
     )
     reasoning_score = 0.0
     if has_reasoning:
@@ -188,10 +214,14 @@ def score_complexity(query: str) -> ComplexityResult:
     score += 0.15 * multi_score
 
     # --- Creative / generative signal (0–0.15) ---
-    has_creative = bool(_CREATIVE_PATTERNS.search(query)) or any(
-        _ordered_words(line, first, second)
-        for line in query.split("\n")
-        for first, second in _CREATIVE_PAIRS
+    has_creative = bool(
+        _CREATIVE_PATTERNS.search(query)
+        or _HEBREW_CREATIVE_PATTERNS.search(query)
+        or any(
+            _ordered_words(line, first, second)
+            for line in query.split("\n")
+            for first, second in _CREATIVE_PAIRS
+        )
     )
     creative_score = 0.7 if has_creative else 0.0
     signals["creative"] = creative_score

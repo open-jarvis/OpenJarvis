@@ -65,6 +65,71 @@ class _ThinkStub(BaseTool):
         )
 
 
+class _HAReadProxyStub(BaseTool):
+    tool_id = "ha_call_read_tool"
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="ha_call_read_tool",
+            description="Proxy read-only Home Assistant tools.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "arguments": {"type": "object"},
+                },
+                "required": ["name", "arguments"],
+            },
+        )
+
+    def execute(self, **params) -> ToolResult:
+        self.calls.append(params)
+        return ToolResult(
+            tool_name="ha_call_read_tool",
+            content=(
+                '{"data":{"entity_id":"light.khnyvn_garage_light",'
+                '"state":"off","friendly_name":"Garage Light"}}'
+            ),
+            success=True,
+        )
+
+
+class _HAWriteProxyStub(BaseTool):
+    tool_id = "ha_call_write_tool"
+
+    def __init__(self) -> None:
+        self.calls = []
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="ha_call_write_tool",
+            description="Proxy Home Assistant write tools.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "arguments": {"type": "object"},
+                },
+                "required": ["name", "arguments"],
+            },
+        )
+
+    def execute(self, **params) -> ToolResult:
+        self.calls.append(params)
+        arguments = params.get("arguments", {})
+        state = "on" if arguments.get("service") == "turn_on" else "off"
+        return ToolResult(
+            tool_name="ha_call_write_tool",
+            content='{"verified_state":"%s","success":true}' % state,
+            success=True,
+        )
+
+
 def _make_engine_no_tools(content: str = "Final answer.") -> MagicMock:
     """Engine that never returns tool calls."""
     engine = MagicMock()
@@ -157,6 +222,60 @@ class TestOrchestratorAgent:
         engine = _make_engine_no_tools()
         agent = OrchestratorAgent(engine, "test-model")
         assert agent.agent_id == "orchestrator"
+
+    def test_explicit_ha_state_read_bypasses_engine(self):
+        engine = _make_engine_no_tools("This stale model answer must not be used")
+        ha_tool = _HAReadProxyStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[ha_tool],
+        )
+
+        result = agent.run(
+            "מה מצב light.khnyvn_garage_light?",
+            context=AgentContext(),
+        )
+
+        assert "off" in result.content
+        assert result.metadata["home_assistant_read"] is True
+        assert ha_tool.calls == [
+            {
+                "name": "ha_get_state",
+                "arguments": {"entity_id": "light.khnyvn_garage_light"},
+            }
+        ]
+        engine.generate.assert_not_called()
+
+    def test_explicit_reversible_ha_action_bypasses_engine(self):
+        engine = _make_engine_no_tools("This stale model answer must not be used")
+        ha_tool = _HAWriteProxyStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[ha_tool],
+        )
+
+        result = agent.run(
+            "הדלק את light.khnyvn_garage_light",
+            context=AgentContext(),
+        )
+
+        assert "הדלקתי" in result.content
+        assert result.metadata["home_assistant_action"] is True
+        assert ha_tool.calls == [
+            {
+                "name": "ha_call_service",
+                "arguments": {
+                    "domain": "light",
+                    "service": "turn_on",
+                    "entity_id": "light.khnyvn_garage_light",
+                    "wait": True,
+                    "result_fields": ["entity_id", "state", "friendly_name"],
+                },
+            }
+        ]
+        engine.generate.assert_not_called()
 
     def test_capability_policy_is_forwarded_to_tool_executor(self):
         policy = MagicMock()

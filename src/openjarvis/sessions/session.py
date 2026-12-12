@@ -30,6 +30,13 @@ class SessionIdentity:
         default_factory=dict,
     )
 
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "user_id": self.user_id,
+            "display_name": self.display_name,
+            "channel_ids": dict(self.channel_ids),
+        }
+
 
 @dataclass(slots=True)
 class SessionMessage:
@@ -40,6 +47,15 @@ class SessionMessage:
     channel: str = ""
     timestamp: float = 0.0
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "role": self.role,
+            "content": self.content,
+            "channel": self.channel,
+            "timestamp": self.timestamp,
+            "metadata": dict(self.metadata),
+        }
 
 
 @dataclass
@@ -63,6 +79,16 @@ class Session:
             )
         )
         self.last_activity = time.time()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "identity": self.identity.to_dict() if self.identity else None,
+            "messages": [message.to_dict() for message in self.messages],
+            "created_at": self.created_at,
+            "last_activity": self.last_activity,
+            "metadata": dict(self.metadata),
+        }
 
 
 def _db_locked(method):
@@ -367,6 +393,34 @@ class SessionStore:
                 )
             )
         return sessions
+
+    @_db_locked
+    def get(self, session_id: str) -> Optional[Session]:
+        """Get one session and load its message history."""
+        row = self._conn.execute(
+            "SELECT session_id, user_id, display_name,"
+            " channel_ids, created_at, last_activity,"
+            " metadata FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return Session(
+            session_id=row[0],
+            identity=SessionIdentity(
+                user_id=row[1],
+                display_name=row[2] or "",
+                channel_ids=json.loads(row[3]) if row[3] else {},
+            ),
+            messages=self._load_messages(row[0]),
+            created_at=row[4] or 0.0,
+            last_activity=row[5] or 0.0,
+            metadata=json.loads(row[6]) if row[6] else {},
+        )
+
+    def recent(self, *, limit: int = 50) -> List[Session]:
+        """Compatibility alias for API and channel consumers."""
+        return self.list_sessions(active_only=False, limit=limit)
 
     def _load_messages(self, session_id: str) -> List[SessionMessage]:
         rows = self._conn.execute(

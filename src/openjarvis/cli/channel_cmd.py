@@ -73,6 +73,13 @@ def _get_channel(
             kwargs["access_token"] = wac.access_token
         if wac.phone_number_id:
             kwargs["phone_number_id"] = wac.phone_number_id
+        if getattr(wac, "allowed_senders", ""):
+            kwargs["allowed_senders"] = wac.allowed_senders
+        kwargs["require_authorized_senders"] = getattr(
+            wac,
+            "require_authorized_senders",
+            False,
+        )
     elif key == "signal":
         sgc = config.channel.signal
         if sgc.api_url:
@@ -134,6 +141,13 @@ def _get_channel(
         if wbc.assistant_name:
             kwargs["assistant_name"] = wbc.assistant_name
         kwargs["assistant_has_own_number"] = wbc.assistant_has_own_number
+        if getattr(wbc, "allowed_senders", ""):
+            kwargs["allowed_senders"] = wbc.allowed_senders
+        kwargs["require_authorized_senders"] = getattr(
+            wbc,
+            "require_authorized_senders",
+            False,
+        )
     elif key == "sendblue":
         import os
 

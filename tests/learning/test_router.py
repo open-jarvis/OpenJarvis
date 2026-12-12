@@ -129,6 +129,20 @@ class TestHeuristicRouter:
         assert ctx.complexity_score == 0.20
         assert router.select_model(ctx) == "small"
 
+    def test_configured_default_prefers_low_complexity(self) -> None:
+        _register_models()
+        router = HeuristicRouter(
+            available_models=["small", "large", "coder"],
+            default_model="large",
+            fallback_model="large",
+        )
+        ctx = RoutingContext(
+            query="הדלק את האור",
+            query_length=12,
+            complexity_score=0.10,
+        )
+        assert router.select_model(ctx) == "large"
+
     def test_high_complexity_prefers_large(self) -> None:
         _register_models()
         router = HeuristicRouter(

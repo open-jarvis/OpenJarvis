@@ -12,6 +12,8 @@ from openjarvis.core.config import (
     SlackChannelConfig,
     TelegramChannelConfig,
     WebhookChannelConfig,
+    WhatsAppBaileysChannelConfig,
+    WhatsAppChannelConfig,
     load_config,
 )
 
@@ -61,6 +63,19 @@ class TestChannelConfig:
         assert cfg.username == ""
         assert cfg.password == ""
         assert cfg.use_tls is True
+
+    def test_whatsapp_defaults(self):
+        cfg = WhatsAppChannelConfig()
+        assert cfg.access_token == ""
+        assert cfg.phone_number_id == ""
+        assert cfg.allowed_senders == ""
+        assert cfg.require_authorized_senders is False
+
+    def test_whatsapp_baileys_defaults(self):
+        cfg = WhatsAppBaileysChannelConfig()
+        assert cfg.auth_dir == ""
+        assert cfg.allowed_senders == ""
+        assert cfg.require_authorized_senders is False
 
 
 class TestTomlLoading:
@@ -216,3 +231,27 @@ class TestBuildChannelKwargs:
         cfg = ChannelConfig()
         kwargs = build_channel_kwargs(cfg, "telegram")
         assert "allowed_chat_ids" not in kwargs
+
+    def test_whatsapp_forwards_authorization_fields(self):
+        from openjarvis.system._channel_kwargs import build_channel_kwargs
+
+        cfg = ChannelConfig()
+        cfg.whatsapp.access_token = "token"
+        cfg.whatsapp.phone_number_id = "phone-id"
+        cfg.whatsapp.allowed_senders = "972501234567"
+        cfg.whatsapp.require_authorized_senders = True
+        kwargs = build_channel_kwargs(cfg, "whatsapp")
+        assert kwargs["access_token"] == "token"
+        assert kwargs["phone_number_id"] == "phone-id"
+        assert kwargs["allowed_senders"] == "972501234567"
+        assert kwargs["require_authorized_senders"] is True
+
+    def test_whatsapp_baileys_forwards_authorization_fields(self):
+        from openjarvis.system._channel_kwargs import build_channel_kwargs
+
+        cfg = ChannelConfig()
+        cfg.whatsapp_baileys.allowed_senders = "972501234567"
+        cfg.whatsapp_baileys.require_authorized_senders = True
+        kwargs = build_channel_kwargs(cfg, "whatsapp_baileys")
+        assert kwargs["allowed_senders"] == "972501234567"
+        assert kwargs["require_authorized_senders"] is True
