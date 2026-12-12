@@ -39,24 +39,25 @@ def sidecar_download(tmp_path):
         bundle.writestr("LICENSE", b"license notice")
         bundle.writestr("lib/ollama/llama-server.exe", pe_executable(0xAA64))
         bundle.writestr("lib/ollama/ggml-cpu.dll", b"CPU runtime")
-    stubs = tmp_path / "stubs"
-    stubs.mkdir()
-    curl = stubs / "curl"
-    curl.write_text(
-        '#!/bin/bash\nfor arg in "$@"; do\n'
-        '  case "$arg" in https:*) printf "%s" "$arg" > "$TEST_URL";; esac\n'
-        'done\nwhile [ "$1" != "-o" ]; do shift; done\n'
-        'cp "$TEST_ARCHIVE" "$2"\n'
+    # Git Bash prepends its own /usr/bin to PATH, so PATH-based shims for
+    # ``curl`` and ``uname`` are unreliable. BASH_ENV functions override those
+    # commands for the non-interactive shell that runs the download script.
+    bash_env = tmp_path / "bash-env.sh"
+    bash_env.write_text(
+        "curl() {\n"
+        '  for arg in "$@"; do\n'
+        '    case "$arg" in https:*) printf "%s" "$arg" > "$TEST_URL";; esac\n'
+        "  done\n"
+        '  while [ "$1" != "-o" ]; do shift; done\n'
+        '  cp "$TEST_ARCHIVE" "$2"\n'
+        "}\n"
+        "uname() {\n"
+        '  case "$1" in -m) echo x86_64;; -s) echo MINGW64_NT;; esac\n'
+        "}\n"
     )
-    curl.chmod(0o755)
-    uname = stubs / "uname"
-    uname.write_text(
-        '#!/bin/bash\ncase "$1" in -m) echo x86_64;; -s) echo MINGW64_NT;; esac\n'
-    )
-    uname.chmod(0o755)
     env = {
         **os.environ,
-        "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}",
+        "BASH_ENV": str(bash_env),
         "TEST_ARCHIVE": str(archive),
         "TEST_URL": str(tmp_path / "url"),
         "PROCESSOR_ARCHITECTURE": "AMD64",
@@ -67,7 +68,12 @@ def sidecar_download(tmp_path):
 
 def download(script, env, *args):
     return subprocess.run(
-        ["bash", str(script), *args], env=env, capture_output=True, text=True
+        ["bash", str(script), *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
     )
 
 

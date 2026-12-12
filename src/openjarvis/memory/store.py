@@ -32,6 +32,10 @@ if sys.platform != "win32":
 _WINDOWS_LOCK_RETRY_SECONDS = 0.01
 _WINDOWS_LOCK_RETRY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
 _WINDOWS_LOCK_RETRY_WINERRORS = {33}  # ERROR_LOCK_VIOLATION
+# A destination file can briefly stay open after another writer releases the
+# cross-process lock (antivirus/indexer handles, delayed close). Retry those
+# transient sharing violations instead of losing a flush.
+_WINDOWS_REPLACE_WINERRORS = {5, 32, 33}  # access denied / sharing / lock violation
 
 
 def _lock_windows_blocking(
@@ -69,6 +73,25 @@ def _unlock_windows(file_obj: Any, *, locking_api: Any | None = None) -> None:
 
     file_obj.seek(0)
     locking_api.locking(file_obj.fileno(), locking_api.LK_UNLCK, 1)
+
+
+def _replace_file(src: str, dst: Path) -> None:
+    """Atomically replace *dst*, tolerating brief Windows sharing locks."""
+    if sys.platform != "win32":
+        os.replace(src, dst)
+        return
+    for attempt in range(50):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if (
+                getattr(exc, "winerror", None) in _WINDOWS_REPLACE_WINERRORS
+                and attempt < 49
+            ):
+                time.sleep(_WINDOWS_LOCK_RETRY_SECONDS)
+                continue
+            raise
 
 
 def _default_fact_path() -> Path:
@@ -287,7 +310,7 @@ class LocalFactStore(FactStore):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
                 tmp_f.write(payload)
-            os.replace(tmp_name, self._path)
+            _replace_file(tmp_name, self._path)
         except BaseException:
             try:
                 os.unlink(tmp_name)
