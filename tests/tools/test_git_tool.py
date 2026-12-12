@@ -585,3 +585,71 @@ class TestCliFallbackWhenRustMissing:
             result = GitStatusTool().execute(repo_path=str(tmp_path))
         assert result.success is False
         assert "not a git repository" in result.content
+
+
+# ---------------------------------------------------------------------------
+# git output is UTF-8, whatever the locale code page is
+# ---------------------------------------------------------------------------
+
+
+class TestCliFallbackDecodesUtf8:
+    """``git diff`` / ``git log`` print UTF-8. ``subprocess.run(text=True)``
+    without an encoding decodes with the locale code page (cp1252 on a default
+    Windows install); a byte undefined there (0x9D in U+2764) is raised in the
+    reader thread, ``result.stdout`` is ``None`` and the tool crashed. The
+    fixture emulates that locale so the test fails on any OS without the fix."""
+
+    @staticmethod
+    def _cp1252_locale(monkeypatch):
+        real_run = subprocess.run
+
+        def run(*args, **kwargs):
+            if kwargs.get("text") and not kwargs.get("encoding"):
+                kwargs.pop("text")
+                kwargs["encoding"] = "cp1252"
+            return real_run(*args, **kwargs)
+
+        monkeypatch.setattr("openjarvis.tools.git_tool.subprocess.run", run)
+
+    @staticmethod
+    def _no_rust():
+        return patch(
+            "openjarvis.tools.git_tool.get_rust_module",
+            side_effect=ImportError("No module named 'openjarvis_rust'"),
+        )
+
+    def test_git_diff_with_non_cp1252_character(self, tmp_path, monkeypatch):
+        _init_repo(tmp_path)
+        (tmp_path / "README.md").write_bytes("# Test Repo\nI ❤ it\n".encode())
+        self._cp1252_locale(monkeypatch)
+        with self._no_rust():
+            result = GitDiffTool().execute(repo_path=str(tmp_path))
+        assert result.success is True
+        assert "I ❤ it" in result.content
+
+    def test_git_log_with_non_cp1252_character(self, tmp_path, monkeypatch):
+        _init_repo(tmp_path)
+        (tmp_path / "README.md").write_text("changed\n")
+        env_commit = subprocess.run(
+            ["git", "commit", "-a", "-m", "café ❤ 日本"],
+            cwd=str(tmp_path),
+            capture_output=True,
+        )
+        assert env_commit.returncode == 0
+        self._cp1252_locale(monkeypatch)
+        with self._no_rust():
+            result = GitLogTool().execute(repo_path=str(tmp_path))
+        assert result.success is True
+        assert "café ❤ 日本" in result.content
+
+    def test_git_diff_with_non_utf8_bytes(self, tmp_path, monkeypatch):
+        # A latin-1 file in the repo: the byte E9 is not valid UTF-8. Without
+        # errors="replace" the decode fails in the reader thread and stdout
+        # is None again.
+        _init_repo(tmp_path)
+        (tmp_path / "README.md").write_bytes(b"# Test Repo\ncaf\xe9\n")
+        self._cp1252_locale(monkeypatch)
+        with self._no_rust():
+            result = GitDiffTool().execute(repo_path=str(tmp_path))
+        assert result.success is True
+        assert "caf�" in result.content
