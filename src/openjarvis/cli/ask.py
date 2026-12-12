@@ -188,7 +188,12 @@ def _run_research(
         elif etype == "search_result":
             n = event.get("num_hits", 0)
             label = "result" if n == 1 else "results"
-            trace.print(f"  [dim]↳ Found {n} {label}[/dim]")
+            note = (
+                " (none in that date range — date filter dropped)"
+                if "time_range" in (event.get("relaxed_filters") or [])
+                else ""
+            )
+            trace.print(f"  [dim]↳ Found {n} {label}{note}[/dim]")
         elif etype == "clarify_call":
             q = event.get("question", "") or ""
             trace.print(f"  [dim]↳ Clarifying:[/dim] [dim italic]{q}[/dim italic]")
