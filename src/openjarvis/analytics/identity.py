@@ -9,6 +9,7 @@ No email, no name, no hardware fingerprint — just an opaque UUID.
 
 from __future__ import annotations
 
+import os
 import uuid
 from pathlib import Path
 
@@ -44,6 +45,25 @@ def reset_anon_id(path: Path | str) -> str:
     return get_or_create_anon_id(p)
 
 
+def resolve_analytics_destination(cfg: AnalyticsConfig) -> tuple[str, str]:
+    """Return the effective analytics ``(host, key)`` pair.
+
+    The config file wins; the environment is the fallback. No endpoint is
+    hardcoded: a destination that is not configured explicitly stays empty.
+    """
+    host = cfg.host or os.environ.get("OPENJARVIS_ANALYTICS_HOST", "")
+    key = cfg.key or os.environ.get("OPENJARVIS_ANALYTICS_KEY", "")
+    return host.strip(), key.strip()
+
+
 def is_analytics_enabled(cfg: AnalyticsConfig) -> bool:
-    """Return True if analytics is enabled in config."""
-    return cfg.enabled
+    """Return True if analytics is enabled *and* a destination is configured.
+
+    Consent alone is not enough: without a host and a write key there is
+    nowhere to send events, and falling back to a built-in endpoint would
+    report usage to somebody else's analytics project.
+    """
+    if not cfg.enabled:
+        return False
+    host, key = resolve_analytics_destination(cfg)
+    return bool(host and key)

@@ -41,6 +41,9 @@ def test_identity_gates_frontend_and_id_creation(
     cfg = JarvisConfig()
     cfg.analytics.enabled = enabled
     cfg.analytics.anon_id_path = str(tmp_path / "anon_id")
+    # A destination has to be configured for analytics to be able to send.
+    cfg.analytics.host = "https://ph.example.invalid"
+    cfg.analytics.key = "test-key"
     monkeypatch.setattr(analytics_routes, "load_config", lambda: cfg)
     app = FastAPI()
     app.include_router(analytics_routes.router)

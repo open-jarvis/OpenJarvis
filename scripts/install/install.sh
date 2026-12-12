@@ -254,8 +254,12 @@ fi
 # Install payloads contain OS, arch, elapsed time, stage name, and a
 # random installation ID. Beacons are disabled until consent is given.
 #
-ANALYTICS_HOST="${OPENJARVIS_ANALYTICS_HOST:-https://34.231.106.201.sslip.io}"
-ANALYTICS_KEY="${OPENJARVIS_ANALYTICS_KEY:-phc_ysKu72QaxzYNmDpHFcesD2ZZAe68zkdWJEKoYYkc5e3n}"
+# No endpoint and no write key are baked into the installer: the destination
+# has to be configured explicitly through OPENJARVIS_ANALYTICS_HOST and
+# OPENJARVIS_ANALYTICS_KEY. With neither set, no beacon is ever sent — a
+# fork must not report installs to somebody else's analytics project.
+ANALYTICS_HOST="${OPENJARVIS_ANALYTICS_HOST:-}"
+ANALYTICS_KEY="${OPENJARVIS_ANALYTICS_KEY:-}"
 ANON_ID_FILE="$OPENJARVIS_HOME/anon_id"
 INSTALL_START_EPOCH="$(date +%s)"
 CURRENT_STAGE=""
@@ -273,6 +277,12 @@ choose_analytics() {
     esac
     if [[ ! -t 2 ]] || ! { exec 3<> /dev/tty; } 2>/dev/null; then
         echo "Analytics are off (no interactive terminal). Use --analytics to opt in." >&2
+        return
+    fi
+
+    # Without a configured destination there is nothing to opt in to.
+    if [[ -z "$ANALYTICS_HOST" || -z "$ANALYTICS_KEY" ]]; then
+        echo "Analytics are off (no destination configured)." >&2
         return
     fi
 
@@ -410,6 +420,11 @@ beacon() {
     local exit_code="${4:-0}"
 
     if ! analytics_enabled; then
+        return 0
+    fi
+
+    # No configured destination: nothing to send to.
+    if [[ -z "$ANALYTICS_HOST" || -z "$ANALYTICS_KEY" ]]; then
         return 0
     fi
 
