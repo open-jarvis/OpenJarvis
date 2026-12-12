@@ -79,10 +79,78 @@ def voice_preferences(config: "JarvisConfig") -> tuple[str, str, float]:
     )
 
 
+def tts_model_for(config: "JarvisConfig") -> str:
+    """Resolve optional ``speech.tts_model`` override from *config*."""
+    speech = getattr(config, "speech", None)
+    return (getattr(speech, "tts_model", "") or "").strip()
+
+
+def synthesize_with_fallback(
+    text: str,
+    *,
+    config: Optional["JarvisConfig"] = None,
+    output_format: str = "mp3",
+    speed: Optional[float] = None,
+    allow_terminal_print: bool = True,
+) -> tuple[Optional[Any], str, Optional[str]]:
+    """Synthesize *text* via the configured TTS backend with graceful fallback.
+
+    Tries the configured backend (e.g. ``elevenlabs`` using ``speech.voice_id``
+    and ``speech.tts_model``), falls back to any other healthy TTS backend
+    (such as local ``kokoro``), and finally falls back to a clean terminal
+    message if no backend is available or quota/auth fails.
+
+    Returns ``(tts_result_or_none, active_backend_name, fallback_reason)``.
+    """
+    from openjarvis.core.config import load_config
+
+    cfg = config if config is not None else load_config()
+    preferred, voice_id, cfg_speed = voice_preferences(cfg)
+    tts_model = tts_model_for(cfg)
+    effective_speed = cfg_speed if speed is None else speed
+
+    attempted: set[str] = set()
+    last_error: Optional[str] = None
+
+    while (backend := get_tts_backend(preferred, attempted=attempted)) is not None:
+        active = getattr(backend, "backend_id", "") or ""
+        synth_kwargs: dict[str, Any] = {
+            "output_format": output_format,
+            "speed": effective_speed,
+        }
+        if active == preferred:
+            if voice_id:
+                synth_kwargs["voice_id"] = voice_id
+            if active == "elevenlabs" and tts_model:
+                synth_kwargs["model"] = tts_model
+        else:
+            fallback_voice = default_voice_for(active)
+            if fallback_voice:
+                synth_kwargs["voice_id"] = fallback_voice
+
+        try:
+            result = backend.synthesize(text, **synth_kwargs)
+            return result, active, last_error
+        except Exception as exc:
+            last_error = str(exc)
+            logger.warning("TTS backend %r failed (%s); trying fallback", active, exc)
+            continue
+
+    reason = (
+        last_error
+        or f"TTS backend {preferred!r} unavailable (missing API key or backend)"
+    )
+    if allow_terminal_print:
+        print(f"[Jarvis Voice Fallback] {text}")
+    return None, "terminal", reason
+
+
 __all__ = [
     "BACKEND_DEFAULT_VOICE",
     "TTS_BACKEND_ORDER",
     "default_voice_for",
     "get_tts_backend",
+    "synthesize_with_fallback",
+    "tts_model_for",
     "voice_preferences",
 ]
