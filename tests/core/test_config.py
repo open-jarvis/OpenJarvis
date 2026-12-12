@@ -555,6 +555,7 @@ class TestWhatsAppBaileysChannelConfig:
         assert wc.auth_dir == ""
         assert wc.assistant_name == "Jarvis"
         assert wc.assistant_has_own_number is False
+        assert wc.allowed_senders == ""
 
     def test_custom_values(self) -> None:
         wc = WhatsAppBaileysChannelConfig(

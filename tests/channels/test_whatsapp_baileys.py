@@ -331,3 +331,157 @@ class TestReaderLoop:
             }
         )
         bad_handler.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Sender allow-list
+# ---------------------------------------------------------------------------
+
+OWNER = "15550001111"
+LID = "123456789012345"
+
+
+def _event(jid, sender, alt="", text="hi"):
+    return {
+        "type": "message",
+        "jid": jid,
+        "sender": sender,
+        "sender_alt": alt,
+        "text": text,
+        "message_id": "m1",
+    }
+
+
+def _channel(tmp_path, allowed=OWNER):
+    ch = WhatsAppBaileysChannel(auth_dir=str(tmp_path), allowed_senders=allowed)
+    received = []
+    ch.on_message(received.append)
+    return ch, received
+
+
+def _map(tmp_path, lid=LID, content=json.dumps(OWNER)):
+    (tmp_path / f"lid-mapping-{lid}_reverse.json").write_text(content)
+
+
+class TestSenderAllowList:
+    def test_open_by_default(self, tmp_path):
+        ch, got = _channel(tmp_path, allowed="")
+        ch._handle_bridge_event(_event("x@g.us", "y@s.whatsapp.net"))
+        assert len(got) == 1
+
+    def test_listed_phone_dm_passes(self, tmp_path):
+        ch, got = _channel(tmp_path)
+        jid = f"{OWNER}@s.whatsapp.net"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert len(got) == 1
+
+    def test_listed_phone_dm_with_device_suffix_passes(self, tmp_path):
+        ch, got = _channel(tmp_path)
+        ch._handle_bridge_event(
+            _event(f"{OWNER}@s.whatsapp.net", f"{OWNER}:7@s.whatsapp.net")
+        )
+        assert len(got) == 1
+
+    def test_plus_in_config_is_ignored(self, tmp_path):
+        ch, got = _channel(tmp_path, allowed=f" +{OWNER} , 4915000000000")
+        jid = f"{OWNER}@s.whatsapp.net"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert len(got) == 1
+
+    def test_unlisted_phone_dropped(self, tmp_path):
+        ch, got = _channel(tmp_path)
+        jid = "15559998888@s.whatsapp.net"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert got == []
+
+    def test_lid_resolved_through_sender_alt(self, tmp_path):
+        ch, got = _channel(tmp_path)
+        jid = f"{LID}@lid"
+        ch._handle_bridge_event(_event(jid, jid, alt=f"{OWNER}:3@s.whatsapp.net"))
+        assert len(got) == 1
+
+    def test_lid_resolved_through_mapping_file(self, tmp_path):
+        _map(tmp_path)
+        ch, got = _channel(tmp_path)
+        jid = f"{LID}:7@lid"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert len(got) == 1
+
+    def test_alt_that_is_a_lid_is_not_trusted(self, tmp_path):
+        ch, got = _channel(tmp_path)
+        jid = f"{LID}@lid"
+        ch._handle_bridge_event(_event(jid, jid, alt="999@lid"))
+        assert got == []
+
+    def test_lid_without_alt_or_mapping_dropped(self, tmp_path):
+        ch, got = _channel(tmp_path)
+        jid = f"{LID}@lid"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert got == []
+
+    @pytest.mark.parametrize("content", ["not json", '"abc"', "{}", "[]", ""])
+    def test_bad_mapping_file_dropped(self, tmp_path, content):
+        _map(tmp_path, content=content)
+        ch, got = _channel(tmp_path)
+        jid = f"{LID}@lid"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert got == []
+
+    def test_lid_mapped_to_unlisted_number_dropped(self, tmp_path):
+        _map(tmp_path, content=json.dumps("15559998888"))
+        ch, got = _channel(tmp_path)
+        jid = f"{LID}@lid"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert got == []
+
+    def test_group_message_from_listed_member_dropped(self, tmp_path):
+        _map(tmp_path)
+        ch, got = _channel(tmp_path)
+        group = "120363000000000000@g.us"
+        ch._handle_bridge_event(_event(group, f"{OWNER}@s.whatsapp.net"))
+        ch._handle_bridge_event(
+            _event(group, f"{LID}@lid", alt=f"{OWNER}@s.whatsapp.net")
+        )
+        assert got == []
+
+    @pytest.mark.parametrize(
+        "jid,sender",
+        [
+            ("status@broadcast", f"{OWNER}@s.whatsapp.net"),
+            ("1203@newsletter", "1203@newsletter"),
+            (f"{OWNER}@hosted", f"{OWNER}@hosted"),
+            (f"{OWNER}@s.whatsapp.net", ""),
+            ("", ""),
+        ],
+    )
+    def test_non_direct_or_empty_dropped(self, tmp_path, jid, sender):
+        ch, got = _channel(tmp_path)
+        ch._handle_bridge_event(_event(jid, sender))
+        assert got == []
+
+    def test_rejection_logs_id_not_content(self, tmp_path, caplog):
+        ch, got = _channel(tmp_path)
+        jid = f"{LID}@lid"
+        with caplog.at_level("WARNING"):
+            ch._handle_bridge_event(_event(jid, jid, text="secret text"))
+        assert LID in caplog.text
+        assert "secret text" not in caplog.text
+
+    def test_dropped_message_does_not_reach_bus(self, tmp_path):
+        bus = EventBus()
+        seen = []
+        bus.subscribe(EventType.CHANNEL_MESSAGE_RECEIVED, seen.append)
+        ch = WhatsAppBaileysChannel(
+            auth_dir=str(tmp_path), allowed_senders=OWNER, bus=bus
+        )
+        jid = "15559998888@s.whatsapp.net"
+        ch._handle_bridge_event(_event(jid, jid))
+        assert seen == []
+
+    def test_open_channel_warns_on_connect(self, caplog):
+        ch = WhatsAppBaileysChannel()
+        with patch.object(ch, "_ensure_bridge", return_value="/x/bridge.js"):
+            with patch("subprocess.Popen"), caplog.at_level("WARNING"):
+                ch.connect()
+                ch.disconnect()
+        assert "no allowed_senders" in caplog.text
