@@ -400,3 +400,58 @@ def test_build_memory_service_falls_back_to_default_model(tmp_path):
     )
     svc = build_memory_service(cfg, object(), "active-model")
     assert isinstance(svc, MemoryService)
+
+
+def test_stop_finishes_slow_pending_extraction(tmp_path):
+    """An exchange submitted just before exit is still extracted and stored.
+
+    Extraction is a model call that can take tens of seconds on CPU-only
+    hardware; ``jarvis chat`` stops the service right after the last reply,
+    so stop() must wait for the queued work instead of giving up after a
+    fixed couple of seconds.
+    """
+    gate = threading.Event()
+    extractor = FakeExtractor(["User is allergic to hazelnuts"], gate=gate)
+    svc = _service(tmp_path, extractor, shutdown_timeout=5.0)
+    svc.start()
+    assert svc.submit("I'm allergic to hazelnuts", "Noted.") is True
+    assert _wait_until(lambda: extractor.calls)  # extraction in flight
+    assert svc.pending == 1
+    threading.Timer(0.3, gate.set).start()
+
+    assert svc.stop() is True
+    assert [f.text for f in svc.list_facts()] == ["User is allergic to hazelnuts"]
+    assert svc.pending == 0
+
+
+def test_stop_reports_timeout_when_extraction_outlives_it(tmp_path):
+    gate = threading.Event()
+    extractor = FakeExtractor(["User likes tea"], gate=gate)
+    svc = _service(tmp_path, extractor, shutdown_timeout=0.05)
+    svc.start()
+    try:
+        assert svc.submit("I like tea", "Noted.") is True
+        assert _wait_until(lambda: extractor.calls)
+        assert svc.stop() is False
+        assert svc.is_running is False
+    finally:
+        gate.set()
+
+
+def test_stop_when_not_running_reports_drained(tmp_path):
+    svc = _service(tmp_path, FakeExtractor())
+    assert svc.stop() is True
+
+
+def test_build_memory_service_passes_shutdown_timeout(tmp_path):
+    cfg = SimpleNamespace(
+        memory=StorageConfig(
+            enabled=True,
+            extraction_model="m",
+            facts_path=str(tmp_path / "facts.jsonl"),
+            shutdown_timeout=12.5,
+        )
+    )
+    svc = build_memory_service(cfg, object(), "fallback-model")
+    assert svc is not None
+    assert svc._shutdown_timeout == 12.5
