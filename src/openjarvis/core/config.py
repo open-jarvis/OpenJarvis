@@ -1632,10 +1632,16 @@ class SpeechConfig:
     # voice IDs are not portable between backends, so if voice output falls
     # back to a different backend that backend's own default voice is used.
     # Kokoro IDs: bm_george / bm_lewis (British male), bf_emma / bf_isabella
-    # (British female), af_* / am_* (American).
-    tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
+    # (British female), af_* / am_* (American), ff_siwis (French).
+    # Piper IDs name a voice from the Piper voice catalog, e.g.
+    # fr_FR-tom-medium or en_US-lessac-medium; it is downloaded on first use.
+    # tts_backend: "kokoro", "piper", "openai_tts", "cartesia", "elevenlabs"
+    tts_backend: str = "kokoro"
     voice_id: str = "bm_george"
     voice_speed: float = 1.0
+    # Written word -> spoken respelling, applied to speech only (whole words,
+    # case-insensitive), e.g. {"Régis" = "Réjisse"}.
+    pronunciations: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

@@ -23,7 +23,7 @@ _MIN_SPEECH_CHUNK_CHARS = 20
 
 # Only local backends are warmed up with a real synthesis: for API backends
 # it would be a billed request the user never asked for.
-_LOCAL_TTS_BACKENDS = frozenset({"kokoro"})
+_LOCAL_TTS_BACKENDS = frozenset({"kokoro", "piper"})
 
 # Backend selection is shared with the API server and lives in
 # openjarvis.speech._tts_discovery. Importing that at module level would pull
@@ -62,6 +62,8 @@ class VoiceSession:
         self._tts_backend: Any = None
         self._tts_attempted: set[str] = set()
         self._voice_prefs: tuple[str, str, float] | None = None
+        self._pronunciations: Any = None
+        self._pronunciations_resolved = False
         self._voice_warned: set[str] = set()
         # Held while a backend is resolved or warmed up, so a turn that starts
         # mid warm-up waits for the loaded model instead of loading a second copy.
@@ -86,9 +88,26 @@ class VoiceSession:
         try:
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError("Speech synthesis cancelled")
-            return backend.synthesize(text, **synth_kwargs)
+            return backend.synthesize(self.spoken_text(text), **synth_kwargs)
         finally:
             self._synthesis_lock.release()
+
+    def spoken_text(self, text: str) -> str:
+        """Apply ``speech.pronunciations`` to text about to be synthesized."""
+        if not self._pronunciations_resolved:
+            from openjarvis.core.config import load_config
+            from openjarvis.speech.pronunciation import pronunciations_from_config
+
+            try:
+                config = self._config if self._config is not None else load_config()
+                self._pronunciations = pronunciations_from_config(config)
+            except Exception:
+                logger.debug("Could not load speech pronunciations", exc_info=True)
+                self._pronunciations = None
+            self._pronunciations_resolved = True
+        from openjarvis.speech.pronunciation import apply_pronunciations
+
+        return apply_pronunciations(text, self._pronunciations)
 
     def warm_up(self) -> None:
         """Load the STT and TTS models in a background thread.

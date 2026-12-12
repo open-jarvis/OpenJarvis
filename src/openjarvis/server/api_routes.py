@@ -1170,10 +1170,19 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
     if body.speed is not None:
         speed = body.speed
 
+    from openjarvis.speech.pronunciation import (
+        apply_pronunciations,
+        pronunciations_from_config,
+    )
+
+    spoken = apply_pronunciations(
+        text, pronunciations_from_config(getattr(request.app.state, "config", None))
+    )
+
     try:
         result = await asyncio.to_thread(
             backend.synthesize,
-            text,
+            spoken,
             voice_id=voice_id,
             speed=speed,
             output_format="wav",
