@@ -355,7 +355,7 @@ def _build_tools(
                     name,
                 )
             tools.append(tool_cls(channel=channel))
-        elif name == "llm":
+        elif name in {"llm", "photo_describe"}:
             tools.append(tool_cls(engine=engine, model=model_name))
         elif name in {"file_read", "file_write", "apply_patch", "browser_screenshot"}:
             from openjarvis.tools._paths import file_tool_kwargs

@@ -536,7 +536,7 @@ class SystemBuilder:
     @staticmethod
     def _inject_tool_deps(tool, engine, model, memory_backend, channel_backend):
         name = tool.spec.name
-        if name == "llm":
+        if name in {"llm", "photo_describe"}:
             if hasattr(tool, "_engine"):
                 tool._engine = engine
             if hasattr(tool, "_model"):

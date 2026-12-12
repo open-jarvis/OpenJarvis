@@ -68,6 +68,10 @@ EXPECTED_TOOLS = {
     "pdf_extract",
     # image_tool.py
     "image_generate",
+    # photo_tools.py
+    "photo_info",
+    "photo_edit",
+    "photo_describe",
     # audio_tool.py
     "audio_transcribe",
     # text_to_speech.py
