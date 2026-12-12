@@ -22,6 +22,7 @@ import { useAppStore, type ThemeMode } from '../lib/store';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
 import {
   checkHealth,
+  checkInternetConnectivity,
   fetchSpeechHealth,
   fetchTtsHealth,
   getMemoryStats,
@@ -34,6 +35,7 @@ import {
   deleteToolCredential,
   isTauri,
   type InferenceSource,
+  type InternetConnectivityResult,
   type MemoryStats,
 } from '../lib/api';
 import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
@@ -293,6 +295,9 @@ export function SettingsPage() {
   const conversations = useAppStore((s) => s.conversations);
   const serverInfo = useAppStore((s) => s.serverInfo);
   const [healthy, setHealthy] = useState<boolean | null>(null);
+  const [internetResult, setInternetResult] = useState<InternetConnectivityResult | null>(null);
+  const [internetChecking, setInternetChecking] = useState(false);
+  const [internetError, setInternetError] = useState('');
   const [speechBackendAvailable, setSpeechBackendAvailable] = useState<boolean | null>(null);
   const [ttsBackend, setTtsBackend] = useState<{ available: boolean; backend?: string; voice_id?: string } | null>(null);
   const [saved, setSaved] = useState(false);
@@ -315,6 +320,19 @@ export function SettingsPage() {
       setTimeout(() => setUpdateCheckState('idle'), 4000);
     } catch {
       setUpdateCheckState('idle');
+    }
+  }, []);
+
+  const handleInternetCheck = useCallback(async () => {
+    setInternetChecking(true);
+    setInternetError('');
+    try {
+      setInternetResult(await checkInternetConnectivity());
+    } catch (error) {
+      setInternetResult(null);
+      setInternetError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setInternetChecking(false);
     }
   }, []);
 
@@ -552,6 +570,42 @@ export function SettingsPage() {
                 <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
                   {healthy === true ? 'Connected' : healthy === false ? 'Disconnected' : 'Checking...'}
                 </span>
+              </div>
+            </SettingRow>
+            <SettingRow
+              label="Internet connectivity"
+              description={
+                internetError ||
+                internetResult?.details ||
+                'Checks HTTPS access to PyPI when requested.'
+              }
+            >
+              <div className="flex items-center gap-2">
+                {internetResult && (
+                  <span
+                    className="text-xs"
+                    style={{
+                      color: internetResult.status === 'ok'
+                        ? 'var(--color-success)'
+                        : 'var(--color-error)',
+                    }}
+                  >
+                    {internetResult.message}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void handleInternetCheck()}
+                  disabled={internetChecking}
+                  className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer disabled:opacity-50"
+                  style={{
+                    background: 'var(--color-bg-secondary)',
+                    color: 'var(--color-text)',
+                    border: '1px solid var(--color-border)',
+                  }}
+                >
+                  {internetChecking ? 'Checking…' : 'Check connection'}
+                </button>
               </div>
             </SettingRow>
             <SettingRow label="API URL" description="Set if backend runs on a different port or host">

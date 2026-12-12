@@ -15,6 +15,7 @@ from openjarvis.cli.doctor_cmd import (
     CheckResult,
     _check_config_exists,
     _check_default_model,
+    _check_internet,
     _check_nodejs,
     _check_python_version,
     _check_speech_backend,
@@ -395,7 +396,44 @@ def test_remote_opt_in_and_cli_flag(probe_remote):
         args = ["doctor", "--json"] + (["--probe-remote"] if probe_remote else [])
         result = CliRunner().invoke(cli, args)
         assert result.exit_code == 0
-        checks.assert_called_once_with(probe_remote=probe_remote)
+        checks.assert_called_once_with(probe_remote=probe_remote, check_internet=False)
+
+
+def test_internet_check_cli_flag():
+    with patch("openjarvis.cli.doctor_cmd._run_all_checks", return_value=[]) as checks:
+        result = CliRunner().invoke(cli, ["doctor", "--json", "--check-internet"])
+    assert result.exit_code == 0
+    checks.assert_called_once_with(probe_remote=False, check_internet=True)
+
+
+def test_check_internet_reports_https_connectivity():
+    with patch(
+        "openjarvis.cli.doctor_cmd.internet_connectivity_check",
+        return_value={
+            "status": "ok",
+            "message": "Reachable (HTTP 200)",
+            "details": "HTTPS check to https://pypi.org/",
+        },
+    ) as probe:
+        result = _check_internet()
+    assert result.status == "ok"
+    assert result.message == "Reachable (HTTP 200)"
+    assert "https://pypi.org/" in result.details
+    probe.assert_called_once_with()
+
+
+def test_check_internet_reports_timeout_without_exception_details():
+    with patch(
+        "openjarvis.cli.doctor_cmd.internet_connectivity_check",
+        return_value={
+            "status": "warn",
+            "message": "HTTPS check timed out after 5 seconds",
+            "details": "Could not reach https://pypi.org/. Check your connection.",
+        },
+    ):
+        result = _check_internet()
+    assert result.status == "warn"
+    assert "timed out" in result.message
 
 
 def test_default_model_on_skipped_engine_is_unchecked_not_missing():
