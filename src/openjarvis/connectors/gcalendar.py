@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterator, List, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -53,10 +54,21 @@ def _gcal_api_user_email(token: str) -> str:
         return ""
 
 
+def _events_url(calendar_id: str, event_id: str = "") -> str:
+    """Build an events URL with path segments percent-encoded.
+
+    Calendar IDs may contain ``#``
+    (e.g. ``en.usa#holiday@group.v.calendar.google.com``), which unencoded
+    would start a URL fragment and make the request 404.
+    """
+    url = f"{_GCAL_API_BASE}/calendars/{quote(calendar_id, safe='')}/events"
+    return f"{url}/{quote(event_id, safe='')}" if event_id else url
+
+
 def _gcal_api_event_get(token: str, calendar_id: str, event_id: str) -> Dict[str, Any]:
     """Fetch a single calendar event resource."""
     resp = httpx.get(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events/{event_id}",
+        _events_url(calendar_id, event_id),
         headers={"Authorization": f"Bearer {token}"},
         timeout=30.0,
     )
@@ -72,13 +84,42 @@ def _gcal_api_event_patch(
 ) -> Dict[str, Any]:
     """Patch a calendar event with a partial update body."""
     resp = httpx.patch(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events/{event_id}",
+        _events_url(calendar_id, event_id),
         headers={"Authorization": f"Bearer {token}"},
         json=body,
         timeout=30.0,
     )
     resp.raise_for_status()
     return resp.json()
+
+
+def _gcal_api_event_insert(
+    token: str, calendar_id: str, body: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Create a calendar event (no invitation emails are sent)."""
+    resp = httpx.post(
+        _events_url(calendar_id),
+        headers={"Authorization": f"Bearer {token}"},
+        params={"sendUpdates": "none"},
+        json=body,
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gcal_api_event_delete(
+    token: str, calendar_id: str, event_id: str
+) -> Dict[str, Any]:
+    """Delete a calendar event (no cancellation emails are sent)."""
+    resp = httpx.delete(
+        _events_url(calendar_id, event_id),
+        headers={"Authorization": f"Bearer {token}"},
+        params={"sendUpdates": "none"},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    return {}
 
 
 def _gcal_api_calendars_list(token: str) -> Dict[str, Any]:
@@ -109,8 +150,14 @@ def _gcal_api_events_list(
     *,
     page_token: Optional[str] = None,
     time_min: Optional[str] = None,
+    time_max: Optional[str] = None,
+    query: Optional[str] = None,
+    max_results: int = 250,
 ) -> Dict[str, Any]:
     """Call the Calendar ``events.list`` endpoint for a single calendar.
+
+    ``time_max`` (upper bound for start time), ``query`` (free-text match) and
+    ``max_results`` serve the live calendar tools.
 
     Parameters
     ----------
@@ -133,15 +180,19 @@ def _gcal_api_events_list(
     params: Dict[str, Any] = {
         "singleEvents": "true",
         "orderBy": "startTime",
-        "maxResults": 250,
+        "maxResults": max_results,
     }
     if page_token:
         params["pageToken"] = page_token
     if time_min:
         params["timeMin"] = time_min
+    if time_max:
+        params["timeMax"] = time_max
+    if query:
+        params["q"] = query
 
     resp = httpx.get(
-        f"{_GCAL_API_BASE}/calendars/{calendar_id}/events",
+        _events_url(calendar_id),
         headers={"Authorization": f"Bearer {token}"},
         params=params,
         timeout=30.0,
@@ -485,8 +536,48 @@ class GCalendarConnector(BaseConnector):
     # ------------------------------------------------------------------
 
     def mcp_tools(self) -> List[ToolSpec]:
-        """Expose three MCP tool specs for real-time Google Calendar queries."""
+        """Expose four MCP tool specs for real-time Google Calendar queries."""
         return [
+            ToolSpec(
+                name="calendar_list_events",
+                description=(
+                    "List every Google Calendar event in a span of days, from "
+                    "all calendars. Use it for upcoming events, this week, "
+                    "next week, the weekend or any date range."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "period": {
+                            "type": "string",
+                            "enum": [
+                                "tomorrow",
+                                "this_week",
+                                "next_week",
+                                "this_weekend",
+                            ],
+                            "description": (
+                                "A named period (weeks run Monday to Sunday). "
+                                "Overrides start_date and days."
+                            ),
+                        },
+                        "start_date": {
+                            "type": "string",
+                            "description": (
+                                "First day, YYYY-MM-DD; set it for any range "
+                                "that does not start today."
+                            ),
+                        },
+                        "days": {
+                            "type": "integer",
+                            "description": "How many days to cover (1-60).",
+                            "default": 7,
+                        },
+                    },
+                    "required": [],
+                },
+                category="productivity",
+            ),
             ToolSpec(
                 name="calendar_get_events_today",
                 description=(
@@ -513,7 +604,9 @@ class GCalendarConnector(BaseConnector):
                 name="calendar_search_events",
                 description=(
                     "Search Google Calendar events by keyword. "
-                    "Matches against event titles, descriptions, and locations."
+                    "Matches against event titles, descriptions, and locations, "
+                    "never dates: for upcoming events or a date range use "
+                    "calendar_list_events."
                 ),
                 parameters={
                     "type": "object",

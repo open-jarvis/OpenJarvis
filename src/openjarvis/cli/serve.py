@@ -243,6 +243,9 @@ def serve(
     # Set up engine
     register_builtin_models()
     bus = EventBus(record_history=False)
+    from openjarvis.activity import attach_activity_recorder
+
+    attach_activity_recorder(bus, "server")
 
     # Set up telemetry
     telem_store = None
@@ -265,7 +268,9 @@ def serve(
     selection_model = (
         model_name or config.server.model or config.intelligence.default_model or None
     )
-    resolved = get_engine(config, engine_key, model=selection_model)
+    # Wait for a local engine that is still starting (e.g. llama-server
+    # loading its GGUF at boot) instead of falling back to the cloud.
+    resolved = get_engine(config, engine_key, model=selection_model, wait=120.0)
     if resolved is None:
         console.print(
             "[red bold]No inference engine available.[/red bold]\n\n"
@@ -492,6 +497,11 @@ def serve(
                 # connections don't close mid-request (#461).
                 if mcp_clients:
                     agent._mcp_clients = mcp_clients
+                # Prime the engine's prompt cache so the first chat after a
+                # restart doesn't pay to read the tool schemas.
+                from openjarvis.agents.warmup import warm_up_in_background
+
+                warm_up_in_background(agent)
         except Exception as exc:
             import traceback
 
@@ -748,7 +758,6 @@ def serve(
         logger.info("Credentials loaded — %s", ", ".join(_cred_parts))
 
     webhook_config = {
-        "twilio_auth_token": _os.environ.get("TWILIO_AUTH_TOKEN", ""),
         "bluebubbles_password": _os.environ.get("BLUEBUBBLES_PASSWORD", ""),
         "whatsapp_verify_token": _os.environ.get("WHATSAPP_VERIFY_TOKEN", ""),
         "whatsapp_app_secret": _os.environ.get("WHATSAPP_APP_SECRET", ""),

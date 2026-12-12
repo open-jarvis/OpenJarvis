@@ -1438,6 +1438,8 @@ class SecurityConfig:
     mode: str = "redact"  # "redact" | "warn" | "block"
     secret_scanner: bool = True
     pii_scanner: bool = True
+    # PII types the scanner leaves alone, by pattern name, e.g. ["email"].
+    pii_allow: List[str] = field(default_factory=list)
     audit_log_path: str = field(
         default_factory=lambda: str(get_config_dir() / "audit.db")
     )
@@ -1628,6 +1630,17 @@ class SpeechConfig:
     language: str = ""  # Empty = auto-detect
     device: str = "auto"  # "auto", "cpu", "cuda"
     compute_type: str = "float16"  # "float16", "int8", "float32"
+    # Skip silence/noise before decoding (Silero VAD); cuts hallucinated words.
+    vad_filter: bool = True
+    # Comma-separated words always hinted to Whisper, e.g. names it mishears:
+    # "Jarvis, OpenJarvis, Discord". The wake word is added on its own.
+    hotwords: str = ""
+    # CPU threads for Whisper; 0 = CTranslate2's default of 4.
+    cpu_threads: int = 0
+    # Encode only the speech instead of Whisper's fixed 30 s window: 5-10x
+    # faster for short commands. Doubtful output retries the normal way.
+    # Needs ``language`` set.
+    short_window: bool = True
     # Text-to-speech. ``voice_id`` is interpreted by ``tts_backend`` only --
     # voice IDs are not portable between backends, so if voice output falls
     # back to a different backend that backend's own default voice is used.
@@ -1636,6 +1649,79 @@ class SpeechConfig:
     tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
     voice_id: str = "bm_george"
     voice_speed: float = 1.0
+    # Barge-in: keep listening while a reply is spoken and stop talking as
+    # soon as the user speaks over it. ``barge_in_threshold`` is the mic RMS
+    # level that counts as the user talking; it sits above the normal silence
+    # threshold (500) so the speakers leaking into the mic don't trigger it.
+    # Raise it if Jarvis keeps interrupting himself; lower it when using
+    # headphones or PipeWire echo cancellation.
+    barge_in: bool = True
+    barge_in_threshold: int = 1500
+    # Constant background noise (PC fans, hum): Jarvis learns its level while
+    # listening, and only sound ``noise_margin`` times louder than it counts
+    # as speech, so the noise neither starts a recording nor keeps one going.
+    # The learned noise is also subtracted from the audio before
+    # transcription. Raise the margin if noise still triggers him; lower it
+    # (not below ~1.5) if he misses quiet speech.
+    noise_suppression: bool = True
+    noise_margin: float = 2.5
+
+
+@dataclass(slots=True)
+class FilesConfig:
+    """Folders the file-editing tools (``file_save``, ``file_replace_text`` ...)
+    may change, and where they keep a backup of every change for undo."""
+
+    writable_dirs: List[str] = field(
+        default_factory=lambda: ["~/Documents", "~/Desktop"]
+    )
+    backup_dir: str = "~/.openjarvis/file_backups"
+    max_backups: int = 200
+
+
+@dataclass(slots=True)
+class DiscordVoiceConfig:
+    """Voice calls over Discord (``jarvis discord serve``).
+
+    The bot joins ``voice_channel_id`` and pings ``user_id``; only that user
+    is listened to. The bot token comes from ``DISCORD_BOT_TOKEN`` in the
+    environment or in ``credentials_file``, never from this config.
+    """
+
+    guild_id: str = ""
+    voice_channel_id: str = ""
+    user_id: str = ""
+    credentials_file: str = "~/.config/openjarvis-discord.env"
+    wake_word: str = "Jarvis"
+    # Calendar-triggered calls: ring this many minutes before each timed
+    # event; 0 disables them. No calls inside the quiet hours (local time).
+    call_minutes_before: int = 10
+    quiet_start: str = "22:00"
+    quiet_end: str = "08:00"
+    join_timeout_seconds: int = 120
+    # Leave after this long without a command, or this long in total.
+    idle_minutes: int = 3
+    max_call_minutes: int = 30
+    # After each reply (or "Jarvis" alone), speech starting within this many
+    # seconds needs no wake word, for back-and-forth talk; 0 turns it off.
+    follow_up_seconds: float = 10.0
+    # Qwen-style "thinking" (reasoning before the answer) on calls. Off by
+    # default so spoken replies start quickly; chat on the PC keeps the
+    # model's default (thinking on).
+    thinking: bool = False
+
+
+@dataclass(slots=True)
+class ConnectorsConfig:
+    """Background re-sync of connected data sources while ``jarvis serve`` runs.
+
+    ``auto_sync_minutes = 0`` (the default) disables it. ``auto_sync`` lists
+    connector ids to re-sync (e.g. ``["gmail", "gcalendar", "obsidian"]``);
+    empty means every connected connector.
+    """
+
+    auto_sync_minutes: int = 0
+    auto_sync: str = ""  # comma-separated connector ids
 
 
 @dataclass(slots=True)
@@ -1806,6 +1892,9 @@ class JarvisConfig:
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     digest: DigestConfig = field(default_factory=DigestConfig)
     proactive: ProactiveConfig = field(default_factory=ProactiveConfig)
+    connectors: ConnectorsConfig = field(default_factory=ConnectorsConfig)
+    discord_voice: DiscordVoiceConfig = field(default_factory=DiscordVoiceConfig)
+    files: FilesConfig = field(default_factory=FilesConfig)
     mining: Optional["MiningConfig"] = None
 
     @property
@@ -2136,6 +2225,9 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             "system_prompt",
             "compression",
             "skills",
+            "connectors",
+            "discord_voice",
+            "files",
         )
         for section_name in top_sections:
             if section_name in data:
@@ -2481,6 +2573,7 @@ scan_input = true
 scan_output = true
 secret_scanner = true
 pii_scanner = true
+# pii_allow = ["email"]   # PII types to leave unredacted
 enforce_tool_confirmation = true
 ssrf_protection = true
 # rate_limit_enabled = false

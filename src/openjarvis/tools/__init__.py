@@ -46,10 +46,16 @@ _BUILTIN_TOOL_MODULES = (
     "scan_chunks",
     "knowledge_sql",
     "apple_calendar",
+    "google_live",
+    "desktop_media",
+    "file_edit",
+    "obsidian_tools",
     "knowledge_search",
     "browser",
     "browser_axtree",
     "proactive_tools",
+    "dashboard_tools",
+    "managed_agent_tools",
 )
 
 for _name in _BUILTIN_TOOL_MODULES:

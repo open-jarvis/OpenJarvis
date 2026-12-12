@@ -108,6 +108,16 @@ class TestTomlLoading:
         assert cfg.engine.lemonade.host == "http://custom-lemonade:19000"
         assert cfg.engine.lemonade_host == "http://custom-lemonade:19000"
 
+    def test_connectors_auto_sync_parsed(self, tmp_path: Path) -> None:
+        """[connectors] must reach the runtime config (it is a top-level section)."""
+        toml_file = tmp_path / "config.toml"
+        toml_file.write_text(
+            '[connectors]\nauto_sync_minutes = 15\nauto_sync = ["gmail", "obsidian"]\n'
+        )
+        cfg = load_config(toml_file)
+        assert cfg.connectors.auto_sync_minutes == 15
+        assert cfg.connectors.auto_sync == "gmail,obsidian"
+
     def test_system_prompt_block_parsed(self, tmp_path: Path) -> None:
         """Regression for #401: the [system_prompt] block (and its prefix)
         must reach the runtime config, not be dropped by load_config()."""
@@ -159,6 +169,7 @@ class TestSecurityConfig:
         assert sc.mode == "redact"
         assert sc.secret_scanner is True
         assert sc.pii_scanner is True
+        assert sc.pii_allow == []
         assert sc.enforce_tool_confirmation is True
 
     def test_security_config_on_jarvis_config(self) -> None:

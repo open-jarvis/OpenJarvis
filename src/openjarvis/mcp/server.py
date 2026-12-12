@@ -27,6 +27,11 @@ _TOOL_ANNOTATIONS: Dict[str, Dict[str, Any]] = {
     "memory_search": {"readOnlyHint": True, "destructiveHint": False},
     "memory_index": {"destructiveHint": True, "readOnlyHint": False},
     "calculator": {"readOnlyHint": True, "destructiveHint": False},
+    "gmail_send_email": {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "openWorldHint": True,
+    },
     "think": {"readOnlyHint": True, "destructiveHint": False},
     "retrieval": {"readOnlyHint": True, "destructiveHint": False},
     "llm": {"readOnlyHint": False, "destructiveHint": False},

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Dict, Tuple
+from typing import Dict, Iterable, Tuple
 
 from openjarvis import _rust_bridge
 from openjarvis.security._stubs import BaseScanner
@@ -20,7 +20,18 @@ class _RegexScanner(BaseScanner):
     PYTHON_PATTERN_PREFIXES: Dict[str, str] = {}
     _rust_class_name = ""
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow: Iterable[str] = ()) -> None:
+        """Skip the pattern names in *allow*: neither reported nor redacted."""
+        allowed = set(allow)
+        unknown = allowed - self.PATTERNS.keys()
+        if unknown:
+            logger.warning(
+                "Ignoring unknown %s pattern names %s; valid names: %s",
+                self.scanner_id,
+                sorted(unknown),
+                sorted(self.PATTERNS),
+            )
+            allowed -= unknown
         self._patterns = [
             (
                 name,
@@ -29,9 +40,12 @@ class _RegexScanner(BaseScanner):
                 description,
             )
             for name, (pattern, threat, description) in self.PATTERNS.items()
+            if name not in allowed
         ]
         self._rust_impl = None
-        if _rust_bridge.RUST_AVAILABLE:
+        # The native scanners always run every pattern, so an allow-list needs
+        # the Python one.
+        if _rust_bridge.RUST_AVAILABLE and not allowed:
             try:
                 rust_class = getattr(
                     _rust_bridge.get_rust_module(), self._rust_class_name

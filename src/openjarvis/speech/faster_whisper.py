@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import zlib
 from inspect import signature
 from typing import List, Optional
 
@@ -24,6 +25,134 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _merge_hotwords(configured: str, extra: Optional[str]) -> str:
+    """Join the configured hint with a per-call one, skipping repeated words."""
+    words: List[str] = []
+    for part in f"{configured},{extra or ''}".split(","):
+        word = part.strip()
+        if word and word.lower() not in {w.lower() for w in words}:
+            words.append(word)
+    return ", ".join(words)
+
+
+# Whisper always encodes a 30 s window; a 3 s command pays for 27 s of
+# padding, which is ~95% of the time on CPU. The encoder also accepts a window
+# cut to the speech, which on large-v3-turbo gives the same text 5-10x faster.
+# The model was trained on 30 s windows only: speech under ~2.5 s, or a
+# window under ~10 s, makes it repeat itself or garble words ("Yes." ->
+# "Yezu"), so those keep the full window. The output is also checked and the
+# normal path is used whenever it looks doubtful.
+_SHORT_MIN_FRAMES = 250  # 2.5 s of speech (100 frames per second)
+_SHORT_MAX_FRAMES = 2500  # 25 s; longer speech goes through the normal path
+_SHORT_MIN_WINDOW = 1000  # 10 s
+_SHORT_MARGIN_FRAMES = 200  # 2 s of padding after the speech
+_FULL_WINDOW_FRAMES = 3000
+_LOG_PROB_THRESHOLD = -1.0  # faster-whisper's defaults for a retry
+_COMPRESSION_RATIO_THRESHOLD = 2.4
+_NO_SPEECH_THRESHOLD = 0.6
+
+
+def _short_window_frames(speech_frames: int) -> Optional[int]:
+    """Encoder window for ``speech_frames`` of speech; ``None`` = use 30 s."""
+    if not _SHORT_MIN_FRAMES <= speech_frames <= _SHORT_MAX_FRAMES:
+        return None
+    return min(
+        max(speech_frames + _SHORT_MARGIN_FRAMES, _SHORT_MIN_WINDOW),
+        _FULL_WINDOW_FRAMES,
+    )
+
+
+def _short_output_ok(text: str, avg_logprob: float) -> bool:
+    """False for output that is empty, unsure, or repeating itself."""
+    if not text.strip() or avg_logprob < _LOG_PROB_THRESHOLD:
+        return False
+    data = text.encode("utf-8")
+    return len(data) / len(zlib.compress(data)) <= _COMPRESSION_RATIO_THRESHOLD
+
+
+def _transcribe_short(
+    model: "WhisperModel",
+    path: str,
+    *,
+    language: str,
+    hotwords: str,
+    vad_filter: bool,
+) -> Optional[TranscriptionResult]:
+    """Transcribe with the encoder window cut to the speech.
+
+    Returns ``None`` when the normal 30 s path should be used instead.
+    """
+    import ctranslate2 as ct2
+    import numpy as np
+    from faster_whisper.audio import decode_audio
+    from faster_whisper.tokenizer import Tokenizer
+    from faster_whisper.transcribe import get_suppressed_tokens
+    from faster_whisper.vad import VadOptions, collect_chunks, get_speech_timestamps
+
+    rate = model.feature_extractor.sampling_rate
+    audio = decode_audio(path, sampling_rate=rate)
+    duration = len(audio) / rate
+    if vad_filter:
+        speech = get_speech_timestamps(audio, VadOptions(), sampling_rate=rate)
+        if not speech:
+            return TranscriptionResult(
+                text="", language=language, duration_seconds=duration
+            )
+        audio = np.concatenate(collect_chunks(audio, speech, sampling_rate=rate)[0])
+    speech_seconds = len(audio) / rate
+    frames = _short_window_frames(int(speech_seconds * 100))
+    if frames is None:
+        return None
+
+    features = model.feature_extractor(audio)[:, :frames]
+    features = np.pad(features, ((0, 0), (0, frames - features.shape[-1])))
+    encoder_output = model.model.encode(
+        ct2.StorageView.from_array(np.ascontiguousarray(features[None]))
+    )
+
+    tokenizer = Tokenizer(
+        model.hf_tokenizer,
+        model.model.is_multilingual,
+        task="transcribe",
+        language=language,
+    )
+    prompt = model.get_prompt(
+        tokenizer, [], without_timestamps=True, hotwords=hotwords or None
+    )
+    result = model.model.generate(
+        encoder_output,
+        [prompt],
+        beam_size=5,
+        max_length=model.max_length,
+        return_scores=True,
+        return_no_speech_prob=True,
+        suppress_blank=True,
+        suppress_tokens=get_suppressed_tokens(tokenizer, [-1]),
+    )[0]
+    tokens = result.sequences_ids[0]
+    avg_logprob = result.scores[0] * len(tokens) / (len(tokens) + 1)
+    text = tokenizer.decode(tokens).strip()
+    if (
+        result.no_speech_prob > _NO_SPEECH_THRESHOLD
+        and avg_logprob < _LOG_PROB_THRESHOLD
+    ):
+        text = ""  # silence, same rule as faster-whisper
+    elif not _short_output_ok(text, avg_logprob):
+        logger.debug(
+            "Short-window output doubtful (logprob %.2f): %r", avg_logprob, text
+        )
+        return None
+    logger.debug("Short window: %d frames for %.1fs speech", frames, speech_seconds)
+    segments = [Segment(text=text, start=0.0, end=speech_seconds)] if text else []
+    return TranscriptionResult(
+        text=text,
+        language=language,
+        confidence=None,
+        duration_seconds=duration,
+        segments=segments,
+    )
+
+
 @SpeechRegistry.register("faster-whisper")
 class FasterWhisperBackend(SpeechBackend):
     """Local speech-to-text using Faster-Whisper (CTranslate2)."""
@@ -36,8 +165,24 @@ class FasterWhisperBackend(SpeechBackend):
         model_size: str = "base",
         device: str = "auto",
         compute_type: str = "float16",
+        vad_filter: bool = True,
+        hotwords: str = "",
+        cpu_threads: int = 0,
+        language: str = "",
+        short_window: bool = False,
     ) -> None:
         self._model_size = model_size
+        # Silero VAD drops silence and noise before decoding, which stops
+        # Whisper hallucinating words ("Thank you.") on quiet audio.
+        self._vad_filter = vad_filter
+        # Vocabulary always hinted to the model (names it otherwise mishears).
+        self._hotwords = hotwords.strip()
+        self._cpu_threads = cpu_threads  # 0 = CTranslate2 default (4)
+        # Used when a caller names no language; language detection costs a
+        # whole extra encoder pass and can misfire on short clips.
+        self._language = language.strip()
+        # Cut the encoder window to the speech (see ``_transcribe_short``).
+        self._short_window = short_window
         self._device = device
         self._compute_type = compute_type
         self._model: Optional[WhisperModel] = None
@@ -93,6 +238,7 @@ class FasterWhisperBackend(SpeechBackend):
                 self._model_size,
                 device=self._device,
                 compute_type=compute_type,
+                cpu_threads=self._cpu_threads,
             )
         self._last_error = None
         return self._model
@@ -120,15 +266,35 @@ class FasterWhisperBackend(SpeechBackend):
                     tmp.write(audio)
 
                 kwargs: dict = {}
+                language = language or self._language
                 if language:
                     kwargs["language"] = language
+                hint = _merge_hotwords(self._hotwords, hotwords)
+                if self._short_window and language:
+                    try:
+                        short = _transcribe_short(
+                            model,
+                            tmp.name,
+                            language=language,
+                            hotwords=hint,
+                            vad_filter=self._vad_filter,
+                        )
+                    except Exception as exc:
+                        logger.debug("Short-window transcription failed: %s", exc)
+                        short = None
+                    if short is not None:
+                        self._last_error = None
+                        return short
+                params = signature(model.transcribe).parameters
                 # Older supported Faster-Whisper releases lack this keyword.
-                if hotwords and "hotwords" in signature(model.transcribe).parameters:
+                if hint and "hotwords" in params:
                     # A vocabulary hint fixes names Whisper otherwise
                     # mishears ("Jarvis" -> "Charis", "Service"). On its own
                     # it can make the model "hear" the hinted word in noise,
                     # so it always comes with the VAD filter (#1301).
-                    kwargs["hotwords"] = hotwords
+                    kwargs["hotwords"] = hint
+                    kwargs["vad_filter"] = True
+                elif self._vad_filter and "vad_filter" in params:
                     kwargs["vad_filter"] = True
 
                 segments_iter, info = model.transcribe(tmp.name, **kwargs)

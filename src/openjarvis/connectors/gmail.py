@@ -16,6 +16,7 @@ import time
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from urllib.parse import quote
 
 import httpx
 
@@ -108,6 +109,7 @@ def _gmail_api_list_messages(
     *,
     page_token: Optional[str] = None,
     query: str = "",
+    max_results: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Call the Gmail ``messages.list`` endpoint.
 
@@ -131,8 +133,21 @@ def _gmail_api_list_messages(
         params["pageToken"] = page_token
     if query:
         params["q"] = query
+    if max_results:
+        params["maxResults"] = str(max_results)
 
     resp = _gmail_get(f"{_GMAIL_API_BASE}/messages", token, params)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gmail_api_get_thread(token: str, thread_id: str) -> Dict[str, Any]:
+    """Fetch a Gmail thread with all of its messages (``full`` format)."""
+    resp = _gmail_get(
+        f"{_GMAIL_API_BASE}/threads/{quote(thread_id, safe='')}",
+        token,
+        {"format": "full"},
+    )
     resp.raise_for_status()
     return resp.json()
 

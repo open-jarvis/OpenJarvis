@@ -126,6 +126,6 @@ class TestNotificationChannel:
             patch.object(ChannelRegistry, "contains", return_value=True),
             patch.object(ChannelRegistry, "get", return_value=FakeChannel),
         ):
-            channel = _build_notification_channel("twilio:15551234567")
+            channel = _build_notification_channel("sms:15551234567")
 
         channel.connect.assert_called_once_with()

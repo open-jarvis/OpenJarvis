@@ -150,6 +150,14 @@ learning-dspy = ["dspy>=3.5.0"]
 learning-gepa = ["gepa>=0.1"]
 channel-telegram = ["python-telegram-bot>=21.0"]
 channel-discord = ["discord.py>=2.3"]
+# Voice calls over Discord (`jarvis discord serve`). discord.py 2.7 drives
+# DAVE E2EE with the davey 0.1 API; davey 0.2 needs explicit transition calls
+# discord.py 2.7 never makes, which leaves the session unready (silence).
+discord-voice = [
+    "discord.py[voice]>=2.7,<2.8",
+    "davey>=0.1.4,<0.2",
+    "discord-ext-voice-recv>=0.5.2a179",
+]
 channel-slack = ["slack-sdk>=3.27"]
 channel-line = ["line-bot-sdk>=3.0"]
 channel-viber = ["viberbot>=1.0"]
@@ -162,7 +170,6 @@ channel-zulip = ["zulip>=0.9"]
 channel-twitter = ["httpx>=0.27"]
 channel-twitch = ["twitchio>=2.6"]
 channel-nostr = ["pynostr>=0.6"]
-channel-twilio = ["twilio>=9.0"]
 channel-gmail = [
     "google-api-python-client>=2.0",
     "google-auth-oauthlib>=1.0",

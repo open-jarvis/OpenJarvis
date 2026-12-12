@@ -24,8 +24,8 @@ def _make_app(api_key: str) -> FastAPI:
     async def health():
         return {"status": "ok"}
 
-    @app.post("/webhooks/twilio")
-    async def twilio_webhook():
+    @app.post("/webhooks/sms")
+    async def sms_webhook():
         return {"status": "received"}
 
     @app.get("/metrics")
@@ -66,7 +66,7 @@ class TestAuthMiddleware:
         assert resp.status_code == 200
 
     def test_webhooks_exempt(self, client):
-        resp = client.post("/webhooks/twilio")
+        resp = client.post("/webhooks/sms")
         assert resp.status_code == 200
 
     def test_metrics_requires_auth(self, client):

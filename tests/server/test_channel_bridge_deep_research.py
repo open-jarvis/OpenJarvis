@@ -23,7 +23,7 @@ def test_handle_chat_uses_deep_research_agent() -> None:
     result = bridge.handle_incoming(
         sender_id="+15551234567",
         content="When was my last trip to Spain?",
-        channel_type="twilio",
+        channel_type="sms",
     )
 
     assert "Spain" in result
@@ -48,7 +48,7 @@ def test_handle_chat_falls_back_to_system() -> None:
     result = bridge.handle_incoming(
         sender_id="+15551234567",
         content="Hello",
-        channel_type="twilio",
+        channel_type="sms",
     )
 
     assert result == "Generic response"

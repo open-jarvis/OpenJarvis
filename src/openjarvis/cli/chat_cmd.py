@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 from typing import List, Optional
 
 import click
@@ -13,7 +14,15 @@ from rich.markup import escape
 
 from openjarvis.cli._runtime_panel import runtime_cli_options
 from openjarvis.cli._tool_names import resolve_tool_names
-from openjarvis.cli._voice_chat import VOICE_EXIT, VoiceSession, read_voice_input, speak
+from openjarvis.cli._voice_chat import (
+    VOICE_EXIT,
+    VoiceSession,
+    confirm_by_voice,
+    interruption_command,
+    listen_hands_free,
+    read_voice_input,
+    speak,
+)
 from openjarvis.core.config import load_config
 from openjarvis.core.events import EventBus
 from openjarvis.core.types import Message, Role
@@ -117,6 +126,23 @@ def _read_input(prompt: str = "You> ") -> Optional[str]:
     default=False,
     help="Enable voice I/O: mic input with silence detection + TTS response playback.",
 )
+@click.option(
+    "--hands-free",
+    "hands_free",
+    is_flag=True,
+    default=False,
+    help=(
+        "Listen continuously (implies --voice): act only on speech that starts "
+        "with the wake word, and confirm risky tools by voice."
+    ),
+)
+@click.option(
+    "--wake-word",
+    "wake_word",
+    default="Jarvis",
+    show_default=True,
+    help="Wake word for --hands-free.",
+)
 @runtime_cli_options
 def chat(
     engine_key: str | None,
@@ -127,6 +153,8 @@ def chat(
     system_prompt: str | None,
     persona_name: str | None,
     voice_mode: bool,
+    hands_free: bool,
+    wake_word: str,
     num_ctx: int | None,
     num_gpu: int | None,
     skip_runtime_panel: bool,
@@ -147,12 +175,29 @@ def chat(
       /history      — show conversation history
 
     Pass --voice to use microphone input (silence-detection) and hear responses
-    read back via text-to-speech (kokoro local or OpenAI TTS).
+    read back via text-to-speech (kokoro local or OpenAI TTS). Pass
+    --hands-free to talk without the keyboard: start with the wake word
+    ("Jarvis, ...") and say "Jarvis, goodbye" to end the session.
+
+    In both voice modes you can cut a spoken reply off by talking over it:
+    Jarvis stops, and what you said becomes the next question ("stop" or
+    "never mind" just silences him). Tune or disable this with
+    ``[speech] barge_in`` / ``barge_in_threshold``.
+
+    Constant background noise (fans, hum) is learned and ignored while
+    listening; see ``[speech] noise_suppression`` / ``noise_margin``.
     """
     console = Console(stderr=True)
+    if hands_free:
+        voice_mode = True
+        if not wake_word.strip():
+            raise click.BadParameter("must not be empty", param_hint="--wake-word")
 
     config = load_config()
     bus = EventBus(record_history=False)
+    from openjarvis.activity import attach_activity_recorder
+
+    attach_activity_recorder(bus, "voice" if voice_mode else "chat")
 
     import dataclasses as _dc
 
@@ -168,7 +213,8 @@ def chat(
 
     register_builtin_models()
 
-    resolved = get_engine(config, engine_key)
+    # Give a local engine that is still loading its model a moment.
+    resolved = get_engine(config, engine_key, wait=30.0)
     if resolved is None:
         console.print("[red]No inference engine available.[/red]")
         sys.exit(1)
@@ -282,6 +328,10 @@ def chat(
                     kwargs["max_turns"] = config.agent.max_turns
 
                     def _confirm(prompt: str) -> bool:
+                        # Resolved at call time: the voice session is created
+                        # after the agent. Voice approval is deny-by-default.
+                        if voice_mode and voice_session is not None:
+                            return confirm_by_voice(prompt, console, voice_session)
                         console.print(
                             f"[yellow]Confirm:[/yellow] {prompt} [y/N] ",
                             end="",
@@ -331,6 +381,11 @@ def chat(
                     # Agents like NativeReActAgent do not accept engine_options
                     # in __init__; session opts live on BaseAgent._engine_options.
                     setattr(agent, "_engine_options", dict(engine_kwargs))
+                if agent is not None:
+                    # Prime the engine's prompt cache while the user types.
+                    from openjarvis.agents.warmup import warm_up_in_background
+
+                    warm_up_in_background(agent)
         except Exception as exc:
             console.print(
                 f"[yellow]Agent '{_safe_rich_label(agent_key)}' failed: "
@@ -416,6 +471,10 @@ def chat(
     if system_prompt:
         history.append(Message(role=Role.SYSTEM, content=system_prompt))
 
+    # What the user said over the last spoken reply (barge-in) is answered
+    # next, without waiting for the wake word or the Enter key.
+    pending_voice_input: object = None
+
     # REPL loop
     while True:
         for note in _notifications.diff(get_status()):
@@ -423,7 +482,12 @@ def chat(
 
         if voice_mode:
             assert voice_session is not None
-            result = read_voice_input(console, voice_session)
+            if pending_voice_input is not None:
+                result, pending_voice_input = pending_voice_input, None
+            elif hands_free:
+                result = listen_hands_free(console, voice_session, wake_word)
+            else:
+                result = read_voice_input(console, voice_session)
             if result is VOICE_EXIT:
                 console.print("\n[dim]Goodbye![/dim]")
                 break
@@ -532,7 +596,13 @@ def chat(
                 for msg in history[:-1]:
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
+                agent_started = time.monotonic()
                 response = agent.run(user_input, context=agent_context)
+                logger.info(
+                    "Agent %.2fs (%s turns)",
+                    time.monotonic() - agent_started,
+                    getattr(response, "turns", "?"),
+                )
                 content = (
                     response.content if hasattr(response, "content") else str(response)
                 )
@@ -552,9 +622,16 @@ def chat(
             console.print()
             console.print(Markdown(content))
             console.print()
+            interrupted_by = None
             if voice_mode:
                 assert voice_session is not None
-                speak(content, console, voice_session)
+                interrupted_by = speak(
+                    content,
+                    console,
+                    voice_session,
+                    interruptible=True,
+                    wake_word=wake_word if hands_free else None,
+                )
 
             publish_completed_exchange(
                 bus,
@@ -562,6 +639,10 @@ def chat(
                 content,
                 source="cli.chat",
             )
+            if interrupted_by:
+                pending_voice_input = interruption_command(
+                    interrupted_by, wake_word if hands_free else None
+                )
         except KeyboardInterrupt:
             console.print("\n[dim]Generation interrupted.[/dim]")
         except Exception as exc:

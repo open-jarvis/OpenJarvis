@@ -446,7 +446,7 @@ class OrchestratorAgent(ToolUsingAgent):
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
 
-            result = self._generate(messages, **gen_kwargs)
+            result = self._generate_with_room(messages, **gen_kwargs)
 
             # Accumulate token usage
             usage = result.get("usage", {})

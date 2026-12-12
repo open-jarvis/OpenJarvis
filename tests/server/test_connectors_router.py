@@ -91,6 +91,74 @@ def test_connect_obsidian(app, tmp_path):
     assert data["connected"] is True
 
 
+def test_connect_obsidian_remembers_vault_path(app, tmp_path):
+    """The vault path survives a new connector instance (server restart)."""
+    from openjarvis.connectors.obsidian import ObsidianConnector
+
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    resp = app.post("/v1/connectors/obsidian/connect", json={"path": str(vault)})
+    assert resp.status_code == 200
+    try:
+        assert ObsidianConnector().is_connected()
+        assert ObsidianConnector()._vault_path == str(vault)
+    finally:
+        app.post("/v1/connectors/obsidian/disconnect")
+    assert not ObsidianConnector().is_connected()
+
+
+def test_auto_sync_starts_only_connected_wanted_sources(monkeypatch):
+    """The timer loop syncs listed, connected connectors through _start_sync."""
+    pytest.importorskip("fastapi")
+    from openjarvis.core.registry import ConnectorRegistry
+    from openjarvis.server import connectors_router as cr
+
+    # Registration may reload connector modules; patch the class it registers.
+    cr._ensure_connectors_registered()
+    ObsidianConnector = ConnectorRegistry.get("obsidian")
+
+    started = threading.Event()
+    synced: list[str] = []
+
+    class _FakeEngine:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get_checkpoint(self, _cid):
+            return None
+
+        def sync(self, connector, cancel_event=None):
+            synced.append(connector.connector_id)
+            started.set()
+
+    monkeypatch.setattr("openjarvis.connectors.sync_engine.SyncEngine", _FakeEngine)
+    # Loading a real embedder can take longer than the wait below.
+    monkeypatch.setattr(
+        "openjarvis.connectors.embeddings.default_embedder", lambda: None
+    )
+    monkeypatch.setattr(cr, "_AUTO_SYNC_STARTUP_DELAY_S", 0.0)
+    monkeypatch.setattr(ObsidianConnector, "is_connected", lambda self: True)
+    # Earlier tests may have cached an instance of a previously loaded class.
+    cr._instances.pop("obsidian", None)
+    try:
+        cr.create_connectors_router(
+            auto_sync_minutes=60, auto_sync_ids=["obsidian", "gmail"]
+        )
+        assert started.wait(5.0)
+        time.sleep(0.2)
+    finally:
+        cr.stop_auto_sync()
+        cr._instances.pop("obsidian", None)
+    # gmail is not connected in the isolated test home, so only obsidian ran.
+    assert synced == ["obsidian"]
+
+
 def test_disconnect(app):
     """POST /v1/connectors/obsidian/disconnect returns 200 with connected=False."""
     resp = app.post("/v1/connectors/obsidian/disconnect")

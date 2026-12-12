@@ -20,26 +20,26 @@ def store():
 
 class TestGetOrCreate:
     def test_creates_new_session(self, store):
-        session = store.get_or_create("user123", "twilio")
+        session = store.get_or_create("user123", "sms")
         assert session["sender_id"] == "user123"
-        assert session["channel_type"] == "twilio"
+        assert session["channel_type"] == "sms"
         assert session["conversation_history"] == []
         assert session["preferred_notification_channel"] is None
         assert session["pending_response"] is None
 
     def test_returns_existing_session(self, store):
-        store.get_or_create("user123", "twilio")
-        store.append_message("user123", "twilio", "user", "hello")
-        session = store.get_or_create("user123", "twilio")
+        store.get_or_create("user123", "sms")
+        store.append_message("user123", "sms", "user", "hello")
+        session = store.get_or_create("user123", "sms")
         assert len(session["conversation_history"]) == 1
 
     def test_separate_sessions_per_channel(self, store):
-        store.get_or_create("user123", "twilio")
+        store.get_or_create("user123", "sms")
         store.get_or_create("user123", "slack")
-        store.append_message("user123", "twilio", "user", "hello via sms")
-        twilio_session = store.get_or_create("user123", "twilio")
+        store.append_message("user123", "sms", "user", "hello via sms")
+        sms_session = store.get_or_create("user123", "sms")
         slack_session = store.get_or_create("user123", "slack")
-        assert len(twilio_session["conversation_history"]) == 1
+        assert len(sms_session["conversation_history"]) == 1
         assert len(slack_session["conversation_history"]) == 0
 
 
@@ -126,44 +126,44 @@ class TestAppendMessage:
 
 class TestNotificationPreference:
     def test_set_and_get(self, store):
-        store.get_or_create("user1", "twilio")
-        store.set_notification_preference("user1", "twilio", "slack")
-        session = store.get_or_create("user1", "twilio")
+        store.get_or_create("user1", "sms")
+        store.set_notification_preference("user1", "sms", "slack")
+        session = store.get_or_create("user1", "sms")
         assert session["preferred_notification_channel"] == "slack"
 
 
 class TestPendingResponse:
     def test_set_and_get(self, store):
-        store.get_or_create("user1", "twilio")
-        store.set_pending_response("user1", "twilio", "full long response text here")
-        session = store.get_or_create("user1", "twilio")
+        store.get_or_create("user1", "sms")
+        store.set_pending_response("user1", "sms", "full long response text here")
+        session = store.get_or_create("user1", "sms")
         assert session["pending_response"] == "full long response text here"
 
     def test_clear_pending(self, store):
-        store.get_or_create("user1", "twilio")
-        store.set_pending_response("user1", "twilio", "some text")
-        store.clear_pending_response("user1", "twilio")
-        session = store.get_or_create("user1", "twilio")
+        store.get_or_create("user1", "sms")
+        store.set_pending_response("user1", "sms", "some text")
+        store.clear_pending_response("user1", "sms")
+        session = store.get_or_create("user1", "sms")
         assert session["pending_response"] is None
 
 
 class TestExpireSessions:
     def test_expire_clears_old_history(self, store):
-        store.get_or_create("user1", "twilio")
-        store.append_message("user1", "twilio", "user", "old message")
+        store.get_or_create("user1", "sms")
+        store.append_message("user1", "sms", "user", "old message")
         # Force the updated_at to be old
         store._db.execute(
             "UPDATE channel_sessions SET updated_at = datetime('now', '-25 hours')"
         )
         store._db.commit()
         store.expire_sessions(max_age_hours=24)
-        session = store.get_or_create("user1", "twilio")
+        session = store.get_or_create("user1", "sms")
         assert session["conversation_history"] == []
 
 
 class TestLastActiveChannel:
     def test_returns_most_recent(self, store):
-        store.get_or_create("user1", "twilio")
+        store.get_or_create("user1", "sms")
         store.get_or_create("user1", "slack")
         store.append_message("user1", "slack", "user", "latest")
         result = store.get_last_active_channel("user1")
@@ -183,7 +183,7 @@ class TestInMemoryDatabase:
     def test_in_memory_store_is_usable(self):
         s = SessionStore(db_path=":memory:")
         try:
-            session = s.get_or_create("user1", "twilio")
+            session = s.get_or_create("user1", "sms")
             assert session["sender_id"] == "user1"
         finally:
             s.close()

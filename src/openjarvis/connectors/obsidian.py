@@ -7,6 +7,7 @@ can be ingested by the knowledge pipeline.
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +87,22 @@ def _parse_frontmatter(text: str) -> Tuple[Dict[str, Any], str]:
     return metadata, body
 
 
+def _saved_state_path() -> Path:
+    """Where the configured vault path is remembered (next to OAuth tokens)."""
+    from openjarvis.core.config import get_config_dir
+
+    return get_config_dir() / "connectors" / "obsidian.json"
+
+
+def _load_saved_vault_path() -> str:
+    try:
+        data = json.loads(_saved_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    path = data.get("vault_path") if isinstance(data, dict) else None
+    return path if isinstance(path, str) else ""
+
+
 # ---------------------------------------------------------------------------
 # ObsidianConnector
 # ---------------------------------------------------------------------------
@@ -107,8 +124,12 @@ class ObsidianConnector(BaseConnector):
     auth_type = "filesystem"
 
     def __init__(self, vault_path: str = "") -> None:
-        self._vault_path = vault_path
-        self._connected: bool = bool(vault_path) and Path(vault_path).is_dir()
+        # With no explicit path, reuse the one saved by set_vault_path() so a
+        # restarted server (and background re-sync) still finds the vault.
+        self._vault_path = vault_path or _load_saved_vault_path()
+        self._connected: bool = (
+            bool(self._vault_path) and Path(self._vault_path).is_dir()
+        )
         self._items_synced: int = 0
         self._items_total: int = 0
 
@@ -120,10 +141,19 @@ class ObsidianConnector(BaseConnector):
         """Return ``True`` if vault_path is set and the directory exists."""
         return bool(self._vault_path) and Path(self._vault_path).is_dir()
 
+    def set_vault_path(self, vault_path: str) -> None:
+        """Use ``vault_path`` and remember it across restarts."""
+        self._vault_path = os.path.expanduser(vault_path)
+        self._connected = Path(self._vault_path).is_dir()
+        state = _saved_state_path()
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({"vault_path": self._vault_path}), encoding="utf-8")
+
     def disconnect(self) -> None:
-        """Clear vault_path and mark as disconnected."""
+        """Clear vault_path, forget the saved path and mark as disconnected."""
         self._vault_path = ""
         self._connected = False
+        _saved_state_path().unlink(missing_ok=True)
 
     def sync(
         self,

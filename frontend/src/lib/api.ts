@@ -277,6 +277,15 @@ export async function preloadModel(modelName: string, owner?: string): Promise<v
   if (owner === 'litellm' || _CLOUD_PREFIXES.some(p => modelName.startsWith(p))) {
     return;
   }
+  // Only Ollama loads models on demand. Other engines (llama.cpp, vLLM, ...)
+  // serve a model that is already loaded, so asking Ollama would only try to
+  // load a second copy, or fail when Ollama is not running.
+  try {
+    const info = await fetchServerInfo();
+    if (info.engine && info.engine !== 'ollama') return;
+  } catch {
+    // Server unreachable: fall through to the Ollama preload as before.
+  }
   // Trigger Ollama to load the model into memory (empty prompt, no generation).
   const ollamaUrl = 'http://127.0.0.1:11434';
   try {
@@ -1164,6 +1173,65 @@ export async function storeMemory(content: string, metadata?: Record<string, unk
     body: JSON.stringify({ content, metadata }),
   });
   if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to store memory'));
+}
+
+export interface MemoryEntry {
+  id: string;
+  content: string;
+  source: string;
+  metadata: Record<string, unknown>;
+  /** Unix seconds. */
+  created_at: number;
+}
+
+export async function listMemoryEntries(query: string = ''): Promise<MemoryEntry[]> {
+  const params = query.trim() ? `?query=${encodeURIComponent(query.trim())}` : '';
+  const res = await apiFetch(`/v1/memory/entries${params}`);
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to load memories'));
+  const data = await res.json();
+  return data.entries;
+}
+
+export async function updateMemoryEntry(id: string, content: string): Promise<MemoryEntry> {
+  const res = await apiFetch(`/v1/memory/entries/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to update memory'));
+  return res.json();
+}
+
+export async function deleteMemoryEntry(id: string): Promise<void> {
+  const res = await apiFetch(`/v1/memory/entries/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to delete memory'));
+}
+
+export interface MemoryFile {
+  name: 'soul' | 'memory' | 'user';
+  label: string;
+  path: string;
+  /** Longer text is cut off when it goes into the prompt. */
+  max_chars: number;
+  exists: boolean;
+  content: string;
+}
+
+export async function listMemoryFiles(): Promise<MemoryFile[]> {
+  const res = await apiFetch(`/v1/memory/files`);
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to load memory files'));
+  const data = await res.json();
+  return data.files;
+}
+
+export async function updateMemoryFile(name: string, content: string): Promise<MemoryFile> {
+  const res = await apiFetch(`/v1/memory/files/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  if (!res.ok) throw new Error(await memoryErrorDetail(res, 'Failed to save memory file'));
+  return res.json();
 }
 
 export async function indexMemoryPath(path: string): Promise<{ chunks_indexed: number; note?: string }> {

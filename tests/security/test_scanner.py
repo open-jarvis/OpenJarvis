@@ -233,6 +233,24 @@ class TestPIIScanner:
             "email [REDACTED:email] from [REDACTED:ipv4_address]"
         )
 
+    def test_allowed_type_is_kept_and_the_rest_still_redacted(self) -> None:
+        scanner = PIIScanner(allow=["email"])
+        text = "user@example.com 123-45-6789 4242 4242 4242 4242 202-555-0123 8.8.8.8"
+
+        names = {finding.pattern_name for finding in scanner.scan(text).findings}
+
+        assert names == {"us_ssn", "credit_card_visa", "us_phone", "ipv4_address"}
+        assert scanner.redact(text) == (
+            "user@example.com [REDACTED:us_ssn] [REDACTED:credit_card_visa] "
+            "[REDACTED:us_phone] [REDACTED:ipv4_address]"
+        )
+
+    def test_unknown_allowed_type_warns_and_keeps_redacting(self, caplog) -> None:
+        scanner = PIIScanner(allow=["emails"])
+
+        assert scanner.redact("user@example.com") == "[REDACTED:email]"
+        assert "emails" in caplog.text
+
     def test_pii_scanner_email(self) -> None:
         scanner = PIIScanner()
         result = scanner.scan("contact me at user@example.com please")

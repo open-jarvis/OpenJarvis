@@ -1,14 +1,17 @@
 import { useEffect, useState } from 'react';
-import { Outlet, useNavigate } from 'react-router';
+import { Outlet, useLocation, useNavigate } from 'react-router';
 import { ApprovalBell } from './ApprovalBell';
 import { Sidebar } from './Sidebar/Sidebar';
 import { SystemPulse } from './SystemPulse';
+import { TopBar } from './TopBar';
 import { useAppStore } from '../lib/store';
 import { checkHealth } from '../lib/api';
+import { useJarvisUiCommands } from '../hooks/useJarvisUiCommands';
 
 export function Layout() {
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const [apiReachable, setApiReachable] = useState<boolean | null>(null);
+  useJarvisUiCommands();
 
   useEffect(() => {
     const check = () => checkHealth().then(setApiReachable);
@@ -23,11 +26,14 @@ export function Layout() {
   }, []);
 
   const navigate = useNavigate();
+  // Navigation lives in the top bar; the sidebar only holds conversations.
+  const isChat = useLocation().pathname === '/';
 
   return (
     <div className="flex flex-col h-full w-full overflow-hidden relative" style={{ paddingTop: '3px' }}>
       <div className="hud-backdrop" aria-hidden="true" />
       <SystemPulse apiReachable={apiReachable} />
+      <TopBar apiReachable={apiReachable} />
       <ApprovalBell />
 
       {/* Health check banner */}
@@ -56,8 +62,8 @@ export function Layout() {
       )}
 
       <div className="flex flex-1 min-h-0 relative z-10">
-        <Sidebar />
-        {sidebarOpen && (
+        {isChat && <Sidebar />}
+        {isChat && sidebarOpen && (
           <div
             className="fixed inset-0 z-20 bg-black/40 md:hidden"
             onClick={() => useAppStore.getState().setSidebarOpen(false)}

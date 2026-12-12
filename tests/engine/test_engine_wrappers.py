@@ -39,6 +39,20 @@ def test_multi_engine_honors_healthy_model_removal(monkeypatch):
     assert multi.engine_key_for("private/model") is None
 
 
+def test_multi_engine_first_engine_keeps_shared_model_name(monkeypatch):
+    """The configured engine (listed first) must keep a model that a
+    discovered engine also serves, e.g. llama.cpp and Ollama both offering
+    ``qwen3.5:9b``; otherwise requests silently move to the other engine."""
+    default = _FakeStreamFullEngine([])
+    other = _FakeStreamFullEngine([])
+    monkeypatch.setattr(default, "list_models", lambda: ["qwen3.5:9b"])
+    monkeypatch.setattr(other, "list_models", lambda: ["qwen3.5:9b", "llama3:8b"])
+    multi = MultiEngine([("llamacpp", default), ("ollama", other)])
+    assert multi.engine_key_for("qwen3.5:9b") == "llamacpp"
+    assert multi._engine_for("qwen3.5:9b") is default
+    assert multi.engine_key_for("llama3:8b") == "ollama"
+
+
 # ---------------------------------------------------------------------------
 # Fake engine that yields predetermined StreamChunks via stream_full
 # ---------------------------------------------------------------------------

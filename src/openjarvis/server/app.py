@@ -21,7 +21,7 @@ from openjarvis.server.analytics_routes import (
 )
 from openjarvis.server.api_routes import include_all_routes
 from openjarvis.server.comparison import comparison_router
-from openjarvis.server.connectors_router import create_connectors_router
+from openjarvis.server.connectors_router import create_connectors_router, stop_auto_sync
 from openjarvis.server.dashboard import dashboard_router
 from openjarvis.server.digest_routes import create_digest_router
 from openjarvis.server.research_router import router as research_router
@@ -320,6 +320,7 @@ def create_app(
 
     @app.on_event("shutdown")
     async def _shutdown_managed_runtime() -> None:
+        stop_auto_sync()
         # Quiesce every producer before touching the shared MCP pool. Route
         # workers are registered under this lock, so none can slip in after
         # the snapshot. The scheduler has a two-phase stop because closing an
@@ -477,7 +478,15 @@ def create_app(
     app.include_router(router)
     app.include_router(dashboard_router)
     app.include_router(comparison_router)
-    app.include_router(create_connectors_router())
+    connectors_cfg = getattr(config, "connectors", None)
+    sync_minutes = int(getattr(connectors_cfg, "auto_sync_minutes", 0) or 0)
+    sync_ids = str(getattr(connectors_cfg, "auto_sync", "") or "").split(",")
+    app.include_router(
+        create_connectors_router(
+            auto_sync_minutes=sync_minutes,
+            auto_sync_ids=[i for i in sync_ids if i.strip()],
+        )
+    )
     app.include_router(create_digest_router())
     app.include_router(upload_router)
     app.include_router(research_router)
@@ -532,7 +541,6 @@ def create_app(
 
             webhook_router = create_webhook_router(
                 bridge=channel_bridge,
-                twilio_auth_token=webhook_config.get("twilio_auth_token", ""),
                 bluebubbles_password=webhook_config.get("bluebubbles_password", ""),
                 whatsapp_verify_token=webhook_config.get("whatsapp_verify_token", ""),
                 whatsapp_app_secret=webhook_config.get("whatsapp_app_secret", ""),

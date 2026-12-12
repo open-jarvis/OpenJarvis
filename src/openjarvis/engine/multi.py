@@ -45,6 +45,11 @@ class MultiEngine(InferenceEngine):
                     if owner is engine and self._model_key_map.get(model) == key
                 ]
             for model_id in model_ids:
+                # Engines are listed in priority order (the configured default
+                # first). When two engines serve the same model name, keep the
+                # earlier one instead of letting a later engine take it over.
+                if model_id in model_map:
+                    continue
                 model_map[model_id] = engine
                 key_map[model_id] = key
         self._model_map = model_map

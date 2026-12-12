@@ -1161,11 +1161,10 @@ class TestIdentityPromptInjection:
         assert messages[0].content.count("You are OpenJarvis.") == 1
         assert "First instruction." in messages[0].content
         assert "Second instruction." in messages[0].content
-        assert [message.content for message in messages[1:]] == [
-            "before",
-            "reply",
-            "after",
-        ]
+        # The latest user message carries the current-time note (kept out
+        # of the system prompt so it stays cacheable).
+        assert [message.content for message in messages[1:3]] == ["before", "reply"]
+        assert messages[3].content.startswith("after\n\n(Current local time: ")
 
     def test_direct_merges_identity_and_auto_memory_into_one_system_message(self):
         from openjarvis.memory.store import Fact

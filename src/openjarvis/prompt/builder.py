@@ -9,6 +9,18 @@ from openjarvis.core.paths import get_config_dir
 
 PromptCacheSegment = Literal["frozen_prefix", "dynamic_suffix"]
 
+# Bumped when the user edits SOUL / MEMORY / USER through the API (the Memory
+# page). Builders freeze those files for prompt-cache stability, so other
+# writes mid-session are deliberately ignored; an explicit edit by the user
+# should reach long-lived agents (the server's) on their next turn.
+_memory_files_generation = 0
+
+
+def memory_files_changed() -> None:
+    """Tell builders in this process to re-read the persona memory files."""
+    global _memory_files_generation
+    _memory_files_generation += 1
+
 
 @dataclass(frozen=True, slots=True)
 class PromptSection:
@@ -50,12 +62,23 @@ class SystemPromptBuilder:
             self._skill_few_shot = list(skill_few_shot or [])
         self._frozen_prefix: Optional[str] = None
         self._frozen_sections: Optional[list[PromptSection]] = None
+        self._files_generation = _memory_files_generation
 
-    def build(self) -> str:
+    def _refresh_if_files_changed(self) -> None:
+        """Drop the frozen prefix after :func:`memory_files_changed`."""
+        if self._files_generation != _memory_files_generation:
+            self._files_generation = _memory_files_generation
+            self._frozen_prefix = None
+            self._frozen_sections = None
+
+    def build(self, *, clock: bool = True) -> str:
+        """The system prompt. ``clock=False`` leaves the changing local time
+        out (see :meth:`current_time_note`) so the prompt stays cacheable."""
+        self._refresh_if_files_changed()
         if self._frozen_prefix is None:
             self._frozen_prefix = self._build_frozen_prefix()
         parts = [self._frozen_prefix]
-        time_section = self.current_time_section()
+        time_section = self.current_time_section(clock=clock)
         if time_section:
             parts.append(f"\n\n{time_section}" if self._frozen_prefix else time_section)
         if self._session_context:
@@ -64,7 +87,7 @@ class SystemPromptBuilder:
             parts.append(f"\n\n## Previous State\n\n{self._previous_state}")
         return "".join(parts)
 
-    def current_time_section(self) -> str:
+    def current_time_section(self, *, clock: bool = True) -> str:
         """The user's time zone and local time, or "" when turned off.
 
         Kept out of the frozen prefix so the cached prefix stays stable.
@@ -73,7 +96,15 @@ class SystemPromptBuilder:
             return ""
         from openjarvis.prompt.time_context import current_time_section
 
-        return current_time_section(self._sp_config.timezone)
+        return current_time_section(self._sp_config.timezone, clock=clock)
+
+    def current_time_note(self) -> str:
+        """The current local time as a one-line note, or "" when turned off."""
+        if not self._sp_config.include_current_time:
+            return ""
+        from openjarvis.prompt.time_context import current_time_note
+
+        return current_time_note(self._sp_config.timezone)
 
     def sections(self) -> list[PromptSection]:
         """Return prompt sections with lightweight cache/debug metadata."""
@@ -109,6 +140,7 @@ class SystemPromptBuilder:
         return sections
 
     def _get_frozen_sections(self) -> list[PromptSection]:
+        self._refresh_if_files_changed()
         if self._frozen_sections is None:
             self._frozen_sections = self._build_frozen_sections()
         return self._frozen_sections

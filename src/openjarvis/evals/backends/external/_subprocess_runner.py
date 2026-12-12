@@ -287,7 +287,12 @@ def _try_start_rapl() -> Optional[_Sampler]:
             self._last_t = now_t
             return (d_uj * 1e-6) / d_t if d_t > 0 else 0.0
 
-    s = _RaplSampler()
+    try:
+        s = _RaplSampler()
+    except (OSError, ValueError):
+        # Since the PLATYPUS fix (CVE-2020-8694) energy_uj is root-only on
+        # most kernels: measure nothing rather than crash the run.
+        return None
     s.start()
     return s
 

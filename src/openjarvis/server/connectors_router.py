@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional, Sequence
 
 # ``Request`` must be importable at *module* scope so that FastAPI can resolve
 # the stringized ``request: Request`` annotations on the OAuth endpoints below.
@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 # Module-level cache of connector instances (keyed by connector_id).
 _instances: Dict[str, Any] = {}
 _SYNC_STOP_TIMEOUT_SECONDS = 5.0
+# Background re-sync (see create_connectors_router / stop_auto_sync).
+_auto_sync_stop: Optional[threading.Event] = None
+_AUTO_SYNC_STARTUP_DELAY_S = 60.0
 
 
 def _knowledge_sources(connector_id: str, connector: Any = None) -> tuple[str, ...]:
@@ -109,8 +112,22 @@ except ImportError:
     ConnectRequest = None  # type: ignore[assignment,misc]
 
 
-def create_connectors_router():
+def stop_auto_sync() -> None:
+    """Stop the background re-sync loop started by ``create_connectors_router``."""
+    global _auto_sync_stop
+    if _auto_sync_stop is not None:
+        _auto_sync_stop.set()
+        _auto_sync_stop = None
+
+
+def create_connectors_router(
+    auto_sync_minutes: int = 0,
+    auto_sync_ids: Sequence[str] = (),
+):
     """Return an APIRouter with /connectors endpoints.
+
+    With ``auto_sync_minutes > 0`` a daemon thread re-syncs connected sources
+    (``auto_sync_ids``, or all when empty) on that interval.
 
     Importing FastAPI inside the factory avoids a hard import-time
     dependency and mirrors the pattern used by other optional routers in
@@ -425,6 +442,58 @@ def create_connectors_router():
             t.start()
         return "started"
 
+    def _auto_sync_once(wanted: tuple[str, ...]) -> None:
+        """Start a sync for each wanted (or every) connected connector.
+
+        Goes through ``_start_sync`` so a timed run shares the manual sync's
+        overlap guard, state reporting and disconnect-race handling.
+        """
+        _ensure_connectors_registered()
+        ids = wanted or tuple(key for key, _ in ConnectorRegistry.items())
+        for connector_id in ids:
+            if not ConnectorRegistry.contains(connector_id):
+                logger.warning("auto-sync: unknown connector %r", connector_id)
+                continue
+            if _disconnect_pending(connector_id):
+                continue
+            try:
+                instance = _get_or_create(connector_id)
+                if not instance.is_connected():
+                    continue
+                status = _start_sync(connector_id, instance)
+                logger.info("auto-sync %s: %s", connector_id, status)
+            except Exception:  # noqa: BLE001 — one source must not stop the rest
+                logger.warning(
+                    "auto-sync %s failed to start", connector_id, exc_info=True
+                )
+
+    if auto_sync_minutes > 0:
+        global _auto_sync_stop
+        if _auto_sync_stop is not None:
+            _auto_sync_stop.set()  # a previous app in this process
+        stop = threading.Event()
+        _auto_sync_stop = stop
+        wanted = tuple(i.strip() for i in auto_sync_ids if i and i.strip())
+        interval = auto_sync_minutes * 60
+
+        def _auto_sync_loop() -> None:
+            # First pass shortly after startup, then on the interval.
+            if stop.wait(_AUTO_SYNC_STARTUP_DELAY_S):
+                return
+            while not stop.is_set():
+                _auto_sync_once(wanted)
+                if stop.wait(interval):
+                    return
+
+        threading.Thread(
+            target=_auto_sync_loop, name="connector-auto-sync", daemon=True
+        ).start()
+        logger.info(
+            "Connector auto-sync every %d min for %s",
+            auto_sync_minutes,
+            ", ".join(wanted) or "all connected sources",
+        )
+
     # ------------------------------------------------------------------
     # Endpoints
     # ------------------------------------------------------------------
@@ -524,10 +593,14 @@ def create_connectors_router():
             if auth_type == "filesystem":
                 # Filesystem connectors accept a vault / directory path.
                 if req.path:
-                    instance._vault_path = req.path
-                    from pathlib import Path
+                    if hasattr(instance, "set_vault_path"):
+                        # Persists the path so it survives a server restart.
+                        instance.set_vault_path(req.path)
+                    else:
+                        instance._vault_path = req.path
+                        from pathlib import Path
 
-                    instance._connected = Path(req.path).is_dir()
+                        instance._connected = Path(req.path).is_dir()
 
             elif auth_type == "oauth":
                 # A pasted ``client_id:client_secret`` pair is NOT a completed

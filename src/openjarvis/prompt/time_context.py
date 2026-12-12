@@ -66,18 +66,41 @@ def _offset(delta: Optional[timedelta]) -> str:
     return f"UTC{sign}{hours:02d}:{mins:02d}"
 
 
-def current_time_section(configured: str = "", now: Optional[datetime] = None) -> str:
-    """A short prompt section with the user's time zone and local time."""
+def _now(zone: tzinfo) -> datetime:
+    return datetime.now(zone)
+
+
+def current_time_section(
+    configured: str = "", now: Optional[datetime] = None, *, clock: bool = True
+) -> str:
+    """A short prompt section with the user's time zone and local time.
+
+    With ``clock=False`` the changing local time is left out, so the section
+    stays identical from minute to minute (local servers can then reuse the
+    cached system prompt); pair it with :func:`current_time_note`.
+    """
     name, zone = resolve_timezone(configured)
-    local = (now or datetime.now(zone)).astimezone(zone)
+    local = (now or _now(zone)).astimezone(zone)
     label = (
         f"{name} ({_offset(local.utcoffset())})" if name else _offset(local.utcoffset())
+    )
+    clock_text = (
+        f"Their current local time is {local.strftime('%A %Y-%m-%d %H:%M')}. "
+        if clock
+        else "Each request ends with a note of their current local time. "
     )
     return (
         "## Current Time\n\n"
         f"The user's time zone is {label}. "
-        f"Their current local time is {local.strftime('%A %Y-%m-%d %H:%M')}. "
+        f"{clock_text}"
         "Unless the user asks otherwise, convert timestamps from tools to "
         "the user's time zone and label them with that zone or UTC offset. "
         "Preserve date-only values and all-day event dates."
     )
+
+
+def current_time_note(configured: str = "", now: Optional[datetime] = None) -> str:
+    """One line with the user's current local time, for the latest message."""
+    _name, zone = resolve_timezone(configured)
+    local = (now or _now(zone)).astimezone(zone)
+    return f"(Current local time: {local.strftime('%A %Y-%m-%d %H:%M')})"

@@ -8,6 +8,7 @@ base for agents that accept tools.
 
 from __future__ import annotations
 
+import logging
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -18,7 +19,11 @@ from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
 
+logger = logging.getLogger(__name__)
+
 _ALLOWED_ENGINE_OPTION_KEYS = frozenset({"num_ctx", "num_gpu"})
+# Largest budget a truncated-thinking retry may ask for.
+_RETRY_MAX_TOKENS_CEILING = 8192
 
 
 @dataclass(slots=True)
@@ -225,8 +230,19 @@ class BaseAgent(ABC):
             and any(m.role == Role.SYSTEM for m in context.conversation.messages)
         )
 
+        clock_note = ""
         if self._prompt_builder is not None:
-            effective_system_prompt = self._prompt_builder.build()
+            # The local time goes on the latest user message, not the system
+            # prompt: a system prompt that changes every minute makes local
+            # servers re-read ~1k tokens of cached prompt on most requests.
+            try:
+                effective_system_prompt = self._prompt_builder.build(clock=False)
+                note = self._prompt_builder.current_time_note()
+                clock_note = note if isinstance(note, str) else ""
+            except (TypeError, AttributeError):
+                # Builders without the clock split keep the time in the
+                # system prompt, as before.
+                effective_system_prompt = self._prompt_builder.build()
         elif system_prompt:
             effective_system_prompt = system_prompt
         elif _context_has_system:
@@ -266,7 +282,8 @@ class BaseAgent(ABC):
             )
         if context_messages:
             messages.extend(context_messages)
-        messages.append(Message(role=Role.USER, content=input))
+        content = f"{input}\n\n{clock_note}" if clock_note else input
+        messages.append(Message(role=Role.USER, content=content))
         return messages
 
     def _generate(self, messages: list[Message], **extra_kwargs: Any) -> dict:
@@ -294,11 +311,14 @@ class BaseAgent(ABC):
             if key in _ALLOWED_ENGINE_OPTION_KEYS
         }
         gen_kwargs.update(extra_kwargs)
+        # Callers may raise the budget for one request (see
+        # ``_generate_with_room``); otherwise the agent's own cap applies.
+        max_tokens = gen_kwargs.pop("max_tokens", self._max_tokens)
         result = self._engine.generate(
             messages,
             model=self._model,
             temperature=self._temperature,
-            max_tokens=self._max_tokens,
+            max_tokens=max_tokens,
             **gen_kwargs,
         )
 
@@ -337,6 +357,66 @@ class BaseAgent(ABC):
             metadata=md,
         )
 
+    def warm_up(self) -> bool:
+        """Prime the engine's prompt cache with this agent's fixed prefix.
+
+        Sends the system prompt and tool schemas a real run would send and
+        asks for a single token, so the first real question only has to
+        process its own words. Local servers (llama.cpp) otherwise spend
+        several seconds reading ~5k tokens of tool schemas on a cold start.
+        Never raises; returns whether the engine answered. Cloud models are
+        skipped: there the request would cost money and caching is the
+        provider's business.
+        """
+        try:
+            from openjarvis.server.cloud_router import is_cloud_model
+
+            if is_cloud_model(self._model):
+                return True
+            messages = self._build_messages(
+                "Hello",
+                None,
+                system_prompt=getattr(self, "_system_prompt", None),
+            )
+            kwargs: Dict[str, Any] = {}
+            executor = getattr(self, "_executor", None)
+            if executor is not None and getattr(self, "_tools", None):
+                kwargs["tools"] = executor.get_openai_tools()
+            self._engine.generate(
+                messages,
+                model=self._model,
+                temperature=self._temperature,
+                max_tokens=1,
+                **kwargs,
+            )
+            return True
+        except Exception as exc:
+            logger.info("Prompt-cache warm-up skipped: %s", exc)
+            return False
+
+    def _generate_with_room(self, messages: list[Message], **extra_kwargs: Any) -> dict:
+        """``_generate``, retried once with a bigger budget if thinking ran out.
+
+        Reasoning models (Qwen3.5 with thinking on) can spend the whole
+        ``max_tokens`` budget thinking and return no visible content and no
+        tool call. Asking them to "continue" does not help: the reasoning is
+        not carried over, so they start thinking again and hit the cap again.
+        Retrying the same request (same tools) with twice the room, up to
+        ``_RETRY_MAX_TOKENS_CEILING``, lets the thought finish.
+        """
+        result = self._generate(messages, **extra_kwargs)
+        if (
+            result.get("finish_reason") == "length"
+            and not (result.get("content") or "").strip()
+            and not result.get("tool_calls")
+        ):
+            room = min(self._max_tokens * 2, _RETRY_MAX_TOKENS_CEILING)
+            logger.info(
+                "Reply ran out of tokens while thinking; retrying with %d", room
+            )
+            result = self._generate(messages, **{**extra_kwargs, "max_tokens": room})
+        return result
+
     def _check_continuation(
         self,
         result: dict,
@@ -353,7 +433,9 @@ class BaseAgent(ABC):
         finish_reason = result.get("finish_reason", "")
 
         for _ in range(max_continuations):
-            if finish_reason != "length":
+            # Nothing visible to continue from: the budget went to thinking,
+            # which a "continue" turn would only restart.
+            if finish_reason != "length" or not content.strip():
                 break
             # Append what we have so far and ask the model to continue
             from openjarvis.core.types import Message, Role

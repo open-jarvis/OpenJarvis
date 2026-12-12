@@ -943,6 +943,9 @@ def ask(
 
     # Set up telemetry
     bus = EventBus(record_history=True)
+    from openjarvis.activity import attach_activity_recorder
+
+    attach_activity_recorder(bus, "ask")
     telem_store: TelemetryStore | None = None
     if config.telemetry.enabled:
         try:
