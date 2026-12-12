@@ -9,6 +9,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock
 
 from openjarvis.channels._stubs import ChannelMessage
+from openjarvis.channels.delivery_context import current_delivery_context
 from openjarvis.core.config import JarvisConfig
 from openjarvis.core.events import EventBus
 from openjarvis.sessions.session import SessionStore
@@ -101,6 +102,27 @@ class TestWireChannelWithAgent:
         handler(_make_channel_message())
 
         assert system.session_store is not None
+
+    def test_ask_inherits_current_destination_and_context_resets(self, tmp_path):
+        system = _make_system(agent_name="simple", tmp_path=tmp_path)
+        observed = []
+
+        def ask(*args, **kwargs):
+            observed.append(current_delivery_context())
+            return {"content": "done"}
+
+        system.ask = ask
+        mock_channel = MagicMock()
+        system.wire_channel(mock_channel)
+
+        handler = mock_channel.on_message.call_args[0][0]
+        handler(_make_channel_message(conversation_id="chat-9"))
+
+        assert observed[0] is not None
+        assert observed[0].channel_id == "telegram"
+        assert observed[0].destination == "chat-9"
+        assert observed[0].reply_to == "1"
+        assert current_delivery_context() is None
 
     def test_existing_session_store_reused(self, tmp_path):
         system = _make_system(tmp_path=tmp_path)
