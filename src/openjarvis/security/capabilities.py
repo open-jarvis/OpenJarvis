@@ -258,7 +258,6 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     # Write to Google Calendar over its API (delete asks the user first).
     "calendar_create_event": [Capability.NETWORK_FETCH],
     "calendar_update_event": [Capability.NETWORK_FETCH],
-    "calendar_delete_event": [Capability.NETWORK_FETCH],
     "gmail_get_thread": [Capability.NETWORK_FETCH],
     "gmail_list_unread": [Capability.NETWORK_FETCH],
     "gmail_search_emails": [Capability.NETWORK_FETCH],
@@ -285,6 +284,7 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "dashboard_task_start": [Capability.MEMORY_WRITE],
     "dashboard_task_update": [Capability.MEMORY_WRITE],
     "gmail_send_email": [Capability.CHANNEL_SEND, Capability.NETWORK_FETCH],
+    "delete": [Capability.FILE_WRITE, Capability.NETWORK_FETCH],
     "digest_collect": [Capability.MEMORY_READ, Capability.NETWORK_FETCH],
     "docker_shell_exec": [Capability.CODE_EXECUTE],
     "execute_pending_actions": [
@@ -296,7 +296,6 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "file_move": [Capability.FILE_WRITE],
     "file_replace_text": [Capability.FILE_WRITE],
     "file_save": [Capability.FILE_WRITE],
-    "file_trash": [Capability.FILE_WRITE],
     "file_undo": [Capability.FILE_WRITE],
     "files_list": [Capability.FILE_READ],
     "obsidian_find_notes": [Capability.FILE_READ],

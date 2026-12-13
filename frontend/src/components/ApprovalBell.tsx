@@ -26,10 +26,20 @@ export function ApprovalBell() {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [processing, setProcessing] = useState<Record<string, boolean>>({});
   const containerRef = useRef<HTMLDivElement>(null);
+  const shownQuestions = useRef<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     try {
-      setApprovals(await fetchPendingApprovals());
+      const pending = await fetchPendingApprovals();
+      setApprovals(pending);
+      // Jarvis is waiting on these mid-chat, so open the bell once for each.
+      const fresh = pending.filter(
+        a => a.action_type === 'user_approval' && !shownQuestions.current.has(a.id),
+      );
+      if (fresh.length > 0) {
+        fresh.forEach(a => shownQuestions.current.add(a.id));
+        setOpen(true);
+      }
     } catch {
       // backend may not be running yet
     }
@@ -37,7 +47,7 @@ export function ApprovalBell() {
 
   useEffect(() => {
     load();
-    const id = setInterval(load, 10000);
+    const id = setInterval(load, 3000);
     return () => clearInterval(id);
   }, [load]);
 
@@ -57,6 +67,8 @@ export function ApprovalBell() {
     try {
       await approveAction(id);
       setApprovals(prev => prev.filter(a => a.id !== id));
+    } catch {
+      await load(); // the question may have timed out
     } finally {
       setProcessing(p => ({ ...p, [id]: false }));
     }
@@ -67,6 +79,8 @@ export function ApprovalBell() {
     try {
       await denyAction(id);
       setApprovals(prev => prev.filter(a => a.id !== id));
+    } catch {
+      await load();
     } finally {
       setProcessing(p => ({ ...p, [id]: false }));
     }
@@ -167,7 +181,7 @@ export function ApprovalBell() {
                         className="text-[11px] font-mono font-semibold"
                         style={{ color: 'var(--color-accent)' }}
                       >
-                        {action.action_type}
+                        {action.action_type === 'user_approval' ? 'Jarvis is asking' : action.action_type}
                       </span>
                       <div className="flex items-center gap-2">
                         <span

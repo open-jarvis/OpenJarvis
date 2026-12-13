@@ -50,6 +50,7 @@ _BUILTIN_TOOL_MODULES = (
     "desktop_media",
     "file_edit",
     "obsidian_tools",
+    "delete_tool",
     "knowledge_search",
     "browser",
     "browser_axtree",

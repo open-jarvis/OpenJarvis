@@ -6,8 +6,8 @@ from the live APIs using the tokens saved by ``jarvis connect``.
 
 Changes: ``calendar_create_event`` and ``calendar_update_event`` run without
 asking (the user wants Jarvis to keep the calendar himself); they never invite
-or email anyone. ``calendar_delete_event`` and ``gmail_send_email`` always ask
-the user first.
+or email anyone. ``gmail_send_email`` always asks the user first. Deleting emails
+and events is done by the ``delete`` tool (``delete_tool.py``).
 """
 
 from __future__ import annotations
@@ -585,42 +585,6 @@ class CalendarUpdateEventTool(_CalendarChangeTool):
         return self._done("updated", updated, cal_id)
 
 
-@ToolRegistry.register("calendar_delete_event")
-class CalendarDeleteEventTool(_CalendarChangeTool):
-    """Delete a Google Calendar event (always confirmed first)."""
-
-    tool_id = "calendar_delete_event"
-    _spec_description = (
-        "Delete an event from the user's Google Calendar. Find it first with "
-        "calendar_search_events and pass its Event ID and Calendar. The user "
-        "must approve before it is deleted."
-    )
-    _spec_properties = {
-        "event_id": {"type": "string", "description": "Event ID to delete."},
-    }
-    _spec_required = ["event_id"]
-    _confirm = True
-
-    def _run(
-        self, connector: Any, calendar_id: str, params: Dict[str, Any]
-    ) -> ToolResult:
-        from openjarvis.connectors.gcalendar import _gcal_api_event_delete
-        from openjarvis.connectors.google_auth import call_with_refresh
-
-        event_id = str(params.get("event_id", "") or "").strip()
-        if not event_id:
-            return self._fail("`event_id` is required (find it with a search).")
-        cal_id = calendar_id or "primary"
-        call_with_refresh(
-            _gcal_api_event_delete, connector._credentials_path, cal_id, event_id
-        )
-        return ToolResult(
-            tool_name=self.tool_id,
-            content=f"Event {event_id} deleted from {cal_id}.",
-            success=True,
-        )
-
-
 # ---------------------------------------------------------------------------
 # Gmail
 # ---------------------------------------------------------------------------
@@ -701,6 +665,7 @@ def _summarize_message(msg: Dict[str, Any]) -> str:
         f"From: {h['From']}\n"
         f"Subject: {h['Subject'] or '(no subject)'}\n"
         f"Date: {h['Date']}\n"
+        f"Message ID: {msg.get('id', '')}\n"
         f"Thread ID: {msg.get('threadId', '')}\nSnippet: {msg.get('snippet', '')}"
     )
 
@@ -767,6 +732,7 @@ class GmailGetThreadTool(_GmailTool):
             if len(body) > _MAX_THREAD_MESSAGE_CHARS:
                 body = body[:_MAX_THREAD_MESSAGE_CHARS] + " …[truncated]"
             block = (
+                f"Message ID: {msg.get('id', '')}\n"
                 f"From: {h['From']}\nTo: {h['To']}\nDate: {h['Date']}\n"
                 f"Subject: {h['Subject']}\n\n{body}"
             )

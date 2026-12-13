@@ -432,30 +432,6 @@ class FileMoveTool(_FileTool):
         return f"Moved {source} to {destination}."
 
 
-@ToolRegistry.register("file_trash")
-class FileTrashTool(_FileTool):
-    """Move a file to the Trash (recoverable)."""
-
-    tool_id = "file_trash"
-
-    @property
-    def spec(self) -> ToolSpec:
-        return self._spec(
-            "Delete a file by moving it to the Trash (recoverable; folders are "
-            "not allowed). Undo with file_undo.",
-            {"path": _PATH},
-            ["path"],
-        )
-
-    def _run(self, params: Dict[str, Any]) -> str:
-        path = resolve_user_path(params.get("path", ""), self.roots)
-        if not path.is_file():
-            raise FileEditError(f"{path} is not a file (folders can't be trashed).")
-        self.journal.record("trash", path)
-        trash(path)
-        return f"Moved {path} to the Trash."
-
-
 @ToolRegistry.register("file_undo")
 class FileUndoTool(_FileTool):
     """Revert the most recent change made by the file or note tools."""

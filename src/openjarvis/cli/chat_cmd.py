@@ -333,14 +333,17 @@ def chat(
                         if voice_mode and voice_session is not None:
                             return confirm_by_voice(prompt, console, voice_session)
                         console.print(
-                            f"[yellow]Confirm:[/yellow] {prompt} [y/N] ",
+                            f"[yellow]Confirm:[/yellow] {_safe_rich_label(prompt)} "
+                            r"\[y/N] ",
                             end="",
                         )
                         ans = input().strip().lower()
                         return ans in ("y", "yes")
 
                     kwargs["interactive"] = True
-                    kwargs["confirm_callback"] = _confirm
+                    from openjarvis.tools.user_approval import UserConfirmation
+
+                    kwargs["confirm_callback"] = UserConfirmation(_confirm)
 
                 from openjarvis.security.runtime import agent_security_kwargs
 

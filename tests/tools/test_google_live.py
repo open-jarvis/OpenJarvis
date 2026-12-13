@@ -398,19 +398,6 @@ def test_update_needs_a_change(fake_google):
     assert not CalendarUpdateEventTool().execute(event_id="e1").success
 
 
-def test_delete_requires_confirmation_and_calls_api(fake_google):
-    from openjarvis.tools.google_live import CalendarDeleteEventTool
-
-    calls, responses = fake_google
-    responses["_gcal_api_event_delete"] = {}
-
-    assert CalendarDeleteEventTool().spec.requires_confirmation
-    result = CalendarDeleteEventTool().execute(event_id="e1", calendar_id="w@g")
-
-    assert result.success
-    assert calls == [("_gcal_api_event_delete", ("w@g", "e1"), {})]
-
-
 def test_create_and_update_do_not_ask():
     from openjarvis.tools.google_live import (
         CalendarCreateEventTool,

@@ -483,6 +483,18 @@ def serve(
                         system_prompt_config=config.system_prompt,
                     )
 
+                # Tools that need the user's own approval ask in the web UI's
+                # approval bell. ``interactive`` stays off, so tools with an
+                # ordinary confirmation are still refused here.
+                if (
+                    "confirm_callback"
+                    in _inspect.signature(agent_cls.__init__).parameters
+                ):
+                    from openjarvis.server.user_approvals import broker
+                    from openjarvis.tools.user_approval import UserConfirmation
+
+                    agent_kwargs["confirm_callback"] = UserConfirmation(broker.ask)
+
                 agent = agent_cls(engine, model_name, **agent_kwargs)
                 from openjarvis.security.runtime import wire_agent_security
 

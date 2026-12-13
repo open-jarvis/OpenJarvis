@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Optional
 
+from openjarvis.server.user_approvals import broker
 from openjarvis.tools.approval_store import (
     STATUS_APPROVED,
     STATUS_DENIED,
@@ -51,11 +52,14 @@ async def list_pending_approvals() -> Dict[str, Any]:
     store = _get_store()
     store.expire_stale()
     actions = store.list_pending()
-    return {"actions": [_serialize(a) for a in actions], "count": len(actions)}
+    waiting = broker.pending() + [_serialize(a) for a in actions]
+    return {"actions": waiting, "count": len(waiting)}
 
 
 @router.post("/v1/approvals/{action_id}/approve")
 async def approve_action(action_id: str) -> Dict[str, Any]:
+    if broker.decide(action_id, True):
+        return {"status": "approved", "id": action_id}
     store = _get_store()
     action = store.get_action(action_id)
     if action is None:
@@ -67,6 +71,8 @@ async def approve_action(action_id: str) -> Dict[str, Any]:
 
 @router.post("/v1/approvals/{action_id}/deny")
 async def deny_action(action_id: str) -> Dict[str, Any]:
+    if broker.decide(action_id, False):
+        return {"status": "denied", "id": action_id}
     store = _get_store()
     action = store.get_action(action_id)
     if action is None:

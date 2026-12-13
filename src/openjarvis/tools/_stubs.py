@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import ToolCall, ToolResult
+from openjarvis.tools.user_approval import ApprovalRequest, UserConfirmation
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +128,9 @@ class ToolSpec:
     cost_estimate: float = 0.0
     latency_estimate: float = 0.0
     requires_confirmation: bool = False
+    # Stricter than requires_confirmation: automatic approvals never count.
+    # The tool must implement ``prepare_approval``.
+    requires_user_approval: bool = False
     timeout_seconds: float = 30.0
     required_capabilities: List[str] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -155,6 +159,14 @@ class BaseTool(ABC):
     @abstractmethod
     def execute(self, **params: Any) -> ToolResult:
         """Execute the tool with the given parameters."""
+
+    def prepare_approval(self, **params: Any) -> ApprovalRequest:
+        """Build the question for a ``requires_user_approval`` tool.
+
+        Must not change anything. The returned ``run`` does the work and is
+        only called after the user said yes. Raise to refuse the request.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no approval request")
 
     def to_openai_function(self) -> Dict[str, Any]:
         """Convert to OpenAI function-calling format."""
@@ -247,6 +259,47 @@ class ToolExecutor:
         except ImportError:
             with self._taint_lock:
                 self._session_taint = None
+
+    def _ask_user_approval(
+        self, tool: BaseTool, params: Dict[str, Any]
+    ) -> Callable[[], ToolResult] | ToolResult:
+        """Return the approved action, or a refusal. Anything unclear refuses."""
+        name = tool.spec.name
+
+        def refuse(message: str) -> ToolResult:
+            return ToolResult(tool_name=name, content=message, success=False)
+
+        callback = self._confirm_callback
+        if not isinstance(callback, UserConfirmation):
+            return refuse(
+                f"Tool '{name}' needs the user's own approval and the user can't "
+                "be asked here. Nothing was done. Do not try another tool; tell "
+                "the user to ask for this in chat or on a call."
+            )
+        try:
+            future = _TOOL_RUNNER.submit(tool.prepare_approval, **params)
+            if future is None:
+                return refuse("Tool capacity is exhausted. Try again later.")
+            request = future.result(
+                timeout=tool.spec.timeout_seconds or self._default_timeout
+            )
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            return refuse(f"Tool '{name}' took too long to look this up.")
+        except Exception as exc:
+            return refuse(f"Nothing was done: {exc}")
+        try:
+            approved = callback.ask_user(request.question) is True
+        except Exception:
+            logger.exception("Asking for approval of %s failed", name)
+            approved = False
+        if not approved:
+            return refuse(
+                f"The user did not approve '{name}', so nothing was done. Do not "
+                "try to achieve the same result with another tool; tell the user "
+                "it was not done."
+            )
+        return request.run
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
         """Parse arguments, dispatch to tool, measure latency, emit events."""
@@ -397,8 +450,18 @@ class ToolExecutor:
         if isinstance(params, dict):
             params.pop("_taint", None)
 
+        action: Callable[..., ToolResult] = tool.execute
+        action_params = params
+        # Tools only the user can approve. ``is True`` because specs may be
+        # duck-typed. This replaces the ordinary confirmation below.
+        needs_user = getattr(tool.spec, "requires_user_approval", False) is True
+        if needs_user:
+            approved = self._ask_user_approval(tool, params)
+            if isinstance(approved, ToolResult):
+                return approved
+            action, action_params = approved, {}
         # Confirmation check for sensitive tools
-        if tool.spec.requires_confirmation:
+        elif tool.spec.requires_confirmation:
             if not self._interactive or self._confirm_callback is None:
                 return ToolResult(
                     tool_name=tool_call.name,
@@ -439,7 +502,7 @@ class ToolExecutor:
         timeout = tool.spec.timeout_seconds or self._default_timeout
         # perf_counter: time.time() is ~16 ms on Windows; fast tools read as 0 s.
         t0 = time.perf_counter()
-        future = _TOOL_RUNNER.submit(tool.execute, **params)
+        future = _TOOL_RUNNER.submit(action, **action_params)
         try:
             if future is None:
                 result = ToolResult(

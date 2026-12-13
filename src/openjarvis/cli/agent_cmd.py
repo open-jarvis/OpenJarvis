@@ -847,8 +847,11 @@ def ask(agent_id, message, auto_approve):
     if auto_approve:
         executor._confirm_callback = lambda _prompt: True
     else:
-        executor._confirm_callback = lambda prompt: click.confirm(
-            f"\n{prompt}", default=False
+        from openjarvis.tools.user_approval import UserConfirmation, ask_in_terminal
+
+        executor._confirm_callback = UserConfirmation(
+            ask_in_terminal,
+            confirm=lambda prompt: click.confirm(f"\n{prompt}", default=False),
         )
     # Run the tick with a live trace rather than blocking in silence — the
     # message we just queued is consumed as this tick's input, so the user

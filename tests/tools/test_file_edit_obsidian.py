@@ -13,7 +13,6 @@ from openjarvis.tools.file_edit import (
     FileReplaceTextTool,
     FileSaveTool,
     FilesListTool,
-    FileTrashTool,
     FileUndoTool,
 )
 from openjarvis.tools.obsidian_tools import (
@@ -47,7 +46,7 @@ def _tool(cls, root, journal):
 
 def test_writes_ask_for_confirmation_and_listing_does_not(env):
     root, journal, _ = env
-    for cls in (FileSaveTool, FileReplaceTextTool, FileMoveTool, FileTrashTool):
+    for cls in (FileSaveTool, FileReplaceTextTool, FileMoveTool):
         assert _tool(cls, root, journal).spec.requires_confirmation
     assert not _tool(FilesListTool, root, journal).spec.requires_confirmation
     assert str(root) in _tool(FileSaveTool, root, journal).spec.description
@@ -122,15 +121,6 @@ def test_move_into_folder_and_undo(env):
     assert not move.execute(path="archive/a.txt", destination="/tmp/x").success
     assert _tool(FileUndoTool, root, journal).execute().success
     assert (root / "a.txt").read_text() == "hi"
-
-
-def test_trash_and_restore(env):
-    root, journal, trashed = env
-    (root / "old.txt").write_text("keep me")
-    assert _tool(FileTrashTool, root, journal).execute(path="old.txt").success
-    assert trashed == [root / "old.txt"]
-    assert _tool(FileUndoTool, root, journal).execute().success
-    assert (root / "old.txt").read_text() == "keep me"
 
 
 def test_list_hides_dotfiles(env):

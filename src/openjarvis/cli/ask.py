@@ -479,7 +479,13 @@ def _run_agent(
         agent_kwargs["tools"] = tools
         agent_kwargs["max_turns"] = config.agent.max_turns
         agent_kwargs["interactive"] = True
-        agent_kwargs["confirm_callback"] = lambda prompt: True
+        # Ordinary confirmations are automatic here; tools that need the
+        # user's own approval (delete) still ask on the terminal.
+        from openjarvis.tools.user_approval import UserConfirmation, ask_in_terminal
+
+        agent_kwargs["confirm_callback"] = UserConfirmation(
+            ask_in_terminal, confirm=lambda prompt: True
+        )
         agent_kwargs["agent_id"] = agent_name
         if capability_policy is not None:
             agent_kwargs["capability_policy"] = capability_policy

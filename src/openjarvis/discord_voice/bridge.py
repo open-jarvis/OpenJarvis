@@ -517,6 +517,8 @@ class DiscordVoiceBridge:
         self._system = system
         name = system.agent_name or self.config.agent.default_agent or "orchestrator"
         agent_cls = AgentRegistry.get(name)
+        from openjarvis.tools.user_approval import UserConfirmation
+
         kwargs: dict[str, Any] = {"bus": system.bus}
         if getattr(agent_cls, "accepts_tools", False):
             tools = list(system.tools)
@@ -526,7 +528,9 @@ class DiscordVoiceBridge:
                 tools=tools,
                 max_turns=self.config.agent.max_turns,
                 interactive=True,
-                confirm_callback=lambda prompt: self._confirm(call, prompt),
+                confirm_callback=UserConfirmation(
+                    lambda prompt: self._confirm(call, prompt)
+                ),
             )
         kwargs.update(
             agent_security_kwargs(
