@@ -510,6 +510,34 @@ class _FakeKModel:
         return self
 
 
+@pytest.mark.parametrize("lang_code", ["a", "b"])
+def test_kokoro_pipeline_exit_is_retryable(monkeypatch, lang_code):
+    """A failed spaCy model download must not terminate the caller."""
+    import sys
+    import types
+    from unittest.mock import Mock
+
+    from openjarvis.speech.kokoro_tts import KokoroTTSBackend
+
+    failure = SystemExit(1)
+    pipeline = object()
+    factory = Mock(side_effect=[failure, pipeline])
+    monkeypatch.setitem(
+        sys.modules,
+        "kokoro",
+        types.SimpleNamespace(KModel=_FakeKModel, KPipeline=factory),
+    )
+    backend = KokoroTTSBackend(device="cpu")
+
+    with pytest.raises(RuntimeError, match="Kokoro") as exc:
+        backend._ensure_pipeline(lang_code)
+
+    assert exc.value.__cause__ is failure
+    assert backend._ensure_pipeline(lang_code) is pipeline
+    assert backend._ensure_pipeline(lang_code) is pipeline
+    assert factory.call_count == 2
+
+
 def _serve_kokoro_importing_spacy(
     monkeypatch,
     kpipeline,

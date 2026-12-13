@@ -170,11 +170,20 @@ class KokoroTTSBackend(TTSBackend):
             try:
                 # KModel is language-blind and is by far the heaviest part of
                 # Kokoro. Reuse one model across every language pipeline.
-                pipeline = KPipeline(
-                    lang_code=lang_code,
-                    repo_id=_KOKORO_REPO_ID,
-                    model=self._ensure_model(),
-                )
+                model = self._ensure_model()
+                try:
+                    pipeline = KPipeline(
+                        lang_code=lang_code,
+                        repo_id=_KOKORO_REPO_ID,
+                        model=model,
+                    )
+                except SystemExit as exc:
+                    # spaCy can call sys.exit if its language model download fails.
+                    # A voice setup failure must not take down the server.
+                    raise RuntimeError(
+                        f"Kokoro pipeline setup exited for lang_code={lang_code!r} "
+                        f"(exit code: {exc.code})"
+                    ) from exc
             except ImportError as exc:
                 # Kokoro loads language-specific G2P resources at init time and
                 # several languages need extra dependencies that aren't pulled in
