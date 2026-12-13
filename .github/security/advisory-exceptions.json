@@ -2,28 +2,15 @@
   "schema": 1,
   "exceptions": [
     {
-      "lockfile": "uv.lock",
-      "package": "setuptools",
-      "version": "80.10.2",
-      "advisories": [
-        "GHSA-h35f-9h28-mq5c",
-        "GHSA-xmj3-9gf7-h52w",
-        "PYSEC-2026-3447"
-      ],
-      "reason": "The patched vLLM 0.32 release still requires Setuptools below 81 on Python 3.12+. These findings affect source-distribution construction and the legacy Windows wheel installer. OpenJarvis does not expose either API to untrusted archives; its build uses isolated Hatch/Maturin tooling. Forcing Setuptools 84 would violate the upstream GPU package requirements. Re-review this build-tool exception before expiry.",
-      "upstream": "https://pypi.org/pypi/vllm/0.32.0/json",
-      "expires": "2026-12-16"
-    },
-    {
       "lockfile": "frontend/src-tauri/Cargo.lock",
       "package": "zvariant",
       "version": "5.12.0",
       "advisories": [
         "RUSTSEC-2026-0370"
       ],
-      "reason": "The current OS credential-store backend requires the Zbus 5 wire-format stack. This maintenance-only notice reflects its move into Zbus 6, and removing it requires a separate credential-backend migration.",
+      "reason": "Tauri’s Linux notification and single-instance plugins require zbus 5, which still uses the standalone zvariant crate. This is a maintenance notice. Remove the exception when both plugins support zbus 6.",
       "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0370.html",
-      "expires": "2026-12-16"
+      "expires": "2027-01-15"
     },
     {
       "lockfile": "frontend/src-tauri/Cargo.lock",
@@ -32,9 +19,9 @@
       "advisories": [
         "RUSTSEC-2026-0371"
       ],
-      "reason": "The current OS credential-store backend requires Zbus 5 name types. This is a maintenance-only migration notice; retain the working credential backend until a separately validated Zbus 6 migration.",
+      "reason": "Tauri’s Linux notification and single-instance plugins require zbus 5, which still uses the standalone zbus_names crate. This is a maintenance notice. Remove the exception when both plugins support zbus 6.",
       "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0371.html",
-      "expires": "2026-12-16"
+      "expires": "2027-01-15"
     },
     {
       "lockfile": "frontend/src-tauri/Cargo.lock",
@@ -43,9 +30,9 @@
       "advisories": [
         "RUSTSEC-2026-0372"
       ],
-      "reason": "The current OS credential-store backend requires Zbus 5 derive macros. This is a maintenance-only migration notice, not a vulnerability; changing the backend requires separate credential persistence validation.",
+      "reason": "Tauri’s Linux notification and single-instance plugins require zbus 5, which still uses the standalone zvariant_derive crate. This is a maintenance notice. Remove the exception when both plugins support zbus 6.",
       "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0372.html",
-      "expires": "2026-12-16"
+      "expires": "2027-01-15"
     }
   ]
 }
