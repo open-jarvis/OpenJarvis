@@ -334,6 +334,12 @@ class AppleCalendarConnector(BaseConnector):
     ) -> Iterator[Document]:
         conn = _open_db(self._db_path)
         if conn is None:
+            # An absent database is an empty sync. If the source exists but
+            # cannot be read, SyncEngine must keep its last good checkpoint.
+            if self._db_path.exists():
+                raise sqlite3.OperationalError(
+                    "Apple Calendar database is unavailable."
+                )
             return
 
         now = datetime.now(tz=timezone.utc)

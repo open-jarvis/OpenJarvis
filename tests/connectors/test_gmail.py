@@ -442,6 +442,22 @@ def test_html_to_text_drops_script_and_style() -> None:
     assert "Ignore me" not in text
 
 
+@pytest.mark.parametrize(
+    "metadata", ['<meta charset="utf-8">', '<link rel="stylesheet" href="mail.css">']
+)
+def test_html_void_elements_do_not_hide_message_body(metadata: str) -> None:
+    from openjarvis.connectors.gmail import _decode_body  # noqa: PLC0415
+
+    html = (
+        f"<html><head>{metadata}<title>Hidden</title></head>"
+        "<body><p>Meeting at 10</p></body></html>"
+    )
+    data = base64.urlsafe_b64encode(html.encode()).decode().rstrip("=")
+    payload = {"mimeType": "text/html", "body": {"data": data}}
+
+    assert _decode_body(payload) == "Meeting at 10"
+
+
 def test_html_to_text_decodes_entities() -> None:
     """Named and numeric HTML entities are decoded to their characters."""
     from openjarvis.connectors.gmail import _html_to_text  # noqa: PLC0415
