@@ -213,7 +213,9 @@ class _HTMLTextExtractor(HTMLParser):
     becomes one giant unsplittable chunk.
     """
 
-    _SKIP_TAGS = {"script", "style", "head", "title", "meta", "link"}
+    # Only paired tags can increase skip depth. Void elements such as
+    # <meta> and <link> have no end tag to resume text extraction.
+    _SKIP_TAGS = {"script", "style", "head", "title"}
     _BLOCK_TAGS = {
         "p",
         "div",
