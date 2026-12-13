@@ -1,0 +1,34 @@
+# My Jarvis - English-speaking butler assistant with a British voice.
+# Installed to ~/.openjarvis/config.toml by install.sh / install.ps1
+
+[engine]
+default = "ollama"
+
+[intelligence]
+# Any Ollama model works. Bigger = smarter but slower.
+default_model = "qwen3.5:9b"
+# default_model = "qwen3.5:4b"     # faster, for weaker computers
+
+[agent]
+default_agent = "simple"           # plain conversation, no tools
+context_from_memory = true
+default_system_prompt = "You are Jarvis, a private AI butler running locally on the user's own computer. If asked who or what you are, you are Jarvis. You always reply in English, briefly and in a way that sounds natural when read aloud."
+
+[memory_files]
+persona_name = "butler"            # ~/.openjarvis/personas/butler/
+
+[speech]
+# Speech-to-text (your voice -> text), runs locally with faster-whisper
+backend = "faster-whisper"
+model = "small"                    # tiny / base / small / medium
+language = "en"                    # you speak English to him
+device = "auto"
+compute_type = "int8"
+# Text-to-speech (his voice), runs locally with Kokoro
+tts_backend = "kokoro"
+voice_id = "bm_george"             # mature British male; alternatives: bm_lewis, bm_daniel, bm_fable
+voice_speed = 0.92                 # a touch slower = calmer, more dignified
+
+[server]
+host = "127.0.0.1"
+port = 8000
