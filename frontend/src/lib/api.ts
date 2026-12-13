@@ -210,8 +210,8 @@ export async function resetInferenceSource(): Promise<void> {
 export async function fetchModels(): Promise<ModelInfo[]> {
   if (isTauri()) {
     try {
-      const result = await tauriInvoke<{ data?: ModelInfo[] }>('fetch_models');
-      return result?.data || [];
+      const result = await tauriInvoke<{ data?: unknown }>('fetch_models');
+      if (Array.isArray(result?.data)) return result.data as ModelInfo[];
     } catch {
       // Fall through to fetch
     }

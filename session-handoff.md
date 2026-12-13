@@ -2,11 +2,18 @@
 
 > Read this at the start of every session. Update it before ending every session.
 
-**Last updated:** 2026-11-29T13:50:49Z
+**Last updated:** 2026-12-06T12:09:43Z
 
 ---
 
-## Latest session (2026-11-29): F-025 verified
+## Latest session (2026-12-06): F-034 recursive harness in progress
+
+- **F-034 is `implemented`.** AC-004 pass (67 harness2 tests). AC-001/002/003/005 pending live evidence before `verified`. Design agreed (D-049). Spec and plan are local (gitignored): `docs/superpowers/specs/2026-12-06-recursive-harness-morning-digest-design.md`, `docs/superpowers/plans/2026-12-06-recursive-harness-morning-digest.md`.
+- Branch: `feature/recursive-harness-morning-digest` (from detached `24fe89a5`).
+- Execution: Subagent-Driven Development + TDD; progress ledger `.superpowers/sdd/progress.md`.
+- **Next:** Final review + live dry-night for remaining ACs; then hard gates before `verified`.
+
+## Earlier session (2026-11-29): F-025 verified
 
 - **F-025 is `verified`.** AC-001..AC-008 remain `pass` and all hard gates pass on this tree.
 - **Remediations completed since 2026-11-22 block:**

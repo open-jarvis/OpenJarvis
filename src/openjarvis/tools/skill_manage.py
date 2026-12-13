@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, List
+
+import tomlkit
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import ToolRegistry
@@ -54,6 +56,26 @@ class SkillManageTool(BaseTool):
             category="skill",
         )
 
+    def _skill_path(self, name: object) -> Path | None:
+        """Return a path for a portable skill filename in the managed directory."""
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or name in (".", "..")
+            or name.endswith((".", " "))
+            or any(ord(char) < 32 or char in '/\\:*?"<>|' for char in name)
+            or PureWindowsPath(f"{name}.toml").is_reserved()
+        ):
+            return None
+        try:
+            root = self._skills_dir.resolve()
+            path = root / f"{name}.toml"
+            if path.is_symlink() or path.resolve().parent != root:
+                return None
+        except (OSError, RuntimeError):
+            return None
+        return path
+
     def execute(self, **params: Any) -> ToolResult:
         action = params.get("action", "list")
         name = params.get("name", "")
@@ -74,29 +96,31 @@ class SkillManageTool(BaseTool):
         )
 
     def _create(self, name: str, description: str, steps: List[dict]) -> ToolResult:
-        if not name:
+        path = self._skill_path(name)
+        if path is None:
             return ToolResult(
                 tool_name=self.spec.name,
                 success=False,
-                content="Skill name is required.",
+                content=f"Invalid skill name: {name!r}",
             )
         self._skills_dir.mkdir(parents=True, exist_ok=True)
-        path = self._skills_dir / f"{name}.toml"
-        lines = [
-            "[skill]",
-            f'name = "{name}"',
-            f'description = "{description}"',
-            "",
-        ]
+        skill = tomlkit.table()
+        skill.add("name", str(name))
+        skill.add("description", str(description))
+        steps_array = tomlkit.aot()
         for step in steps:
-            lines.append("[[skill.steps]]")
-            lines.append(f'tool_name = "{step.get("tool_name", "")}"')
+            step_table = tomlkit.table()
+            step_table.add("tool_name", str(step.get("tool_name", "")))
             if "arguments_template" in step:
-                lines.append(f"arguments_template = '{step['arguments_template']}'")
+                step_table.add("arguments_template", str(step["arguments_template"]))
             if "output_key" in step:
-                lines.append(f'output_key = "{step["output_key"]}"')
-            lines.append("")
-        path.write_text("\n".join(lines), encoding="utf-8")
+                step_table.add("output_key", str(step["output_key"]))
+            steps_array.append(step_table)
+        if steps:
+            skill.add("steps", steps_array)
+        doc = tomlkit.document()
+        doc.add("skill", skill)
+        path.write_text(tomlkit.dumps(doc), encoding="utf-8")
         return ToolResult(
             tool_name=self.spec.name,
             success=True,
@@ -126,7 +150,13 @@ class SkillManageTool(BaseTool):
         )
 
     def _load(self, name: str) -> ToolResult:
-        path = self._skills_dir / f"{name}.toml"
+        path = self._skill_path(name)
+        if path is None:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=f"Invalid skill name: {name!r}",
+            )
         if not path.exists():
             return ToolResult(
                 tool_name=self.spec.name,
@@ -140,7 +170,13 @@ class SkillManageTool(BaseTool):
         )
 
     def _delete(self, name: str) -> ToolResult:
-        path = self._skills_dir / f"{name}.toml"
+        path = self._skill_path(name)
+        if path is None:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=f"Invalid skill name: {name!r}",
+            )
         if not path.exists():
             return ToolResult(
                 tool_name=self.spec.name,

@@ -320,3 +320,23 @@ None.
 - `session-handoff.md` updated to reflect verified status and gate outcomes.
 
 **Next session**: F-026 (`todo`) or next product priority.
+
+## 2026-12-06T11:42:21Z — F-034 recursive harness started
+
+**Goal**: Native Harness²-style morning-digest harness improver (F-034 / D-049).
+
+- Spec + plan written under gitignored `docs/superpowers/`.
+- Branch `feature/recursive-harness-morning-digest` created.
+- Feature `F-034` marked `in_progress` with design `agreed`.
+- SDD ledger at `.superpowers/sdd/progress.md`.
+
+**Next**: Task 1 (config + paths) via TDD implementer subagent.
+
+## 2026-12-06 — F-034 Tasks 1–14 implemented (SDD)
+
+- All 14 plan tasks complete with per-task review Approved.
+- `uv run pytest tests/learning/harness2/` → 67 passed.
+- F-034 status `implemented` (AC-004 pass). AC-001/002/003/005 pending live/manual evidence before `verified`.
+- Branch: feature/recursive-harness-morning-digest
+
+**Next**: Final branch review; optional hard gates; live `jarvis harness2 run --dry-night` for remaining ACs.

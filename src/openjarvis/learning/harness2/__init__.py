@@ -1,0 +1,1 @@
+"""Harness²-inspired recursive learning loop (PPC over prompt/skill trees)."""

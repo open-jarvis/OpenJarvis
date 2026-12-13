@@ -2,6 +2,8 @@
 
 A personalized daily briefing that collects data from your connected services, synthesizes a spoken narrative with a local LLM, and delivers it as audio via text-to-speech.
 
+Optional **nightly harness improvement** (shadow probes, auto-adopt, rollback) is documented in [Recursive harness (morning digest)](recursive-harness.md). That loop is separate from [LLM-Guided Spec Search](llm-guided-spec-search.md).
+
 ## Quickstart (5 minutes)
 
 ### 1. Install and set up OpenJarvis

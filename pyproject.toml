@@ -32,11 +32,13 @@ dependencies = [
     "click>=8",
     "croniter>=2.0",
     "datasets>=5.0.1",
+    # PyArrow 26.0.1 fixes the bundled Brotli vulnerability (CVE-2026-111497).
+    "pyarrow>=26.0.1",
     "ddgs>=9.11.4",
     "httpx>=0.27",
-    "filelock>=4.2.1",
+    "filelock>=4.3.3",
     "fsspec>=2026.6.0",
-    "lxml>=6.1.0",
+    "lxml>=6.2.1",
     "multidict>=6.9.1",
     "openai>=1.30",
     "nvidia-ml-py>=12.560.30",
@@ -99,12 +101,17 @@ server = [
     "uvicorn>=0.30",
     "pydantic>=2.0",
     "python-multipart>=0.0.9",
+    # Document parsing for the upload endpoint (.pdf, .docx).
+    "pdfplumber>=0.10",
+    "python-docx>=1.1",
 ]
 desktop = [
     "fastapi>=0.110",
     "uvicorn>=0.30",
     "pydantic>=2.0",
     "python-multipart>=0.0.9",
+    "pdfplumber>=0.10",
+    "python-docx>=1.1",
     "faster-whisper>=1.0",
     # faster-whisper 1.2.1 passes metadata_errors to av.open(), which PyAV 19 removed (#1077).
     "av>=11,<19",
@@ -123,7 +130,6 @@ voice = [
     "sounddevice>=0.5",  # play_wav / record_until_silence in speech/voice_io.py
     "numpy>=1.24",
 ]
-openhands = ["openhands-sdk>=1.0; python_version >= '3.12'"]
 # Apple Foundation Models (on-device AFM 3). Needs an Apple Silicon Mac on
 # macOS 26+ with Apple Intelligence enabled. The SDK compiles Swift bindings
 # at install time, so a full Xcode is required -- Command Line Tools alone
@@ -146,7 +152,6 @@ energy-all = [
     "zeus-apple-silicon>=1.1.0; sys_platform == 'darwin'",
 ]
 orchestrator-training = ["torch>=2.0", "transformers>=4.40"]
-learning-dspy = ["dspy>=3.5.0"]
 learning-gepa = ["gepa>=0.1"]
 channel-telegram = ["python-telegram-bot>=21.0"]
 channel-discord = ["discord.py>=2.3"]

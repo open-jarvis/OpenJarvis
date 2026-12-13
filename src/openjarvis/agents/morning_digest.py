@@ -17,6 +17,10 @@ from openjarvis.agents.digest_store import DigestArtifact, DigestStore
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall
+from openjarvis.learning.harness2.adopt import active_tree_path
+from openjarvis.learning.harness2.config import Harness2LimitsConfig
+from openjarvis.learning.harness2.shadow import build_system_prompt_from_tree
+from openjarvis.learning.harness2.tree import load_tree, validate_tree
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +82,33 @@ class MorningDigestAgent(ToolUsingAgent):
         super().__init__(*args, **kwargs)
 
     def _build_system_prompt(self) -> str:
-        """Assemble the system prompt from persona + briefing structure."""
+        """Assemble the system prompt from active harness tree or persona fallback."""
+        mounted = self._build_system_prompt_from_active_tree()
+        if mounted is not None:
+            return mounted
+        return self._build_persona_system_prompt()
+
+    def _build_system_prompt_from_active_tree(self) -> str | None:
+        active = active_tree_path()
+        if not active.is_dir():
+            return None
+        try:
+            tree = load_tree(active)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            logger.warning("harness2 active tree load failed, using persona: %s", exc)
+            return None
+        cap = Harness2LimitsConfig().always_on_char_cap
+        errors = validate_tree(tree, always_on_char_cap=cap)
+        if errors:
+            logger.warning(
+                "harness2 active tree validation failed, using persona: %s",
+                "; ".join(errors),
+            )
+            return None
+        return build_system_prompt_from_tree(tree, timezone=self._timezone)
+
+    def _build_persona_system_prompt(self) -> str:
+        """Persona markdown plus configured digest sections (pre-harness path)."""
         persona_text = _load_persona(self._persona)
         now = datetime.now()
         honorific = getattr(self, "_honorific", "sir")
@@ -171,19 +201,29 @@ class MorningDigestAgent(ToolUsingAgent):
         **kwargs: Any,
     ) -> AgentResult:
         self._emit_turn_start(input)
+        frozen_collect = kwargs.get("frozen_collect")
+        delivery = kwargs.get("delivery", True)
 
         # Step 1: Collect data from connectors. WhatsApp desktop messages
         # are classified locally below; the collect tool must not see them
         # without an engine, and it cannot receive the engine over JSON.
         sources = self._resolve_sources()
-        collect_sources = [source for source in sources if source != "whatsapp_desktop"]
-        collect_call = ToolCall(
-            id="digest-collect-1",
-            name="digest_collect",
-            arguments=json.dumps({"sources": collect_sources, "hours_back": 24}),
-        )
-        collect_result = self._executor.execute(collect_call)
-        collected_data = self._merge_whatsapp(collect_result.content)
+        collect_result = None
+        if frozen_collect is not None:
+            collected_data = frozen_collect
+        else:
+            collect_sources = [
+                source for source in sources if source != "whatsapp_desktop"
+            ]
+            collect_call = ToolCall(
+                id="digest-collect-1",
+                name="digest_collect",
+                arguments=json.dumps(
+                    {"sources": collect_sources, "hours_back": 24}
+                ),
+            )
+            collect_result = self._executor.execute(collect_call)
+            collected_data = self._merge_whatsapp(collect_result.content)
 
         # Step 2: Synthesize narrative via LLM
         system_prompt = self._build_system_prompt()
@@ -232,6 +272,19 @@ class MorningDigestAgent(ToolUsingAgent):
                 narrative = self._strip_think_tags(result.get("content", ""))
         except Exception:  # noqa: BLE001
             pass  # Evaluator failure shouldn't block digest delivery
+
+        if not delivery:
+            tool_results = [collect_result] if collect_result is not None else []
+            self._emit_turn_end(turns=1)
+            return AgentResult(
+                content=narrative,
+                tool_results=tool_results,
+                turns=1,
+                metadata={
+                    "audio_path": "",
+                    "sources_used": sources,
+                },
+            )
 
         # Step 3: Generate audio via TTS
         # Strip any markdown that slipped through (##, *, -, etc.)
