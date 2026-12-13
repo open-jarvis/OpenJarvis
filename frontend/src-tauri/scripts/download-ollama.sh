@@ -124,7 +124,16 @@ case "$ARCHIVE_TYPE" in
         fi
         ;;
     zip)
-        unzip -q "$ARCHIVE_FILE" -d "$OLLAMA_TMP_DIR"
+        windows_root="${SYSTEMROOT:-${SystemRoot:-}}"
+        if command -v unzip &>/dev/null; then
+            unzip -q "$ARCHIVE_FILE" -d "$OLLAMA_TMP_DIR"
+        elif [ -n "$windows_root" ] && [ -x "$windows_root/System32/tar.exe" ]; then
+            # Windows ships bsdtar with ZIP support. Git Bash may shadow it with GNU tar.
+            "$windows_root/System32/tar.exe" -xf "$ARCHIVE_FILE" -C "$OLLAMA_TMP_DIR"
+        else
+            echo "Extracting Ollama's Windows ZIP requires unzip or Windows tar.exe." >&2
+            exit 1
+        fi
         ;;
 esac
 
