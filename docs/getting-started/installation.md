@@ -355,6 +355,10 @@ environment and whichever inference engine you install.
 
 OpenJarvis uses optional extras to keep the base installation lightweight.
 
+!!! warning "Two installation extras are temporarily unavailable"
+    The `openhands` and `learning-dspy` extras depend on versions of `orjson` with unresolved security advisories.
+    Remove these extras from your install command. The built-in `native_openhands` agent is available without the SDK.
+
 ### Inference Backends
 
 | Extra | Install Command | Description |

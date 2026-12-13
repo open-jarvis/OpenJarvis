@@ -257,6 +257,9 @@ Discovered skills land in `~/.openjarvis/skills/discovered/` and automatically a
 
 ### Optimizing with DSPy or GEPA
 
+!!! warning "DSPy installation suspended"
+    The `learning-dspy` extra is temporarily unavailable due to security advisories affecting `orjson`. For a new installation, use the `learning-gepa` extra and select `--policy gepa`.
+
 The skills learning loop uses your trace history to optimize skill descriptions and extract few-shot examples:
 
 ```bash
