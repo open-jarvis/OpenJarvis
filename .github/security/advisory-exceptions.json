@@ -2,17 +2,6 @@
   "schema": 1,
   "exceptions": [
     {
-      "lockfile": "frontend/src-tauri/Cargo.lock",
-      "package": "glib",
-      "version": "0.18.5",
-      "advisories": [
-        "RUSTSEC-2024-0429"
-      ],
-      "reason": "Tauri's Linux GTK3 dependency requires glib 0.18; the upstream fix starts at 0.20 and cannot be substituted without a GTK migration. OpenJarvis does not directly use VariantStrIter. This Linux-only upstream risk remains visible and must be reviewed again before expiry.",
-      "upstream": "https://rustsec.org/advisories/RUSTSEC-2024-0429.html",
-      "expires": "2026-12-16"
-    },
-    {
       "lockfile": "uv.lock",
       "package": "setuptools",
       "version": "80.10.2",
@@ -23,28 +12,6 @@
       ],
       "reason": "The patched vLLM 0.32 release still requires Setuptools below 81 on Python 3.12+. These findings affect source-distribution construction and the legacy Windows wheel installer. OpenJarvis does not expose either API to untrusted archives; its build uses isolated Hatch/Maturin tooling. Forcing Setuptools 84 would violate the upstream GPU package requirements. Re-review this build-tool exception before expiry.",
       "upstream": "https://pypi.org/pypi/vllm/0.32.0/json",
-      "expires": "2026-12-16"
-    },
-    {
-      "lockfile": "rust/Cargo.lock",
-      "package": "pin-utils",
-      "version": "0.1.0",
-      "advisories": [
-        "RUSTSEC-2026-0441"
-      ],
-      "reason": "The maintained futures dependency graph still includes this macro-only crate. RustSec reports an unmaintained-package notice, not a vulnerability or unsoundness. Track this exact transitive version until upstream removes it.",
-      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0441.html",
-      "expires": "2026-12-16"
-    },
-    {
-      "lockfile": "frontend/src-tauri/Cargo.lock",
-      "package": "proc-macro-error",
-      "version": "1.0.4",
-      "advisories": [
-        "RUSTSEC-2024-0370"
-      ],
-      "reason": "The supported GTK3 build stack requires this procedural macro crate. This is a maintenance-only notice with no compatible replacement in that stack; do not replace the desktop framework as part of this dependency patch.",
-      "upstream": "https://rustsec.org/advisories/RUSTSEC-2024-0370.html",
       "expires": "2026-12-16"
     },
     {
