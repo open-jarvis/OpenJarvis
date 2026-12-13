@@ -419,7 +419,9 @@ The easiest way to get started. Handles model downloading and serving automatica
 
 High-throughput serving optimized for datacenter GPUs.
 
-1. Install following the [official guide](https://docs.vllm.ai)
+The `inference-vllm` install extra is temporarily suspended because vLLM requires an older Setuptools on Python 3.12 and later. Remove that extra from your OpenJarvis install command. If you already run a vLLM server, keep using its HTTP endpoint.
+
+1. Install vLLM in a separate virtual environment or container following the [official guide](https://docs.vllm.ai).
 2. Start: `vllm serve Qwen/Qwen2.5-7B-Instruct`
 3. Auto-detected at `http://localhost:8000`
 
