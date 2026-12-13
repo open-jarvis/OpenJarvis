@@ -323,8 +323,8 @@ The `OpenHandsAgent` wraps the real `openhands-sdk` package for AI-driven softwa
 
 **When to use:** For software development tasks (debugging, code editing, test fixing) where the OpenHands SDK provides a full development agent runtime.
 
-!!! warning "Optional dependency"
-    Requires `openhands-sdk` (`uv sync --extra openhands`) and Python 3.12+.
+!!! warning "SDK installation suspended"
+    The `openhands` extra is temporarily unavailable due to security advisories affecting `orjson`. Use the built-in `native_openhands` agent for local CodeAct tasks.
 
 ---
 
