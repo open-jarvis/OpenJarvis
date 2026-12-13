@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>OpenJarvis uses your microphone to turn speech into text when you start recording.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <!-- The desktop API URL is user-configurable, so it cannot be represented
