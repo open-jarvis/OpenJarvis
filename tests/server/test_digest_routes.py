@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -68,6 +69,7 @@ def test_get_digest(store, tmp_path):
     data = resp.json()
     assert data["text"] == "Good morning sir."
     assert data["sources_used"] == ["gmail"]
+    assert data["audio_available"] is True
 
 
 def test_get_digest_audio(store, tmp_path):
@@ -78,6 +80,24 @@ def test_get_digest_audio(store, tmp_path):
     resp = client.get("/api/digest/audio")
     assert resp.status_code == 200
     assert resp.content == b"fake-mp3"
+
+
+@pytest.mark.parametrize(
+    "audio_path", ["", ".", "missing.mp3"], ids=["empty", "dir", "missing"]
+)
+def test_unavailable_digest_audio(store, tmp_path, audio_path):
+    from fastapi.testclient import TestClient
+
+    artifact = store.get_latest()
+    # A failed TTS run stores Path(""), which round-trips through SQLite as ".".
+    artifact.audio_path = tmp_path / audio_path if audio_path else Path("")
+    store.save(artifact)
+
+    with TestClient(_make_app(str(tmp_path / "digest.db"))) as client:
+        assert client.get("/api/digest").json()["audio_available"] is False
+        response = client.get("/api/digest/audio")
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Audio not available"
 
 
 def test_get_digest_404(tmp_path):
