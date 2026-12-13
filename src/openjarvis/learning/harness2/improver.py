@@ -284,7 +284,8 @@ class LocalChatImprover:
                 last_errors = [str(exc)]
                 current = (
                     f"{prompt}\n\nPrevious reply was invalid: {exc}. "
-                    'Return JSON {"tree": {<object>}} or {"action":"KEEP_BASE"}.'
+                    'Return JSON {"tree": {<object>}} or {"action":"KEEP_BASE"}. '
+                    f"Tree keys must be only: {_ALLOWED_KEYS_CSV}."
                 )
                 continue
             if tree is None:
@@ -295,7 +296,8 @@ class LocalChatImprover:
             last_errors = errors
             current = (
                 f"{prompt}\n\nPrevious JSON was invalid: {errors}. "
-                'Return corrected full tree JSON or {"action":"KEEP_BASE"}.'
+                'Return corrected {"tree": {...}} or {"action":"KEEP_BASE"}. '
+                f"Tree keys must be only: {_ALLOWED_KEYS_CSV}."
             )
         raise ImproverValidationError(
             f"improver tree failed validation after retry: {last_errors}"
@@ -309,6 +311,9 @@ def _read_collect(evidence_dir: Path) -> str:
     return ""
 
 
+_ALLOWED_KEYS_CSV = ", ".join(sorted(_ALLOWED_TOP_LEVEL))
+
+
 def _propose_prompt(
     dimension: Dimension,
     evidence_dir: Path,
@@ -319,7 +324,9 @@ def _propose_prompt(
         f"Propose a harness tree edit for {axis}. Cite trajectory evidence. "
         f"{KEEP_BASE} is allowed.\n"
         "Reply with JSON either {\"action\":\"KEEP_BASE\"} or "
-        '{"tree": {<full component tree>}} with allowed keys only.\n'
+        '{"tree": {<full component tree>}}.\n'
+        f"The tree object may use ONLY these top-level keys: {_ALLOWED_KEYS_CSV}.\n"
+        "Do not put evidence, diffs, action, or rationale inside the tree object.\n"
         f"Evidence: {evidence_dir}\n"
         f"Base tree JSON:\n{json.dumps(base_tree, indent=2)}\n"
     )
@@ -332,9 +339,11 @@ def _compose_prompt(
     dom_tree: dict[str, Any],
 ) -> str:
     return (
-        "Compose INV and DOM candidates into one harness tree using evidence and diffs.\n"
+        "Compose INV and DOM candidates into one harness tree.\n"
         "Reply with JSON {\"tree\": {...}} or {\"action\":\"KEEP_BASE\"}.\n"
-        f"Evidence: {evidence_dir}\n"
+        f"The tree object may use ONLY these top-level keys: {_ALLOWED_KEYS_CSV}.\n"
+        "Do not wrap the tree as \"harness\" or add evidence/diffs keys at the top level.\n"
+        f"Evidence dir: {evidence_dir}\n"
         f"Base:\n{json.dumps(base_tree, indent=2)}\n"
         f"INV:\n{json.dumps(inv_tree, indent=2)}\n"
         f"DOM:\n{json.dumps(dom_tree, indent=2)}\n"
@@ -347,16 +356,33 @@ def _parse_tree_response(raw: str, base_tree: dict[str, Any]) -> dict[str, Any] 
         if KEEP_BASE.casefold() in raw.casefold():
             return None
         raise ValueError("improver response missing JSON")
-    if isinstance(data, dict) and data.get("action") == KEEP_BASE:
+    if not isinstance(data, dict):
+        raise ValueError("unrecognized improver JSON shape")
+    if data.get("action") == KEEP_BASE:
         return None
-    if isinstance(data, dict) and "tree" in data:
-        tree = _coerce_tree_object(data["tree"])
-        if tree is None:
+
+    candidate: dict[str, Any] | None = None
+    if "tree" in data:
+        candidate = _coerce_tree_object(data["tree"])
+        if candidate is None:
             raise ValueError("tree field must be an object")
-        return _normalize_tree(tree, base_tree)
-    if isinstance(data, dict):
-        return _normalize_tree(data, base_tree)
-    raise ValueError("unrecognized improver JSON shape")
+    elif "harness" in data:
+        candidate = _coerce_tree_object(data["harness"])
+        if candidate is None:
+            raise ValueError("harness field must be an object")
+    elif _looks_like_tree(data):
+        candidate = data
+    else:
+        raise ValueError(
+            "improver JSON must be {\"tree\": {...}}, {\"harness\": {...}}, "
+            "a bare component tree, or {\"action\":\"KEEP_BASE\"}"
+        )
+    return _normalize_tree(candidate, base_tree)
+
+
+def _looks_like_tree(data: dict[str, Any]) -> bool:
+    """True when the dict overlaps the component-tree schema (not a proposal envelope)."""
+    return bool(set(data.keys()) & _ALLOWED_TOP_LEVEL)
 
 
 def _coerce_tree_object(value: Any) -> dict[str, Any] | None:
@@ -377,10 +403,10 @@ def _coerce_tree_object(value: Any) -> dict[str, Any] | None:
 
 
 def _normalize_tree(tree: dict[str, Any], base_tree: dict[str, Any]) -> dict[str, Any]:
+    """Merge allowed keys onto base; drop envelope/metadata keys the model invents."""
     normalized = copy.deepcopy(base_tree)
     for key, value in tree.items():
         if key not in _ALLOWED_TOP_LEVEL:
-            normalized[key] = value
             continue
         normalized[key] = copy.deepcopy(value)
     return normalized

@@ -152,7 +152,7 @@ def test_local_chat_improver_retries_once_on_invalid_tree(tmp_path: Path) -> Non
         attempts += 1
         if attempts == 1:
             bad = copy.deepcopy(tree)
-            bad["bogus"] = "x"
+            bad["system.md"] = 123  # wrong type → validation error
             return json.dumps({"tree": bad})
         return json.dumps({"tree": valid})
 
@@ -167,11 +167,51 @@ def test_local_chat_improver_raises_after_failed_retry(tmp_path: Path) -> None:
 
     def complete(_prompt: str) -> str:
         bad = copy.deepcopy(tree)
-        bad["bogus"] = "x"
+        bad["system.md"] = ["not", "a", "string"]
         return json.dumps({"tree": bad})
 
     with pytest.raises(ImproverValidationError):
         LocalChatImprover(complete=complete).propose("inv", ev, tree)
+
+
+def test_local_chat_improver_unwraps_harness_envelope(tmp_path: Path) -> None:
+    """Live models often return {harness, evidence, diffs, action} instead of {tree}."""
+    ev = _evidence_with_collect(tmp_path, "c")
+    tree = _minimal_tree()
+    edited = copy.deepcopy(tree)
+    edited["guardrails.md"] = "from harness envelope"
+
+    def complete(_prompt: str) -> str:
+        return json.dumps(
+            {
+                "action": "propose",
+                "harness": edited,
+                "evidence": "trajectory base1",
+                "diffs": "guardrails.md += craft note",
+            }
+        )
+
+    out = LocalChatImprover(complete=complete).propose("dom", ev, tree)
+    assert out["guardrails.md"] == "from harness envelope"
+    assert "harness" not in out
+    assert "evidence" not in out
+    assert "diffs" not in out
+    assert "action" not in out
+
+
+def test_local_chat_improver_strips_unknown_metadata_keys(tmp_path: Path) -> None:
+    ev = _evidence_with_collect(tmp_path, "c")
+    tree = _minimal_tree()
+    edited = copy.deepcopy(tree)
+    edited["tools.md"] = "trimmed tools"
+    edited["rationale"] = "should be stripped"
+
+    def complete(_prompt: str) -> str:
+        return json.dumps({"tree": edited})
+
+    out = LocalChatImprover(complete=complete).propose("inv", ev, tree)
+    assert out["tools.md"] == "trimmed tools"
+    assert "rationale" not in out
 
 
 def test_local_chat_improver_retries_then_raises_on_non_object_tree(
