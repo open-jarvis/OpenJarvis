@@ -310,6 +310,41 @@ def test_load_skips_malformed_lines(tmp_path):
     assert [f.text for f in store.list()] == ["good fact", "another good"]
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_line_breaks_survive_reload_and_append(tmp_path, separator):
+    path = tmp_path / "facts.jsonl"
+    text = f"Prefers tea{separator}without sugar"
+    store = LocalFactStore(path)
+    assert store.add(text, source="chat", trust=TRUST_AUTO)
+    assert store.add("Another fact")
+
+    first, second = LocalFactStore(path).list()
+    assert (first.text, first.source, first.trust) == (text, "chat", TRUST_AUTO)
+    assert second.text == "Another fact"
+
+
+@pytest.mark.parametrize("invalid", [None, [], {"text": None}, {"text": ["bad"]}])
+def test_non_fact_json_does_not_break_other_records(tmp_path, invalid):
+    path = tmp_path / "facts.jsonl"
+    path.write_text(
+        '{"text": "before"}\n' + json.dumps(invalid) + '\n{"text": "after"}\n',
+        encoding="utf-8",
+    )
+    assert [fact.text for fact in LocalFactStore(path).list()] == ["before", "after"]
+
+
+@pytest.mark.parametrize("timestamp", ["unknown", {}, "NaN", "Infinity", 10**400])
+def test_invalid_timestamp_preserves_fact_and_trust(tmp_path, timestamp):
+    path = tmp_path / "facts.jsonl"
+    record = {"text": "review me", "created_at": timestamp, "trust": TRUST_UNTRUSTED}
+    path.write_text(json.dumps(record) + "\n", encoding="utf-8")
+
+    (fact,) = LocalFactStore(path).list()
+    assert fact.text == "review me"
+    assert fact.created_at == 0.0
+    assert not fact.trusted_for_recall
+
+
 def test_jsonl_round_trip_is_valid_json(tmp_path):
     path = tmp_path / "facts.jsonl"
     store = LocalFactStore(path)
