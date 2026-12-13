@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import textwrap
 import time
@@ -528,6 +529,88 @@ class TestStdioTransport:
             resp = result_box["resp"]
             assert resp.error is None
             assert resp.result["echo"] == "test/echo"
+        finally:
+            transport.close()
+
+    def test_decodes_utf8_responses_whatever_the_locale(self, tmp_path, monkeypatch):
+        """MCP servers write UTF-8 (Node, Python with PYTHONUTF8, ...).
+
+        The pipes used to be opened with ``text=True`` and no encoding, so on
+        Windows they were decoded with the locale code page (cp1252). U+2764 is
+        ``E2 9D A4`` and 0x9D is undefined there: the reader thread died and the
+        request failed with "No response from subprocess". The wrapper below
+        gives ``text=True`` pipes that cp1252 default on any OS.
+        """
+        real_popen = subprocess.Popen
+
+        def popen(*args, **kwargs):
+            if kwargs.get("text") and not kwargs.get("encoding"):
+                kwargs.pop("text")
+                kwargs["encoding"] = "cp1252"
+            return real_popen(*args, **kwargs)
+
+        monkeypatch.setattr("openjarvis.mcp.transport.subprocess.Popen", popen)
+
+        script = tmp_path / "utf8_server.py"
+        script.write_text(
+            textwrap.dedent("""\
+            import sys
+            import json
+
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                req = json.loads(line)
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": req.get("id", 0),
+                    "result": {"text": "caf\\u00e9 \\u2764 \\u65e5\\u672c"},
+                }
+                body = json.dumps(resp, ensure_ascii=False)
+                sys.stdout.buffer.write(body.encode("utf-8") + b"\\n")
+                sys.stdout.flush()
+                sys.stderr.buffer.write("\\u2764\\n".encode("utf-8"))
+                sys.stderr.flush()
+        """),
+            encoding="utf-8",
+        )
+
+        transport = StdioTransport([sys.executable, str(script)], response_timeout=10)
+        try:
+            resp = transport.send(MCPRequest(method="test/echo", id=1))
+            assert resp.error is None
+            assert resp.result["text"] == "café ❤ 日本"
+        finally:
+            transport.close()
+
+    def test_invalid_utf8_byte_is_replaced_not_fatal(self, tmp_path):
+        """A server that writes a non-UTF-8 byte (here latin-1 ``E9``) must
+        not kill the reader thread: without ``errors="replace"`` the request
+        fails with "No response from subprocess"."""
+        script = tmp_path / "latin1_server.py"
+        script.write_text(
+            textwrap.dedent("""\
+            import sys
+            import json
+
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                req = json.loads(line)
+                head = b'{"jsonrpc": "2.0", "id": %d, ' % req["id"]
+                sys.stdout.buffer.write(head + b'"result": {"text": "caf\\xe9"}}\\n')
+                sys.stdout.flush()
+        """),
+            encoding="utf-8",
+        )
+
+        transport = StdioTransport([sys.executable, str(script)], response_timeout=10)
+        try:
+            resp = transport.send(MCPRequest(method="test/echo", id=1))
+            assert resp.error is None
+            assert resp.result["text"] == "caf�"
         finally:
             transport.close()
 
