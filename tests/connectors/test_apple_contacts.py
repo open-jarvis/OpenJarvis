@@ -624,3 +624,30 @@ def test_sync_deduplicates_across_sources(tmp_path: Path) -> None:
     ids = {d.doc_id for d in docs}
     assert "apple_contacts:uid-alice" in ids
     assert "apple_contacts:uid-bob" in ids
+
+
+def test_sync_old_local_copy_does_not_hide_updated_source(tmp_path: Path) -> None:
+    """Only contacts eligible for incremental sync can suppress duplicates."""
+    from openjarvis.connectors.apple_contacts import AppleContactsConnector
+
+    main_db = tmp_path / "AddressBook-v22.abcddb"
+    _create_minimal_db(main_db, [(1, "Old", "Name", None, "uid-alice")])
+
+    # Both accounts have the updated copy. The main database predates the cutoff.
+    for account in ("A", "B"):
+        source_db = tmp_path / "Sources" / account / main_db.name
+        source_db.parent.mkdir(parents=True)
+        _create_minimal_db(source_db, [(1, "New", "Name", None, "uid-alice")])
+        conn = sqlite3.connect(source_db)
+        try:
+            conn.execute("UPDATE ZABCDRECORD SET ZMODIFICATIONDATE = 730000000")
+            conn.commit()
+        finally:
+            conn.close()
+
+    c = AppleContactsConnector(db_path=str(main_db))
+    docs = list(c.sync(since=datetime(2024, 1, 1, tzinfo=timezone.utc)))
+
+    assert [(doc.doc_id, doc.title) for doc in docs] == [
+        ("apple_contacts:uid-alice", "New Name")
+    ]
