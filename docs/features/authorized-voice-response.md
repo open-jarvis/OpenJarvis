@@ -86,6 +86,45 @@ Known limits:
 - There is no first-sentence timeout: a stalled DeepSeek request does not
   trigger the fallback until the SDK client raises.
 
+## Audio rendering with Gemini Live
+
+`openjarvis.speech.voice_renderer` speaks the committed sentences for issue
+[#667](https://github.com/open-jarvis/OpenJarvis/issues/667). Install the
+`inference-google` extra and keep one `VoiceRenderSession` per Voice Session:
+
+```python
+session = VoiceRenderSession(
+    GeminiLiveRenderer(genai.Client(), model=live_model),
+    fallback=LocalTTSRenderer(kokoro_backend),
+)
+await session.start()  # pre-warm
+async for item in session.speak(streamer.stream(ready)):
+    ...  # VoiceTurnEvent (text) or AudioChunk (audio for the last sentence)
+await session.close()
+```
+
+- One Live connection serves successive answers. It is configured for audio
+  output only, with no tools, and is sent nothing but the committed sentence
+  and a fixed instruction to read it verbatim.
+- Only `COMMITTED_SENTENCE` events are spoken (lines without letters or digits
+  are skipped). Every event is passed through unchanged, text first.
+- `session.close()` stops audio, including for an answer in progress.
+- Before the answer's first audio byte, a failed connection is reopened once,
+  then the local Kokoro backend renders the same sentences.
+- After the first audio byte, a failure emits `AUDIO_UNAVAILABLE` once and the
+  rest of the answer stays text only. The next answer tries Gemini again.
+- Closing or cancelling `speak()` mid-sentence drops the connection, so queued
+  audio cannot leak into the next answer.
+
+Known limits:
+
+- Verbatim reading rests on the instruction. Output is not transcribed and
+  compared with the text.
+- Gemini keeps the earlier sentences of the session as conversation history.
+- The end of a sentence is Gemini's `turn_complete`. Live models that report it
+  while still generating (extended thinking) are not supported.
+- Text for the next sentence is delivered after the previous sentence's audio.
+
 ## Current integration boundary
 
 At the time this contract was introduced, OpenJarvis `main` did not contain
@@ -97,7 +136,7 @@ desktop TTS starts after the response finishes.
 For that reason this change supplies the reusable domain and service boundary
 without claiming Gemini Live, browser VAD, barge-in, or durable approval
 integration. Those transports can adopt the contract without changing its
-authority invariants; their lifecycle work remains tracked by #667–#668.
+authority invariants; their lifecycle work remains tracked by #668.
 
 ## Integration requirements
 

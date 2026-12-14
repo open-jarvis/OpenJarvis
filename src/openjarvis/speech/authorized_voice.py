@@ -41,6 +41,7 @@ class VoiceTurnEventKind(Enum):
     PENDING_APPROVAL = auto()
     COMMITTED_SENTENCE = auto()
     FAILURE = auto()
+    AUDIO_UNAVAILABLE = auto()
 
 
 class VoiceTurnTransitionError(RuntimeError):
