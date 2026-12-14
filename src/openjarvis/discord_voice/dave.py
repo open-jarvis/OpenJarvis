@@ -93,14 +93,18 @@ def describe(state: Any, user_id: int) -> str:
 
 
 def harden_receive() -> None:
-    """Make one undecodable frame a short gap instead of a deaf call.
+    """Keep hearing the user through bad frames, bursts and reordering.
 
     discord-ext-voice-recv decodes every user's audio in a single thread and
     lets an ``OpusError`` ("corrupted stream") end that thread, so after the
     first bad frame the bot stops hearing anyone for the rest of the call.
+    Its jitter buffer also discards packets that arrive in a burst or out of
+    order; see :mod:`openjarvis.discord_voice.jitter`.
     """
     from discord.ext.voice_recv import opus as recv_opus
     from discord.opus import Decoder, OpusError
+
+    from openjarvis.discord_voice.jitter import SequenceJitterBuffer
 
     if getattr(recv_opus.Decoder, "_jarvis_safe", False):
         return
@@ -120,7 +124,13 @@ def harden_receive() -> None:
                 except OpusError:
                     return b""
 
+    def next_packet(decoder: Any, timeout: float) -> Any:
+        # The original flushes the buffer when the next packet is late.
+        return decoder._buffer.pop()
+
     recv_opus.Decoder = SafeDecoder
+    recv_opus.JitterBuffer = SequenceJitterBuffer
+    recv_opus.PacketDecoder._get_next_packet = next_packet
 
 
 def install(voice_client: Any) -> None:

@@ -266,6 +266,10 @@ class DiscordVoiceBridge:
             if poller is not None:
                 poller.cancel()
             if call.vc is not None:
+                # Frames that failed to decrypt are gaps in what we heard.
+                logger.info(
+                    "Audio: %s", dave.describe(call.vc._connection, self.user_id)
+                )
                 try:
                     await call.vc.disconnect(force=True)
                 except Exception:  # noqa: BLE001
@@ -351,6 +355,8 @@ class DiscordVoiceBridge:
             started_at = call.speech_started_at or time.monotonic()
             decision = call.conversation.decide(heard, started_at)
             if decision.kind == IGNORE:
+                if heard:
+                    logger.info("Ignored: no wake word and no follow-up window open")
                 call.resume()
                 continue
             call.stop_speaking()

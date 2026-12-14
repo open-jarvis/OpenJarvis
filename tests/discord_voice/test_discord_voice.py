@@ -193,6 +193,83 @@ def test_corrupt_opus_frame_does_not_stop_receive():
         recv_opus.Decoder = original
 
 
+def _packet(seq, ssrc=5):
+    return SimpleNamespace(ssrc=ssrc, sequence=seq % 65536, timestamp=seq * 960)
+
+
+def _drain(buffer):
+    out = []
+    while buffer.peek() is not None:
+        out.append(buffer.pop().sequence)
+    return out
+
+
+def _jitter_buffer():
+    from openjarvis.discord_voice.jitter import SequenceJitterBuffer
+
+    return SequenceJitterBuffer()
+
+
+def test_jitter_buffer_keeps_every_packet_of_a_burst():
+    """A 1 s burst used to lose all but 10 packets: whole words went missing."""
+    buffer = _jitter_buffer()
+    for seq in range(100, 153):
+        buffer.push(_packet(seq))
+    assert _drain(buffer) == list(range(100, 153))
+
+
+def test_jitter_buffer_restores_order_and_wraps():
+    buffer = _jitter_buffer()
+    got = []
+    for seq in (65534, 0, 65535, 2, 1, 3):
+        buffer.push(_packet(seq))
+        got += _drain(buffer)
+    assert got == [65534, 65535, 0, 1, 2, 3]
+
+
+def test_jitter_buffer_skips_a_lost_packet_after_a_short_wait():
+    buffer = _jitter_buffer()
+    got = []
+    for seq in (1, 2, 4, 5, 6, 7, 8, 9):  # 3 never arrives
+        buffer.push(_packet(seq))
+        got += _drain(buffer)
+    assert got == [1, 2, 4, 5, 6, 7, 8, 9]
+    buffer.push(_packet(3))  # far too late to play
+    assert _drain(buffer) == []
+
+
+def test_jitter_buffer_follows_a_restarted_sequence():
+    """A client that restarts numbering must not be ignored for good."""
+    buffer = _jitter_buffer()
+    buffer.push(_packet(30_000))
+    got = _drain(buffer)
+    for seq in range(10, 110):
+        buffer.push(_packet(seq))
+        got += _drain(buffer)
+    assert got[-1] == 109
+    assert len(got) > 60
+
+
+def test_harden_receive_makes_voice_recv_use_the_lossless_buffer():
+    recv_opus = pytest.importorskip("discord.ext.voice_recv.opus")
+    from openjarvis.discord_voice.dave import harden_receive
+    from openjarvis.discord_voice.jitter import SequenceJitterBuffer
+
+    harden_receive()
+    waiter = SimpleNamespace(register=lambda d: None, unregister=lambda d: None)
+    router = SimpleNamespace(
+        waiter=waiter, sink=SimpleNamespace(wants_opus=lambda: True)
+    )
+    decoder = recv_opus.PacketDecoder(router, 5)
+    assert isinstance(decoder._buffer, SequenceJitterBuffer)
+    for seq in (1, 3, 4):  # 2 is late, not lost
+        decoder.push_packet(_packet(seq))
+    assert decoder._get_next_packet(0).sequence == 1
+    assert decoder._get_next_packet(0) is None  # waits; used to flush and drop 4
+    decoder.push_packet(_packet(2))
+    assert [decoder._get_next_packet(0).sequence for _ in range(3)] == [2, 3, 4]
+
+
 # --- segmenter -------------------------------------------------------------------
 
 
