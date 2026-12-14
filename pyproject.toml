@@ -329,6 +329,7 @@ select = ["E", "F", "I", "W"]
 
 [dependency-groups]
 dev = [
+    "kokoro>=0.9",
     "maturin>=1.12.6",
 ]
 # openjarvis_rust is the native PyO3 extension, built from the local Rust
