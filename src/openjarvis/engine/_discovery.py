@@ -162,15 +162,20 @@ def discover_engines(config: JarvisConfig) -> List[Tuple[str, InferenceEngine]]:
 def discover_models(
     engines: List[Tuple[str, InferenceEngine]],
 ) -> Dict[str, List[str]]:
-    """Call ``list_models()`` on each engine and return a dict."""
-    result: Dict[str, List[str]] = {}
-    for key, engine in engines:
+    """Call ``list_models()`` on each engine concurrently and return a dict."""
+    if not engines:
+        return {}
+
+    def _list(item: Tuple[str, InferenceEngine]) -> Tuple[str, List[str]]:
+        key, engine = item
         try:
-            result[key] = engine.list_models()
+            return key, engine.list_models()
         except Exception as exc:
             logger.debug("Failed to list models for engine %r: %s", key, exc)
-            result[key] = []
-    return result
+            return key, []
+
+    with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+        return dict(pool.map(_list, engines))
 
 
 def get_engine(

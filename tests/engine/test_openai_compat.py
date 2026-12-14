@@ -417,3 +417,27 @@ class TestStreamIsAsyncAndBounded:
         # close() tears the shared client down with the sync one.
         engine.close()
         assert engine._async_client is None
+
+
+def test_list_models_passes_bounded_timeout(monkeypatch) -> None:
+    seen_timeouts: list[object] = []
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"data": [{"id": "qwen3:8b"}]}
+
+    engine = VLLMEngine(host="http://testhost:8000", timeout=600.0)
+    try:
+
+        def fake_get(url: str, **kwargs):
+            seen_timeouts.append(kwargs.get("timeout"))
+            return _FakeResp()
+
+        monkeypatch.setattr(engine._client, "get", fake_get)
+        assert engine.list_models() == ["qwen3:8b"]
+        assert seen_timeouts == [12.0]
+    finally:
+        engine.close()

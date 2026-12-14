@@ -39,6 +39,117 @@ def test_multi_engine_honors_healthy_model_removal(monkeypatch):
     assert multi.engine_key_for("private/model") is None
 
 
+def test_multi_engine_list_models_uses_ttl_cache(monkeypatch):
+    calls = 0
+    now = 100.0
+
+    def fake_monotonic() -> float:
+        return now
+
+    monkeypatch.setattr("openjarvis.engine.multi.time.monotonic", fake_monotonic)
+
+    engine = _FakeStreamFullEngine([])
+
+    def list_models() -> list[str]:
+        nonlocal calls
+        calls += 1
+        return ["model-1"] if calls == 1 else ["model-1", "model-2"]
+
+    monkeypatch.setattr(engine, "list_models", list_models)
+    multi = MultiEngine([("local", engine)])
+    assert calls == 1
+
+    # Within TTL: returns cached list without polling engine again.
+    now = 110.0
+    assert multi.list_models() == ["model-1"]
+    assert calls == 1
+
+    # After TTL expires: refreshes from engine.
+    now = 131.0
+    assert multi.list_models() == ["model-1", "model-2"]
+    assert calls == 2
+
+
+def test_multi_engine_missing_model_refresh_cooldown(monkeypatch):
+    calls = 0
+    now = 200.0
+
+    monkeypatch.setattr("openjarvis.engine.multi.time.monotonic", lambda: now)
+
+    engine = _FakeStreamFullEngine([])
+
+    def list_models() -> list[str]:
+        nonlocal calls
+        calls += 1
+        return ["known"] if calls == 1 else ["known", "late-model"]
+
+    monkeypatch.setattr(engine, "list_models", list_models)
+    multi = MultiEngine([("local", engine)])
+    assert calls == 1
+
+    # Within cooldown (5s): missing model lookup does not re-poll.
+    now = 202.0
+    assert multi.engine_key_for("late-model") is None
+    assert calls == 1
+    with pytest.raises(ValueError, match="not found"):
+        multi._engine_for("late-model")
+    assert calls == 1
+
+    # After cooldown: refreshes and finds newly advertised model.
+    now = 206.0
+    assert multi._engine_for("late-model") is engine
+    assert calls == 2
+
+
+def test_multi_engine_health_returns_fast_without_waiting_for_slow_engine():
+    import threading
+    import time
+
+    release_slow = threading.Event()
+
+    class _SlowDeadEngine(_FakeStreamFullEngine):
+        def health(self) -> bool:
+            release_slow.wait(timeout=2.0)
+            return False
+
+    class _FastHealthyEngine(_FakeStreamFullEngine):
+        def health(self) -> bool:
+            return True
+
+    multi = MultiEngine(
+        [
+            ("slow", _SlowDeadEngine([])),
+            ("fast", _FastHealthyEngine([])),
+        ]
+    )
+    start = time.monotonic()
+    healthy = multi.health()
+    elapsed = time.monotonic() - start
+    release_slow.set()
+
+    assert healthy is True
+    assert elapsed < 0.5
+
+
+def test_multi_engine_health_returns_false_when_all_unhealthy_or_raising():
+    class _FailingEngine(_FakeStreamFullEngine):
+        def health(self) -> bool:
+            raise RuntimeError("boom")
+
+    class _UnhealthyEngine(_FakeStreamFullEngine):
+        def health(self) -> bool:
+            return False
+
+    multi = MultiEngine(
+        [
+            ("fail", _FailingEngine([])),
+            ("down", _UnhealthyEngine([])),
+        ]
+    )
+    assert multi.health() is False
+    assert MultiEngine([]).health() is False
+
+
 # ---------------------------------------------------------------------------
 # Fake engine that yields predetermined StreamChunks via stream_full
 # ---------------------------------------------------------------------------
