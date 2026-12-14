@@ -47,6 +47,45 @@ AuthorizedVoiceStreamer ----> committed sentence events
 - Cancellation is observable as `CANCELLED` and remains cancellation to the
   caller.
 
+## Committed-sentence streaming with DeepSeek
+
+`openjarvis.speech.committed_sentences.RoutedSentenceGenerator` implements the
+streaming phase for issue
+[#666](https://github.com/open-jarvis/OpenJarvis/issues/666):
+
+```python
+streamer = AuthorizedVoiceStreamer(
+    RoutedSentenceGenerator(
+        cloud=cloud_engine,          # CloudEngine with DEEPSEEK_API_KEY
+        cloud_model="deepseek-v4-flash",
+        local=ollama_engine,
+        local_model="qwen3:8b",
+    )
+)
+async for event in streamer.stream(ready):
+    ...  # event.message is one sentence, event.route says who produced it
+```
+
+- `ready.prepared` is `{"messages": [{"role": ..., "content": ...}]}` with
+  `system`, `user` and `assistant` roles only. No tool schema is ever sent.
+- A sentence is committed as soon as it is complete, while the provider is
+  still generating.
+- `event.route` carries the label (`Agent · Cloud` or `Agent · Local fallback`),
+  provider and model that were actually called.
+- The local engine takes over only if DeepSeek fails, or returns nothing,
+  before the first committed sentence. The unfinished cloud draft is discarded.
+  After that point a provider error fails the turn.
+
+Known limits:
+
+- Sentence boundaries are punctuation followed by whitespace, CJK punctuation,
+  or a line break, so abbreviations such as "e.g. " split early.
+- Pass the concrete `CloudEngine` and local engine. Wrappers such as
+  `MultiEngine` or `InstrumentedEngine` are rejected because they could answer
+  from a different provider than the route reports.
+- There is no first-sentence timeout: a stalled DeepSeek request does not
+  trigger the fallback until the SDK client raises.
+
 ## Current integration boundary
 
 At the time this contract was introduced, OpenJarvis `main` did not contain
@@ -58,7 +97,7 @@ desktop TTS starts after the response finishes.
 For that reason this change supplies the reusable domain and service boundary
 without claiming Gemini Live, browser VAD, barge-in, or durable approval
 integration. Those transports can adopt the contract without changing its
-authority invariants; their lifecycle work remains tracked by #666–#668.
+authority invariants; their lifecycle work remains tracked by #667–#668.
 
 ## Integration requirements
 

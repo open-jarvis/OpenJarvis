@@ -112,6 +112,23 @@ PreparationOutcome = ReadyToAnswer | PendingApproval
 
 
 @dataclass(frozen=True, slots=True)
+class AnswerRoute:
+    """Provider and model that actually produced a committed sentence."""
+
+    label: str
+    provider: str
+    model: str
+
+
+@dataclass(frozen=True, slots=True)
+class CommittedSentence:
+    """A speakable sentence together with its provenance."""
+
+    text: str
+    route: AnswerRoute
+
+
+@dataclass(frozen=True, slots=True)
 class VoiceTurnEvent:
     """A transport-safe event from the two-phase voice services."""
 
@@ -119,6 +136,7 @@ class VoiceTurnEvent:
     kind: VoiceTurnEventKind
     message: str = ""
     outcome: PreparationOutcome | None = None
+    route: AnswerRoute | None = None
 
 
 @runtime_checkable
@@ -133,7 +151,7 @@ class AuthorityPreparer(Protocol[TRequest]):
 class CommittedSentenceGenerator(Protocol):
     """Tool-less phase that may emit only committed response sentences."""
 
-    def generate(self, ready: ReadyToAnswer) -> AsyncIterator[str]:
+    def generate(self, ready: ReadyToAnswer) -> AsyncIterator[str | CommittedSentence]:
         """Yield committed sentences in playback order."""
 
 
@@ -221,11 +239,14 @@ class AuthorizedVoiceStreamer:
             )
 
         self._state = VoiceTurnState.STREAMING
-        provider_stream: AsyncIterator[str] | None = None
+        provider_stream: AsyncIterator[str | CommittedSentence] | None = None
         cleanup_attempted = False
         try:
             provider_stream = self._generator.generate(ready)
             async for chunk in provider_stream:
+                route = None
+                if isinstance(chunk, CommittedSentence):
+                    chunk, route = chunk.text, chunk.route
                 if not isinstance(chunk, str):
                     raise TypeError("committed sentence must be a string")
                 if not chunk:
@@ -234,6 +255,7 @@ class AuthorizedVoiceStreamer:
                     turn_id=ready.turn_id,
                     kind=VoiceTurnEventKind.COMMITTED_SENTENCE,
                     message=chunk,
+                    route=route,
                 )
             cleanup_attempted = True
             close = getattr(provider_stream, "aclose", None)
@@ -275,9 +297,11 @@ __all__ = [
     "CONFIRMATION_PROMPT",
     "FAILURE_PROMPT",
     "PROGRESS_CUE",
+    "AnswerRoute",
     "AuthorityPreparer",
     "AuthorizedVoicePreparer",
     "AuthorizedVoiceStreamer",
+    "CommittedSentence",
     "CommittedSentenceGenerator",
     "PendingApproval",
     "ReadyToAnswer",
