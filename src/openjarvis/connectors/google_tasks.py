@@ -68,15 +68,22 @@ class GoogleTasksConnector(BaseConnector):
         if self._credentials_path.exists():
             self._credentials_path.unlink()
 
+    def _iter_items(self, endpoint: str, **params: str) -> Iterator[Dict[str, Any]]:
+        """Follow the page tokens for one task list or task collection."""
+        while True:
+            page = call_with_refresh(
+                _tasks_api_get, str(self._credentials_path), endpoint, params=params
+            )
+            yield from page.get("items", [])
+            token = page.get("nextPageToken")
+            if not token:
+                return
+            params = {**params, "pageToken": token}
+
     def sync(
         self, *, since: Optional[datetime] = None, cursor: Optional[str] = None
     ) -> Iterator[Document]:
-        # call_with_refresh handles the access-token read + one-shot 401 retry.
-        task_lists = call_with_refresh(
-            _tasks_api_get, str(self._credentials_path), "users/@me/lists"
-        )
-
-        for tl in task_lists.get("items", []):
+        for tl in self._iter_items("users/@me/lists"):
             tl_id = tl["id"]
             tl_title = tl.get("title", "My Tasks")
 
@@ -91,14 +98,7 @@ class GoogleTasksConnector(BaseConnector):
                     cutoff = cutoff.astimezone(timezone.utc).replace(tzinfo=None)
                 params["updatedMin"] = cutoff.isoformat() + "Z"
 
-            tasks = call_with_refresh(
-                _tasks_api_get,
-                str(self._credentials_path),
-                f"lists/{tl_id}/tasks",
-                params=params,
-            )
-
-            for task in tasks.get("items", []):
+            for task in self._iter_items(f"lists/{tl_id}/tasks", **params):
                 due = task.get("due", "")
                 status = task.get("status", "needsAction")
 
