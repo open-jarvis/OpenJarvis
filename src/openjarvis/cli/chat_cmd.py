@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import queue
 import sys
+import threading
 import time
 from typing import Any, List, Optional
 
@@ -22,6 +24,7 @@ from openjarvis.cli._voice_chat import (
     listen_hands_free,
     read_voice_input,
     speak,
+    speak_stream,
 )
 from openjarvis.core.config import load_config
 from openjarvis.core.events import EventBus
@@ -46,6 +49,169 @@ def _run_agent_turn(
     request = approvals.request() if approvals is not None else nullcontext()
     with conversation_turn(pin), request:
         return agent.run(user_input, context=context)
+
+
+# A spoken confirmation waits at most this long for the reply's earlier
+# sentences to finish playing before it asks anyway.
+_CONFIRM_WAIT_SECONDS = 30.0
+
+
+class _SpokenReply:
+    """Carries one agent turn's streamed answer to the speaker.
+
+    The agent thread feeds :attr:`stream`; sentences go to :attr:`pieces`,
+    which the main thread speaks with ``speak_stream``. ``None`` ends it.
+    """
+
+    def __init__(self) -> None:
+        from openjarvis.engine.streaming import ReplyStream, SentenceChunker
+
+        self.pieces: queue.Queue[Optional[str]] = queue.Queue()
+        self.idle = threading.Event()
+        self.cancelled = False
+        self.worker: Optional[threading.Thread] = None
+        self._chunker = SentenceChunker(self._emit)
+        self.stream = ReplyStream(self._chunker.feed)
+        self._lock = threading.Lock()
+        self._speaker_done = False
+
+    def _emit(self, piece: str) -> None:
+        # Runs under ReplyStream's lock: must not block.
+        from openjarvis.discord_voice.conversation import speakable
+
+        text = speakable(piece)
+        if text:
+            self.pieces.put_nowait(text)
+
+    def finish(self, content: Optional[str]) -> None:
+        """The agent is done: queue what was not streamed, then the end.
+
+        ``content`` is None when the agent failed; nothing more is spoken.
+        """
+        try:
+            if content is not None:
+                from openjarvis.cli._voice_chat import _split_for_speech
+                from openjarvis.discord_voice.conversation import speakable
+
+                self._chunker.flush()
+                rest = speakable(self.stream.remainder(content))
+                if rest:
+                    for part in _split_for_speech(rest):
+                        self.pieces.put_nowait(part)
+        finally:
+            self.pieces.put_nowait(None)
+
+    def wait_until_quiet(self, timeout: float = _CONFIRM_WAIT_SECONDS) -> bool:
+        """Let everything said so far play, then free the speakers and mic.
+
+        Called on the agent thread (the approval callback), so nothing else is
+        written meanwhile. A sync point is queued after the text so far; the
+        speaker sets ``idle`` only on reaching it, with the barge-in monitor
+        closed. Returns False if it was not reached within ``timeout``.
+        """
+        self._chunker.flush()
+        with self._lock:
+            if self._speaker_done:
+                return True
+            self.idle.clear()
+            self.pieces.put_nowait("")
+        return self.idle.wait(timeout)
+
+    def speaker_done(self) -> None:
+        """The main thread stopped speaking: later confirmations need not wait."""
+        with self._lock:
+            self._speaker_done = True
+            self.idle.set()
+
+
+def _interrupt_thread(thread: threading.Thread) -> None:
+    """Raise KeyboardInterrupt in ``thread``, as Ctrl+C did when it ran inline.
+
+    The exception fires at the thread's next Python instruction (for a
+    streaming engine, when the next token arrives).
+    """
+    import ctypes
+
+    if thread.ident is not None and thread.is_alive():
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt)
+        )
+
+
+def _speak_agent_turn(
+    run_turn: Any,
+    spoken: _SpokenReply,
+    console: Any,
+    voice_session: Any,
+    *,
+    wake_word: Optional[str] = None,
+) -> tuple[Any, Optional[str]]:
+    """Run ``run_turn`` on a worker thread and speak its answer as it is written.
+
+    Returns ``(response, interrupted_by)``. When the user talks over the reply
+    the speaker stops at once, but the agent is still waited for, so its
+    answer can be recorded. An agent error is raised here once the speaker has
+    stopped. On Ctrl+C the turn is cancelled and the agent is interrupted.
+    """
+    from openjarvis.engine.streaming import stream_reply_to
+
+    outcome: dict[str, Any] = {}
+    started = time.monotonic()
+
+    def work() -> None:
+        content: Optional[str] = None
+        try:
+            with stream_reply_to(spoken.stream):
+                response = run_turn()
+            logger.info(
+                "Agent %.2fs (%s turns)",
+                time.monotonic() - started,
+                getattr(response, "turns", "?"),
+            )
+            outcome["response"] = response
+            content = (
+                response.content if hasattr(response, "content") else str(response)
+            )
+            if not spoken.cancelled:
+                # Shown as soon as it is written, while it may still be spoken.
+                console.print()
+                console.print(Markdown(content))
+                console.print()
+        except BaseException as exc:
+            outcome["error"] = exc
+        finally:
+            spoken.finish(content)
+
+    worker = threading.Thread(target=work, name="voice-agent-turn", daemon=True)
+    spoken.worker = worker
+    worker.start()
+    try:
+        try:
+            heard = speak_stream(
+                iter(spoken.pieces.get, None),
+                console,
+                voice_session,
+                interruptible=True,
+                wake_word=wake_word,
+                idle=spoken.idle,
+                started_at=started,
+            )
+        finally:
+            spoken.speaker_done()
+        worker.join()
+    except KeyboardInterrupt:
+        spoken.cancelled = True
+        _interrupt_thread(worker)
+        raise
+    # Whatever the speaker never reached is dropped.
+    while True:
+        try:
+            spoken.pieces.get_nowait()
+        except queue.Empty:
+            break
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["response"], heard
 
 
 def _safe_rich_label(value: object) -> str:
@@ -349,6 +515,14 @@ def chat(
                         # Resolved at call time: the voice session is created
                         # after the agent. Voice approval is deny-by-default.
                         if voice_mode and voice_session is not None:
+                            turn = spoken_turn
+                            if turn is not None:
+                                if turn.cancelled:
+                                    return False
+                                # Let the answer so far finish first: the
+                                # question needs the speakers and the mic.
+                                if not turn.wait_until_quiet():
+                                    logger.info("Speech still busy; asking anyway")
                             return confirm_by_voice(prompt, console, voice_session)
                         console.print(
                             f"[yellow]Confirm:[/yellow] {_safe_rich_label(prompt)} "
@@ -516,6 +690,9 @@ def chat(
     # What the user said over the last spoken reply (barge-in) is answered
     # next, without waiting for the wake word or the Enter key.
     pending_voice_input: object = None
+    # The voice turn whose answer is being spoken (read by the approval
+    # callback on the agent's thread).
+    spoken_turn: Optional[_SpokenReply] = None
 
     # REPL loop
     while True:
@@ -630,6 +807,8 @@ def chat(
 
         # Generate response even when optional memory context is unavailable.
         try:
+            interrupted_by = None
+            spoken_while_written = False
             if agent is not None:
                 from openjarvis.agents._stubs import AgentContext
 
@@ -639,15 +818,35 @@ def chat(
                 for msg in history[:-1]:
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
-                agent_started = time.monotonic()
-                response = _run_agent_turn(
-                    agent, pin, user_input, agent_context, approvals
-                )
-                logger.info(
-                    "Agent %.2fs (%s turns)",
-                    time.monotonic() - agent_started,
-                    getattr(response, "turns", "?"),
-                )
+                if voice_mode:
+                    # Spoken while the agent is still writing it; the
+                    # Markdown is printed as soon as the agent is done.
+                    assert voice_session is not None
+                    previous = spoken_turn.worker if spoken_turn else None
+                    if previous is not None and previous.is_alive():
+                        console.print("[dim]Waiting for the last answer to stop…[/dim]")
+                        previous.join()
+                    spoken_turn = _SpokenReply()
+                    response, interrupted_by = _speak_agent_turn(
+                        lambda: _run_agent_turn(
+                            agent, pin, user_input, agent_context, approvals
+                        ),
+                        spoken_turn,
+                        console,
+                        voice_session,
+                        wake_word=wake_word if hands_free else None,
+                    )
+                    spoken_while_written = True
+                else:
+                    agent_started = time.monotonic()
+                    response = _run_agent_turn(
+                        agent, pin, user_input, agent_context, approvals
+                    )
+                    logger.info(
+                        "Agent %.2fs (%s turns)",
+                        time.monotonic() - agent_started,
+                        getattr(response, "turns", "?"),
+                    )
                 content = (
                     response.content if hasattr(response, "content") else str(response)
                 )
@@ -664,19 +863,19 @@ def chat(
                 )
 
             history.append(Message(role=Role.ASSISTANT, content=content))
-            console.print()
-            console.print(Markdown(content))
-            console.print()
-            interrupted_by = None
-            if voice_mode:
-                assert voice_session is not None
-                interrupted_by = speak(
-                    content,
-                    console,
-                    voice_session,
-                    interruptible=True,
-                    wake_word=wake_word if hands_free else None,
-                )
+            if not spoken_while_written:
+                console.print()
+                console.print(Markdown(content))
+                console.print()
+                if voice_mode:
+                    assert voice_session is not None
+                    interrupted_by = speak(
+                        content,
+                        console,
+                        voice_session,
+                        interruptible=True,
+                        wake_word=wake_word if hands_free else None,
+                    )
 
             publish_completed_exchange(
                 bus,

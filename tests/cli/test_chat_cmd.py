@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from io import StringIO
 from types import SimpleNamespace
 from unittest import mock
@@ -927,3 +928,295 @@ class TestChatMcpTools:
         assert result.exit_code == 0, result.output
         first.close.assert_called_once()
         second.close.assert_called_once()
+
+
+# --- voice mode: the answer is spoken while the agent is still writing it ----
+
+
+class _VoiceTts:
+    backend_id = "kokoro"
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    def synthesize(self, text, **_kwargs):
+        from openjarvis.speech.tts import TTSResult
+
+        self.texts.append(text)
+        return TTSResult(audio=text.encode(), sample_rate=24000, format="wav")
+
+
+class _VoiceMonitor:
+    """Barge-in monitor fake: records whether the mic is open."""
+
+    def __init__(self) -> None:
+        self.triggered = threading.Event()
+        self.open = False
+
+    def start(self):
+        self.open = True
+        return self
+
+    def close(self) -> None:
+        self.open = False
+
+    def resume(self) -> None:
+        self.triggered.clear()
+
+    def wait_for_utterance(self, timeout=None):
+        return b"RIFFaudio"
+
+
+class _VoiceEnv:
+    def __init__(self) -> None:
+        self.tts = _VoiceTts()
+        self.monitor = _VoiceMonitor()
+        self.played: list[bytes] = []
+        self.interrupt_on: set[bytes] = set()
+        self.interrupted = threading.Event()
+        self.heard = ["What about tomorrow?"]
+
+    def play_interruptible(self, audio, sample_rate=24000, *, interrupt):
+        if audio in self.interrupt_on:
+            self.interrupt_on.discard(audio)
+            interrupt.set()
+            self.interrupted.set()
+            return False
+        self.played.append(audio)
+        return True
+
+    def transcribe(self, audio, **_kwargs):
+        return SimpleNamespace(text=self.heard.pop(0))
+
+
+def _run_voice_chat(env: _VoiceEnv, agent_cls, user_input: str, config=None):
+    engine = MagicMock()
+    engine.engine_id = "mock"
+    if config is None:
+        config = JarvisConfig()
+    config.intelligence.default_model = "test-model"
+    AgentRegistry.register_value(agent_cls.agent_id, agent_cls)
+    stt = SimpleNamespace(transcribe=env.transcribe)
+
+    with (
+        patch("openjarvis.cli.chat_cmd.load_config", return_value=config),
+        patch("openjarvis.engine.get_engine", return_value=("mock", engine)),
+        patch("openjarvis.intelligence.register_builtin_models"),
+        patch(
+            "openjarvis.cli._model_switch.tty_wants_model_picker",
+            return_value=False,
+        ),
+        patch(
+            "openjarvis.cli._runtime_panel.tty_wants_runtime_panel",
+            return_value=False,
+        ),
+        patch.object(VoiceSession, "get_tts_backend", return_value=env.tts),
+        patch.object(VoiceSession, "get_stt_backend", return_value=stt),
+        patch.object(VoiceSession, "noise_filter", return_value=None),
+        patch(
+            "openjarvis.speech.voice_io.BargeInMonitor",
+            side_effect=lambda **_kw: env.monitor,
+        ),
+        patch(
+            "openjarvis.speech.voice_io.play_wav_interruptible",
+            side_effect=env.play_interruptible,
+        ),
+        patch(
+            "openjarvis.speech.voice_io.play_wav",
+            side_effect=lambda audio, **_kw: env.played.append(audio),
+        ),
+    ):
+        return CliRunner().invoke(
+            chat,
+            ["--voice", "--agent", agent_cls.agent_id, "--model", "test-model"],
+            input=user_input,
+        )
+
+
+class TestVoiceStreaming:
+    def test_reasoning_fallback_spoken_via_remainder(self) -> None:
+        class _SilentAgent(BaseAgent):
+            agent_id = "silent_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                # Nothing streamed (e.g. the answer stayed in a reasoning block).
+                return AgentResult(content="Answer.", turns=1)
+
+        env = _VoiceEnv()
+        result = _run_voice_chat(env, _SilentAgent, "hello\n/quit\n")
+
+        assert result.exit_code == 0, result.output
+        assert env.tts.texts == ["Answer."]
+        assert env.played == [b"Answer."]
+        assert "Answer." in result.output
+
+    def test_streamed_answer_is_spoken_once(self) -> None:
+        class _StreamingAgent(BaseAgent):
+            agent_id = "streaming_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                from openjarvis.engine.streaming import current_reply
+
+                stream = current_reply()
+                assert stream is not None
+                stream.feed("The weather is **sunny** today in Athens. ")
+                stream.feed("Bring sunglasses")
+                return AgentResult(
+                    content="The weather is **sunny** today in Athens. "
+                    "Bring sunglasses and water.",
+                    turns=1,
+                )
+
+        env = _VoiceEnv()
+        result = _run_voice_chat(env, _StreamingAgent, "weather?\n/quit\n")
+
+        assert result.exit_code == 0, result.output
+        assert env.tts.texts == [
+            "The weather is sunny today in Athens.",
+            "Bring sunglasses",
+            "and water.",
+        ]
+
+    def test_confirm_waits_for_stream_idle(self) -> None:
+        env = _VoiceEnv()
+        at_confirm: list = []
+
+        class _StreamingToolAgent(ToolUsingAgent):
+            agent_id = "streaming_tool_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                from openjarvis.engine.streaming import current_reply
+
+                current_reply().feed("I will run the dangerous tool for you now. ")
+                result = self._executor.execute(
+                    ToolCall(id="chat", name="dangerous_chat", arguments="{}")
+                )
+                return AgentResult(
+                    content="I will run the dangerous tool for you now. "
+                    + result.content,
+                    tool_results=[result],
+                    turns=1,
+                )
+
+        def confirm(prompt, console, session):
+            at_confirm.append((list(env.played), env.monitor.open))
+            return True
+
+        config = JarvisConfig()
+        config.agent.tools = "dangerous_chat"
+        config.agent.max_turns = 3
+        ToolRegistry.register_value("dangerous_chat", _DangerousChatTool)
+
+        with patch("openjarvis.cli.chat_cmd.confirm_by_voice", side_effect=confirm):
+            result = _run_voice_chat(
+                env, _StreamingToolAgent, "run tool\n/quit\n", config=config
+            )
+
+        assert result.exit_code == 0, result.output
+        # The preamble had finished playing and the mic monitor was closed
+        # before the spoken confirmation began.
+        assert at_confirm == [([b"I will run the dangerous tool for you now."], False)]
+        assert env.played == [
+            b"I will run the dangerous tool for you now.",
+            b"chat executed!",
+        ]
+
+    def test_barge_in_stops_stream_and_waits_for_agent(self) -> None:
+        from openjarvis.cli import chat_cmd
+
+        env = _VoiceEnv()
+        first = b"The first sentence is long enough to speak."
+        env.interrupt_on = {first}
+        speaker_returned = threading.Event()
+        contexts: list = []
+        real_speak_stream = chat_cmd.speak_stream
+
+        def speak_stream(*args, **kwargs):
+            try:
+                return real_speak_stream(*args, **kwargs)
+            finally:
+                speaker_returned.set()
+
+        class _SlowAgent(BaseAgent):
+            agent_id = "slow_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                from openjarvis.engine.streaming import current_reply
+
+                contexts.append([m.content for m in context.conversation.messages])
+                if len(contexts) > 1:
+                    return AgentResult(content="Tomorrow too.", turns=1)
+                stream = current_reply()
+                stream.feed("The first sentence is long enough to speak. ")
+                # Still writing when the user talks over the first sentence.
+                assert speaker_returned.wait(5)
+                stream.feed("The second sentence must never be spoken. ")
+                return AgentResult(
+                    content="The first sentence is long enough to speak. "
+                    "The second sentence must never be spoken.",
+                    turns=1,
+                )
+
+        with patch.object(chat_cmd, "speak_stream", side_effect=speak_stream):
+            result = _run_voice_chat(env, _SlowAgent, "weather?\n/quit\n")
+
+        assert result.exit_code == 0, result.output
+        assert env.interrupted.is_set()
+        assert "The second sentence must never be spoken." not in env.tts.texts
+        # The interrupted turn's full answer is in history for the next turn,
+        # which answers what the user said over the reply.
+        assert len(contexts) == 2
+        assert (
+            "The first sentence is long enough to speak. "
+            "The second sentence must never be spoken."
+        ) in contexts[1]
+        assert "What about tomorrow?" in result.output
+        assert env.played == [b"Tomorrow too."]
+
+    def test_agent_error_stops_the_speaker(self) -> None:
+        class _FailingAgent(BaseAgent):
+            agent_id = "failing_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                from openjarvis.engine.streaming import current_reply
+
+                current_reply().feed("Let me look that up for you right now. ")
+                raise RuntimeError("engine went away")
+
+        env = _VoiceEnv()
+        result = _run_voice_chat(env, _FailingAgent, "hello\n/quit\n")
+
+        assert result.exit_code == 0, result.output
+        assert "engine went away" in result.output
+        assert "Goodbye" in result.output
+
+    def test_ctrl_c_while_speaking_interrupts_the_agent(self) -> None:
+        from openjarvis.cli import chat_cmd
+
+        agent_stopped = threading.Event()
+
+        class _EndlessAgent(BaseAgent):
+            agent_id = "endless_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                import time
+
+                try:
+                    for _ in range(500):
+                        time.sleep(0.01)
+                except KeyboardInterrupt:
+                    agent_stopped.set()
+                    raise
+                return AgentResult(content="too late", turns=1)
+
+        def ctrl_c(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        env = _VoiceEnv()
+        with patch.object(chat_cmd, "speak_stream", side_effect=ctrl_c):
+            result = _run_voice_chat(env, _EndlessAgent, "hello\n/quit\n")
+
+        assert result.exit_code == 0, result.output
+        assert "Generation interrupted." in result.output
+        assert agent_stopped.wait(2)
+        assert "too late" not in result.output
