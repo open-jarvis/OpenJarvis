@@ -155,3 +155,12 @@ def test_media_control_volume_uses_wpctl(desktop, monkeypatch):
 
 def test_media_control_rejects_unknown_action(desktop):
     assert not dm.MediaControlTool().execute(action="rm -rf").success
+
+
+def test_media_tools_say_they_cannot_close_apps():
+    # "close Spotify" used to reach media_control (stop) or open_app, because
+    # both name Spotify and neither said it cannot close an app.
+    media = dm.MediaControlTool().spec.description
+    opener = dm.OpenAppTool().spec.description
+    assert "cannot close" in media and "shell_exec" in media
+    assert "cannot close" in opener

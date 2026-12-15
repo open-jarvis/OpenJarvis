@@ -301,7 +301,8 @@ class OpenAppTool(BaseTool):
                 "Open an installed desktop application by name, e.g. 'Spotify', "
                 "'Firefox', 'Files', 'Calculator', 'Settings'. 'YouTube' opens the "
                 "YouTube website. To play a specific song use play_music; for a "
-                "specific video use play_youtube."
+                "specific video use play_youtube. It only opens apps; it cannot "
+                "close them."
             ),
             parameters={
                 "type": "object",
@@ -455,7 +456,8 @@ class MediaControlTool(BaseTool):
             name="media_control",
             description=(
                 "Control what is playing (Spotify, browser video, any media "
-                "player) or the system volume."
+                "player) or the system volume. It cannot close or quit an app: "
+                "to close one, use shell_exec (pkill)."
             ),
             parameters={
                 "type": "object",
