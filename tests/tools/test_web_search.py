@@ -1808,3 +1808,138 @@ class TestYouComContentsExtraction:
 
         assert result.success is False
         assert "private IP blocked" in result.content
+
+
+class TestWebRouterEngine:
+    def test_auto_selection_does_not_pick_webrouter_by_default(self, monkeypatch):
+        monkeypatch.delenv("OPENJARVIS_WEB_SEARCH_ENGINE", raising=False)
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+        monkeypatch.delenv("YOUDOTCOM_API_KEY", raising=False)
+        tool = WebSearchTool(api_key=None)
+        assert tool._resolve_engine() == "youcom"
+
+    def test_opt_in_via_env_or_param(self, monkeypatch):
+        monkeypatch.setenv("OPENJARVIS_WEB_SEARCH_ENGINE", "webrouter")
+        assert WebSearchTool()._resolve_engine() == "webrouter"
+        monkeypatch.delenv("OPENJARVIS_WEB_SEARCH_ENGINE", raising=False)
+        assert WebSearchTool(engine="webrouter")._resolve_engine() == "webrouter"
+
+    def test_webrouter_disables_env_discovery_and_caps_snippets(self, monkeypatch):
+        from types import SimpleNamespace
+
+        init_calls = []
+        search_calls = []
+
+        class FakeWebRouter:
+            def __init__(self, **kwargs):
+                init_calls.append(kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return None
+
+            def search(self, query, *, provider=None, max_results=None):
+                search_calls.append((query, provider, max_results))
+                return SimpleNamespace(
+                    provider=provider,
+                    results=[
+                        SimpleNamespace(
+                            title="Doc 1",
+                            url="https://example.com/1",
+                            description="x" * 700,
+                            content="",
+                        ),
+                        SimpleNamespace(
+                            title="Doc 2",
+                            url="https://example.com/2",
+                            description="second",
+                            content="",
+                        ),
+                        SimpleNamespace(
+                            title="Doc 3",
+                            url="https://example.com/3",
+                            description="ignored due to max_results",
+                            content="",
+                        ),
+                    ],
+                )
+
+        monkeypatch.setitem(
+            sys.modules, "web_router", SimpleNamespace(WebRouter=FakeWebRouter)
+        )
+        result = WebSearchTool(engine="webrouter").execute(
+            query="openjarvis", max_results=2
+        )
+
+        assert init_calls == [{"use_environment": False}]
+        assert search_calls == [("openjarvis", "exa-mcp", 2)]
+        assert result.success is True
+        assert result.metadata["engine"] == "webrouter"
+        assert result.metadata["num_results"] == 2
+        assert "### Doc 1\nSource: https://example.com/1\nSummary: " + ("x" * 500) in (
+            result.content
+        )
+        assert "x" * 501 not in result.content
+        assert "Doc 3" not in result.content
+
+    def test_webrouter_tries_parallel_after_exa_and_falls_back_to_ddg(
+        self, monkeypatch
+    ):
+        from types import SimpleNamespace
+
+        tried = []
+
+        class FailingExaRouter:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return None
+
+            def search(self, query, *, provider=None, max_results=None):
+                tried.append(provider)
+                if provider == "exa-mcp":
+                    raise RuntimeError("exa down")
+                return SimpleNamespace(
+                    provider="parallel-mcp",
+                    results=[
+                        SimpleNamespace(
+                            title="Parallel Hit",
+                            url="https://parallel.example/1",
+                            description="via parallel",
+                            content="",
+                        )
+                    ],
+                )
+
+        monkeypatch.setitem(
+            sys.modules, "web_router", SimpleNamespace(WebRouter=FailingExaRouter)
+        )
+        res = WebSearchTool(engine="webrouter").execute(query="agents")
+        assert tried == ["exa-mcp", "parallel-mcp"]
+        assert res.success is True
+        assert "Parallel Hit" in res.content
+
+        class AllFailRouter(FailingExaRouter):
+            def search(self, query, *, provider=None, max_results=None):
+                raise RuntimeError(f"{provider} down")
+
+        ddg_client = MagicMock()
+        ddg_client.text.return_value = [
+            {"title": "DDG Fallback", "href": "https://ddg.example", "body": "ok"}
+        ]
+        monkeypatch.setitem(
+            sys.modules, "web_router", SimpleNamespace(WebRouter=AllFailRouter)
+        )
+        monkeypatch.setitem(
+            sys.modules, "ddgs", SimpleNamespace(DDGS=lambda: ddg_client)
+        )
+
+        fb = WebSearchTool(engine="webrouter").execute(query="agents")
+        assert fb.success is True
+        assert "DDG Fallback" in fb.content

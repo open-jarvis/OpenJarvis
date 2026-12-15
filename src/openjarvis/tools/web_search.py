@@ -68,7 +68,17 @@ FIRECRAWL_KEYS_URL = (
 )
 
 ENGINE_ENV = "OPENJARVIS_WEB_SEARCH_ENGINE"
-ENGINES = ("auto", "youcom", "tavily", "duckduckgo", "serply", "firecrawl")
+ENGINES = (
+    "auto",
+    "youcom",
+    "tavily",
+    "duckduckgo",
+    "serply",
+    "firecrawl",
+    "webrouter",
+)
+WEBROUTER_PROVIDERS = ("exa-mcp", "parallel-mcp")
+WEBROUTER_SNIPPET_CHARS = 500
 
 # Identifies OpenJarvis to You.com. The keyless tier carries no API key, so the
 # User-Agent is the only attribution signal; sent to You.com hosts only.
@@ -632,6 +642,72 @@ class WebSearchTool(BaseTool):
             text = text[:max_chars] + "\n\n[Content truncated]"
         return text
 
+    @staticmethod
+    def _format_webrouter_results(results: Any, max_results: int) -> tuple[str, int]:
+        parts = []
+        items = list(results or [])[:max_results]
+        for item in items:
+            title = getattr(item, "title", None) or "Untitled"
+            url = getattr(item, "url", None) or ""
+            snippet = (
+                getattr(item, "description", None)
+                or getattr(item, "content", None)
+                or ""
+            )
+            snippet = str(snippet).strip()
+            if len(snippet) > WEBROUTER_SNIPPET_CHARS:
+                snippet = snippet[:WEBROUTER_SNIPPET_CHARS]
+            parts.append(f"### {title}\nSource: {url}\nSummary: {snippet}")
+        return "\n\n---\n\n".join(parts), len(items)
+
+    def _webrouter_search(self, query: str, max_results: int) -> ToolResult:
+        """Search via WebRouter trying Exa keyless then Parallel keyless."""
+        try:
+            from web_router import WebRouter
+        except ImportError as exc:
+            raise _WebSearchEngineError(
+                "webrouter package is not installed; "
+                "install with: pip install webrouter"
+            ) from exc
+
+        last_exc: Exception | None = None
+        with WebRouter(use_environment=False) as client:
+            for provider in WEBROUTER_PROVIDERS:
+                try:
+                    response = client.search(
+                        query,
+                        provider=provider,
+                        max_results=max_results,
+                    )
+                except Exception as exc:
+                    last_exc = exc
+                    continue
+                results = getattr(response, "results", None) or []
+                if not results:
+                    continue
+                formatted, count = self._format_webrouter_results(results, max_results)
+                used_provider = getattr(response, "provider", None) or provider
+                return ToolResult(
+                    tool_name="web_search",
+                    content=formatted or "No results found.",
+                    success=True,
+                    metadata={
+                        "num_results": count,
+                        "engine": "webrouter",
+                        "provider": used_provider,
+                    },
+                )
+        if last_exc is not None:
+            raise _WebSearchEngineError(
+                f"WebRouter search failed: {type(last_exc).__name__}: {last_exc}"
+            ) from last_exc
+        return ToolResult(
+            tool_name="web_search",
+            content="No results found.",
+            success=True,
+            metadata={"num_results": 0, "engine": "webrouter"},
+        )
+
     def _duckduckgo_search(self, query: str, max_results: int) -> str:
         """Search using DuckDuckGo as fallback."""
         from ddgs import DDGS
@@ -728,6 +804,8 @@ class WebSearchTool(BaseTool):
                 return self._serply_search(query, max_results)
             if engine == "firecrawl":
                 return self._firecrawl_search(query, max_results)
+            if engine == "webrouter":
+                return self._webrouter_search(query, max_results)
             return self._tavily_search(query, max_results)
         except _WebSearchEngineError as exc:
             reason = str(exc)

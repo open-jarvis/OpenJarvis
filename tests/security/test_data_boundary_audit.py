@@ -1539,6 +1539,7 @@ class TestWebSearchDestination:
             "duckduckgo": "DuckDuckGo",
             "serply": "Serply",
             "firecrawl": "Firecrawl",
+            "webrouter": "WebRouter",
         }
         engines = (
             None,
@@ -1548,6 +1549,7 @@ class TestWebSearchDestination:
             "duckduckgo",
             "serply",
             "firecrawl",
+            "webrouter",
         )
         keys = (
             ("TAVILY_API_KEY", "tvly-key"),
