@@ -36,10 +36,14 @@ class FasterWhisperBackend(SpeechBackend):
         model_size: str = "base",
         device: str = "auto",
         compute_type: str = "float16",
+        hotwords: str = "",
+        vad_filter: bool = False,
     ) -> None:
         self._model_size = model_size
         self._device = device
         self._compute_type = compute_type
+        self._hotwords = hotwords.strip()
+        self._vad_filter = bool(vad_filter)
         self._model: Optional[WhisperModel] = None
         self._last_error: Optional[str] = None
 
@@ -104,6 +108,7 @@ class FasterWhisperBackend(SpeechBackend):
         format: str = "wav",
         language: Optional[str] = None,
         hotwords: Optional[str] = None,
+        vad_filter: Optional[bool] = None,
     ) -> TranscriptionResult:
         """Transcribe audio bytes using Faster-Whisper."""
         try:
@@ -122,13 +127,20 @@ class FasterWhisperBackend(SpeechBackend):
                 kwargs: dict = {}
                 if language:
                     kwargs["language"] = language
+                params = signature(model.transcribe).parameters
+                effective_hotwords = (
+                    hotwords.strip() if hotwords is not None else self._hotwords
+                )
+                effective_vad = self._vad_filter if vad_filter is None else vad_filter
                 # Older supported Faster-Whisper releases lack this keyword.
-                if hotwords and "hotwords" in signature(model.transcribe).parameters:
+                if effective_hotwords and "hotwords" in params:
                     # A vocabulary hint fixes names Whisper otherwise
                     # mishears ("Jarvis" -> "Charis", "Service"). On its own
                     # it can make the model "hear" the hinted word in noise,
                     # so it always comes with the VAD filter (#1301).
-                    kwargs["hotwords"] = hotwords
+                    kwargs["hotwords"] = effective_hotwords
+                    effective_vad = True
+                if effective_vad and "vad_filter" in params:
                     kwargs["vad_filter"] = True
 
                 segments_iter, info = model.transcribe(tmp.name, **kwargs)

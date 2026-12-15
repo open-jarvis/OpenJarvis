@@ -35,6 +35,8 @@ def _create_backend(
                 model_size=config.speech.model,
                 device=config.speech.device,
                 compute_type=config.speech.compute_type,
+                hotwords=getattr(config.speech, "hotwords", ""),
+                vad_filter=bool(getattr(config.speech, "vad_filter", False)),
             )
         elif key == "openai":
             api_key = os.environ.get("OPENAI_API_KEY", "")

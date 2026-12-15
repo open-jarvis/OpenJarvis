@@ -102,3 +102,26 @@ def test_explicit_unhealthy_backend_is_unavailable() -> None:
         return_value=backend,
     ):
         assert get_speech_backend(config) is None
+
+
+def test_create_faster_whisper_forwards_hotwords_and_vad_filter():
+    from openjarvis.core.registry import SpeechRegistry
+    from openjarvis.speech._discovery import _create_backend
+
+    config = JarvisConfig()
+    config.speech.hotwords = "Jarvis, Gemini"
+    config.speech.vad_filter = True
+
+    fake_cls = MagicMock()
+    with patch.object(SpeechRegistry, "contains", return_value=True), patch.object(
+        SpeechRegistry, "get", return_value=fake_cls
+    ):
+        _create_backend("faster-whisper", config)
+
+    fake_cls.assert_called_once_with(
+        model_size=config.speech.model,
+        device=config.speech.device,
+        compute_type=config.speech.compute_type,
+        hotwords="Jarvis, Gemini",
+        vad_filter=True,
+    )

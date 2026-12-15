@@ -136,6 +136,13 @@ class VoiceSession:
         config = self._config if self._config is not None else load_config()
         return (getattr(config.speech, "language", "") or "").strip() or None
 
+    def get_stt_hotwords(self) -> Optional[str]:
+        """Return configured ``speech.hotwords``, or None when unset."""
+        from openjarvis.core.config import load_config
+
+        config = self._config if self._config is not None else load_config()
+        return (getattr(config.speech, "hotwords", "") or "").strip() or None
+
     def get_tts_backend(self) -> Any:
         """Return a cached healthy TTS backend, falling through once per key."""
         with self._tts_lock:
@@ -241,9 +248,14 @@ def record_voice(
 
     console.print("[dim]Transcribing…[/dim]")
     try:
-        result = backend.transcribe(
-            audio_bytes, format="wav", language=active_session.get_stt_language()
-        )
+        transcribe_kwargs: dict[str, Any] = {
+            "format": "wav",
+            "language": active_session.get_stt_language(),
+        }
+        hotwords = active_session.get_stt_hotwords()
+        if hotwords and getattr(backend, "supports_hotwords", False):
+            transcribe_kwargs["hotwords"] = hotwords
+        result = backend.transcribe(audio_bytes, **transcribe_kwargs)
         text = result.text.strip()
         if text:
             console.print(f"[bold]You (voice):[/bold] {_terminal_safe_text(text)}")
