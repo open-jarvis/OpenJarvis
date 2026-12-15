@@ -29,6 +29,18 @@ class MultiEngine(InferenceEngine):
         self._model_key_map: Dict[str, str] = {}
         self._refresh_map()
 
+    @property
+    def _publishes_events(self) -> bool:
+        """True when every wrapped engine publishes INFERENCE events itself.
+
+        Agents check this to skip publishing their own copy; claiming it while
+        one engine is plain would drop that engine's events, and not claiming
+        it while all are instrumented records every call twice.
+        """
+        return all(
+            getattr(engine, "_publishes_events", False) for _, engine in self._engines
+        )
+
     def _refresh_map(self) -> None:
         model_map: Dict[str, InferenceEngine] = {}
         key_map: Dict[str, str] = {}

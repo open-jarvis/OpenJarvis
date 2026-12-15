@@ -181,3 +181,31 @@ async def test_multi_routes_stream_full_by_model():
         result_b.append(chunk)
 
     assert result_b[0].content == "from B"
+
+
+# ---------------------------------------------------------------------------
+# MultiEngine event publishing (agents skip their own INFERENCE events when
+# the engine already publishes them; otherwise each call is traced twice)
+# ---------------------------------------------------------------------------
+
+
+def test_multi_engine_publishes_events_when_every_engine_does():
+    bus = EventBus()
+    multi = MultiEngine(
+        [
+            ("a", InstrumentedEngine(_FakeStreamFullEngine(["m-a"]), bus)),
+            ("b", InstrumentedEngine(_FakeStreamFullEngine(["m-b"]), bus)),
+        ]
+    )
+    assert multi._publishes_events is True
+
+
+def test_multi_engine_does_not_claim_events_for_a_plain_engine():
+    bus = EventBus()
+    multi = MultiEngine(
+        [
+            ("a", InstrumentedEngine(_FakeStreamFullEngine(["m-a"]), bus)),
+            ("b", _FakeStreamFullEngine(["m-b"])),
+        ]
+    )
+    assert multi._publishes_events is False

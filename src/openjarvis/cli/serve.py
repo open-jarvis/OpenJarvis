@@ -339,12 +339,23 @@ def serve(
     for ek, model_ids in all_models.items():
         merge_discovered_models(ek, model_ids)
 
+    def _instrumented(other):  # noqa: ANN001, ANN202
+        # Every engine behind the MultiEngine publishes its own INFERENCE
+        # events, so agents don't add a second copy of each call to traces.
+        try:
+            from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+            return InstrumentedEngine(other, bus)
+        except Exception as exc:
+            logger.debug("Engine instrumentation failed: %s", exc)
+            return other
+
     multi_entries = [(engine_name, engine)]
     for discovered_name, discovered_engine in all_engines:
         if discovered_name != engine_name:
-            multi_entries.append((discovered_name, discovered_engine))
+            multi_entries.append((discovered_name, _instrumented(discovered_engine)))
     if cloud_engine is not None:
-        multi_entries.append(("cloud", cloud_engine))
+        multi_entries.append(("cloud", _instrumented(cloud_engine)))
 
     if len(multi_entries) > 1:
         from openjarvis.engine.multi import MultiEngine
