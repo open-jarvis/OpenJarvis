@@ -8,6 +8,11 @@ from typing import Any, Dict, List, Optional, Sequence
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Message
 from openjarvis.engine._stubs import InferenceEngine, StreamChunk
+from openjarvis.engine.streaming import (
+    SentenceChunker,
+    current_engine_sink,
+    engine_text_sink,
+)
 from openjarvis.security._stubs import BaseScanner
 from openjarvis.security.scanner import PIIScanner, SecretScanner
 from openjarvis.security.types import RedactionMode, ScanResult
@@ -202,14 +207,23 @@ class GuardrailsEngine(InferenceEngine):
         """Scan input, call wrapped engine, scan output."""
         messages = self._prepare_messages(messages)
 
-        # Call wrapped engine
-        response = self._engine.generate(
-            messages,
+        call_kwargs = dict(
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
             **kwargs,
         )
+        outer_sink = current_engine_sink() if self._scan_output else None
+
+        # Call wrapped engine
+        if outer_sink is None:
+            response = self._engine.generate(messages, **call_kwargs)
+        elif self._mode == RedactionMode.BLOCK:
+            # Nothing may leave before the whole reply is scanned.
+            with engine_text_sink(None):
+                response = self._engine.generate(messages, **call_kwargs)
+        else:
+            response = self._generate_streaming(messages, outer_sink, call_kwargs)
 
         # Scan output
         if self._scan_output:
@@ -220,7 +234,35 @@ class GuardrailsEngine(InferenceEngine):
                     response["content"] = self._handle_findings(
                         content, result, "output"
                     )
+            if (
+                outer_sink is not None
+                and self._mode == RedactionMode.BLOCK
+                and response.get("content")
+            ):
+                outer_sink(response["content"])
 
+        return response
+
+    def _generate_streaming(
+        self,
+        messages: Sequence[Message],
+        outer_sink: Any,
+        call_kwargs: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Run the inner call, scanning each streamed sentence before it leaves."""
+
+        def emit(piece: str) -> None:
+            result = self._scan_text(piece)
+            if not result.clean:
+                piece = self._handle_findings(piece, result, "output")
+            outer_sink(piece)
+
+        chunker = SentenceChunker(emit)
+        with engine_text_sink(chunker.feed):
+            response = self._engine.generate(messages, **call_kwargs)
+        # Flush only on success: if the inner call raised, the reply is
+        # abandoned and a partial sentence must not be spoken or shown.
+        chunker.flush()
         return response
 
     async def stream(
