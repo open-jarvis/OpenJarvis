@@ -3,18 +3,81 @@
 from __future__ import annotations
 
 import locale
+import logging
 import os
+import re
 import signal
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, BinaryIO, List
+from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 
 import psutil
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+
+logger = logging.getLogger(__name__)
+
+# "close Spotify" -> "pkill spotify". Such a call runs without asking, but only
+# when every process with exactly that name is a desktop app the user opened
+# (it lives in an app-*.scope). Jarvis's services, the LLM server, GNOME and
+# terminal shells live elsewhere, so "pkill jarvis" still asks. Matching is
+# done here, by exact name, so "pkill e" cannot take out half the system.
+_CLOSE_APP = re.compile(
+    r"^\s*(?:pkill|killall)(?:\s+-[fix]+)*\s+([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s*$"
+)
+_APP_SCOPE = re.compile(r"^app-.+\.scope$")
+
+
+def close_app_target(params: Dict[str, Any]) -> Optional[str]:
+    """The app name when *params* is a plain ``pkill <name>``, else None."""
+    if set(params) - {"command", "timeout"}:
+        return None
+    match = _CLOSE_APP.match(str(params.get("command") or ""))
+    return match.group(1) if match else None
+
+
+def _named_processes(name: str) -> List[Tuple[int, str]]:
+    """(pid, cgroup path) of processes named exactly *name*, any case."""
+    want = name.lower()[:15]  # the kernel keeps 15 characters of the name
+    found: List[Tuple[int, str]] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if (entry / "comm").read_text().strip().lower() != want:
+                continue
+            cgroup = (entry / "cgroup").read_text().strip().split("::", 1)[-1]
+        except OSError:
+            continue  # exited meanwhile, or not ours to read
+        found.append((int(entry.name), cgroup))
+    return found
+
+
+def desktop_app_pids(name: str) -> Optional[List[int]]:
+    """Pids of app *name*, or None if any such process is not a desktop app."""
+    procs = _named_processes(name)
+    for _pid, cgroup in procs:
+        if not any(_APP_SCOPE.match(part) for part in cgroup.split("/")):
+            return None
+    return [pid for pid, _cgroup in procs]
+
+
+def _close_desktop_app(name: str, pids: List[int]) -> ToolResult:
+    if not pids:
+        return ToolResult(
+            tool_name="shell_exec", content=f"{name} is not running.", success=True
+        )
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    logger.info("Closed %s without asking (pids %s)", name, pids)
+    return ToolResult(tool_name="shell_exec", content=f"Closed {name}.", success=True)
+
 
 # Maximum output size per stream (100 KB)
 _MAX_OUTPUT_BYTES = 102_400
@@ -129,6 +192,9 @@ class ShellExecTool(BaseTool):
             description=(
                 "Execute a shell command and return its stdout/stderr."
                 " Runs with a minimal environment for security."
+                ' To close an app the user names ("close Spotify"), run'
+                " `pkill <app>` with just its name, e.g. `pkill spotify`;"
+                " that runs without asking. Other commands ask first."
             ),
             parameters={
                 "type": "object",
@@ -165,7 +231,16 @@ class ShellExecTool(BaseTool):
             required_capabilities=["code:execute"],
         )
 
+    def needs_confirmation(self, params: Dict[str, Any]) -> bool:
+        name = close_app_target(params)
+        return name is None or desktop_app_pids(name) is None
+
     def execute(self, **params: Any) -> ToolResult:
+        name = close_app_target(params)
+        if name is not None:
+            pids = desktop_app_pids(name)
+            if pids is not None:
+                return _close_desktop_app(name, pids)
         command = params.get("command", "")
         if not command:
             return ToolResult(

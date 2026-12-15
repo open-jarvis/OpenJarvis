@@ -160,6 +160,14 @@ class BaseTool(ABC):
     def execute(self, **params: Any) -> ToolResult:
         """Execute the tool with the given parameters."""
 
+    def needs_confirmation(self, params: Dict[str, Any]) -> bool:
+        """Whether this call must still be confirmed.
+
+        Consulted only for ``requires_confirmation`` tools, so a tool can let a
+        narrow, harmless kind of call through without asking. Default: ask.
+        """
+        return True
+
     def prepare_approval(self, **params: Any) -> ApprovalRequest:
         """Build the question for a ``requires_user_approval`` tool.
 
@@ -461,7 +469,9 @@ class ToolExecutor:
                 return approved
             action, action_params = approved, {}
         # Confirmation check for sensitive tools
-        elif tool.spec.requires_confirmation:
+        elif tool.spec.requires_confirmation and getattr(
+            tool, "needs_confirmation", lambda _params: True
+        )(params):
             if not self._interactive or self._confirm_callback is None:
                 return ToolResult(
                     tool_name=tool_call.name,
