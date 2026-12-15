@@ -128,8 +128,11 @@ def _user_engine(deltas):
         (['Set password = "Summer2024! go team" ok. Next.'], "Summer2024"),
         (['Set password = "Summer2024! ', 'go team" ok. Next.'], "go team"),
         (['The api_key: "abcd. ', 'efgh1234" is set. Next.'], "efgh1234"),
-        (["Card 4111\n", "1111 1111 1111 ok. Next."], "1111 1111"),
-        (["Call (555)\n", "123-4567 now. Next."], "123-4567"),
+        (
+            ["Your card on file is 4111\n", "1111 1111 1111 and it expires soon."],
+            "1111 1111",
+        ),
+        (["You can reach me on (555)\n", "123-4567 any time today."], "123-4567"),
     ],
 )
 def test_secret_split_at_chunk_cut_is_redacted(deltas, raw) -> None:
