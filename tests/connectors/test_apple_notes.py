@@ -269,3 +269,20 @@ def test_incremental_sync_falls_back_to_legacy_modification_date(connector) -> N
         "apple_notes:note-001",
         "apple_notes:note-002",
     }
+
+
+def test_notes_tools_execute_against_db(fake_db: Path) -> None:
+    from openjarvis.tools.apple_notes import NotesGetNoteTool, NotesSearchTool
+
+    search_res = NotesSearchTool().execute(query="Shopping", db_path=str(fake_db))
+    assert search_res.success is True
+    assert search_res.metadata["count"] == 1
+    assert "Shopping List" in search_res.content
+
+    get_res = NotesGetNoteTool().execute(note_id="note-001", db_path=str(fake_db))
+    assert get_res.success is True
+    assert get_res.metadata["note_id"] == "note-001"
+    assert "Milk, eggs, bread" in get_res.content
+
+    missing = NotesGetNoteTool().execute(note_id="nope", db_path=str(fake_db))
+    assert missing.success is False
