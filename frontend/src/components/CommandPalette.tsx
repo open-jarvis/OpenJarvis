@@ -80,6 +80,16 @@ const CLOUD_PROVIDERS: CloudProvider[] = [
       { id: 'atlascloud/Qwen/Qwen3-235B-A22B-Instruct-2507', desc: 'Qwen3 235B via Atlas Cloud' },
     ],
   },
+  {
+    name: 'Runcrate',
+    envKey: 'RUNCRATE_API_KEY',
+    models: [
+      { id: 'runcrate/deepseek-ai/DeepSeek-V4.1-Flash', desc: 'DeepSeek V4.1 Flash via Runcrate' },
+      { id: 'runcrate/zai-org/GLM-5.3', desc: 'GLM-5.3 via Runcrate' },
+      { id: 'runcrate/Qwen/Qwen3.8-Flash', desc: 'Qwen3.8 Flash via Runcrate' },
+      { id: 'runcrate/openai/gpt-oss-120b', desc: 'GPT-OSS 120B via Runcrate' },
+    ],
+  },
 ];
 
 type Tab = 'installed' | 'catalogue' | 'cloud';

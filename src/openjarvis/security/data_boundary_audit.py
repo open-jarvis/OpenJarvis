@@ -74,6 +74,7 @@ API_KEY_ENV_VARS = {
     "MINIMAX_API_KEY": ("MiniMax cloud inference", {"minimax"}),
     "OPENAI_API_KEY": ("OpenAI cloud inference", {"openai", "gpt"}),
     "OPENROUTER_API_KEY": ("OpenRouter cloud inference", {"openrouter"}),
+    "RUNCRATE_API_KEY": ("Runcrate cloud inference", {"runcrate"}),
     "OPENWEATHERMAP_API_KEY": (
         "OpenWeatherMap weather lookup",
         {"get_weather", "openweathermap", "weather"},

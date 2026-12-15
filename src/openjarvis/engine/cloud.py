@@ -68,6 +68,16 @@ PRICING: Dict[str, tuple[float, float]] = {
     "atlascloud/zai-org/GLM-4.6": (0.60, 2.20),
     "atlascloud/moonshotai/kimi-k2.5": (0.49, 2.50),
     "atlascloud/minimaxai/minimax-m2.5": (0.295, 1.20),
+    # Runcrate aggregator models (per 1M tokens, from GET
+    # https://api.runcrate.ai/v1/models pricing.prompt / pricing.completion * 1e6).
+    "runcrate/deepseek-ai/DeepSeek-V4.1-Flash": (0.1470, 0.4410),
+    "runcrate/zai-org/GLM-5.3": (0.5906, 2.6250),
+    "runcrate/Qwen/Qwen3.8-Flash": (0.1186, 0.4011),
+    "runcrate/openai/gpt-oss-120b": (0.0389, 0.1785),
+    "runcrate/deepseek-ai/DeepSeek-V4-Flash": (0.0945, 0.1890),
+    "runcrate/Qwen/Qwen3-235B-A22B-Instruct-2507": (0.0945, 0.5775),
+    "runcrate/meta-llama/Llama-3.3-70B-Instruct-Turbo": (0.1050, 0.3360),
+    "runcrate/google/gemma-4-31B-it": (0.2100, 0.4200),
 }
 
 _MINIMAX_M3_LONG_CONTEXT_THRESHOLD = 512_000
@@ -149,6 +159,21 @@ _ATLASCLOUD_POPULAR = [
     "atlascloud/minimaxai/minimax-m2.5",
 ]
 
+# Runcrate models — prefixed with "runcrate/" so they can be identified.
+# Runcrate (https://api.runcrate.ai/v1) is an OpenAI-compatible aggregator
+# whose model IDs are "vendor/model". GET /v1/models lists all routable IDs,
+# and any ID works as "runcrate/<id>".
+_RUNCRATE_POPULAR = [
+    "runcrate/deepseek-ai/DeepSeek-V4.1-Flash",
+    "runcrate/zai-org/GLM-5.3",
+    "runcrate/Qwen/Qwen3.8-Flash",
+    "runcrate/openai/gpt-oss-120b",
+    "runcrate/deepseek-ai/DeepSeek-V4-Flash",
+    "runcrate/Qwen/Qwen3-235B-A22B-Instruct-2507",
+    "runcrate/meta-llama/Llama-3.3-70B-Instruct-Turbo",
+    "runcrate/google/gemma-4-31B-it",
+]
+
 # Codex models — prefixed with "codex/" for ChatGPT Plus/Pro subscribers.
 # Uses the Responses API at chatgpt.com, not the standard OpenAI API.
 _CODEX_MODELS = [
@@ -176,17 +201,23 @@ def _is_atlascloud_model(model: str) -> bool:
     return model.startswith("atlascloud/")
 
 
+def _is_runcrate_model(model: str) -> bool:
+    return model.startswith("runcrate/")
+
+
 def _is_codex_model(model: str) -> bool:
     return model.startswith("codex/")
 
 
 def _is_anthropic_model(model: str) -> bool:
     # Aggregator-prefixed IDs are excluded: "atlascloud/anthropic/claude-*"
-    # contains "claude" but must go to the aggregator, not the Anthropic SDK.
+    # and "runcrate/anthropic/claude-*" contain "claude" but must go to the
+    # aggregator, not the Anthropic SDK.
     return (
         "claude" in model.lower()
         and not _is_openrouter_model(model)
         and not _is_atlascloud_model(model)
+        and not _is_runcrate_model(model)
     )
 
 
@@ -195,6 +226,7 @@ def _is_google_model(model: str) -> bool:
         "gemini" in model.lower()
         and not _is_openrouter_model(model)
         and not _is_atlascloud_model(model)
+        and not _is_runcrate_model(model)
     )
 
 
@@ -422,6 +454,7 @@ class CloudEngine(InferenceEngine):
         self._google_client: Any = None
         self._openrouter_client: Any = None
         self._atlascloud_client: Any = None
+        self._runcrate_client: Any = None
         self._minimax_client: Any = None
         self._deepseek_client: Any = None
         self._codex_client: Any = None
@@ -473,6 +506,17 @@ class CloudEngine(InferenceEngine):
                 self._atlascloud_client = openai.OpenAI(
                     base_url="https://api.atlascloud.ai/v1",
                     api_key=atlascloud_key,
+                )
+            except ImportError:
+                pass
+        runcrate_key = os.environ.get("RUNCRATE_API_KEY")
+        if runcrate_key:
+            try:
+                import openai
+
+                self._runcrate_client = openai.OpenAI(
+                    base_url="https://api.runcrate.ai/v1",
+                    api_key=runcrate_key,
                 )
             except ImportError:
                 pass
@@ -1090,29 +1134,33 @@ class CloudEngine(InferenceEngine):
             ]
         return result
 
-    def _generate_atlascloud(
+    def _generate_aggregator(
         self,
         messages: Sequence[Message],
         *,
+        client: Any,
+        prefix: str,
+        provider_name: str,
+        env_var: str,
         model: str,
         temperature: float,
         max_tokens: int,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        if self._atlascloud_client is None:
+        if client is None:
             raise EngineConnectionError(
-                "Atlas Cloud client not available — set ATLASCLOUD_API_KEY"
+                f"{provider_name} client not available — set {env_var}"
             )
-        # Strip the "atlascloud/" prefix to get the gateway's own model ID.
-        actual_model = model.removeprefix("atlascloud/")
+        # Strip the routing prefix to get the gateway's own model ID.
+        actual_model = model.removeprefix(prefix)
         create_kwargs: Dict[str, Any] = {
             "model": actual_model,
             "messages": messages_to_dicts(messages),
             "max_tokens": max_tokens,
             "temperature": temperature,
         }
-        # Atlas Cloud is OpenAI-compatible: response_format, tools and
-        # tool_choice all pass straight through.
+        # OpenAI-compatible gateways pass response_format, tools, and tool_choice
+        # through unmodified.
         response_format = kwargs.pop("response_format", None)
         if response_format is not None:
             create_kwargs["response_format"] = response_format
@@ -1123,12 +1171,10 @@ class CloudEngine(InferenceEngine):
         if tool_choice is not None:
             create_kwargs["tool_choice"] = tool_choice
         t0 = time.monotonic()
-        resp = _chat_completion_with_temperature_retry(
-            self._atlascloud_client, create_kwargs
-        )
+        resp = _chat_completion_with_temperature_retry(client, create_kwargs)
         elapsed = time.monotonic() - t0
         choice = _first_choice_or_raise(
-            resp, provider="Atlas Cloud", model=actual_model
+            resp, provider=provider_name, model=actual_model
         )
         usage = resp.usage
         prompt_tokens = usage.prompt_tokens if usage else 0
@@ -1142,8 +1188,7 @@ class CloudEngine(InferenceEngine):
             },
             "model": resp.model,
             "finish_reason": choice.finish_reason or "stop",
-            # Cost is keyed on the prefixed ID so PRICING stays unambiguous
-            # between "atlascloud/minimaxai/minimax-m2.5" and MiniMax direct.
+            # Cost is keyed on the prefixed ID so PRICING stays unambiguous.
             "cost_usd": estimate_cost(model, prompt_tokens, completion_tokens),
             "ttft": elapsed,
         }
@@ -1158,6 +1203,48 @@ class CloudEngine(InferenceEngine):
                 for tc in choice.message.tool_calls
             ]
         return result
+
+    def _generate_atlascloud(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        return self._generate_aggregator(
+            messages,
+            client=self._atlascloud_client,
+            prefix="atlascloud/",
+            provider_name="Atlas Cloud",
+            env_var="ATLASCLOUD_API_KEY",
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        )
+
+    def _generate_runcrate(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        return self._generate_aggregator(
+            messages,
+            client=self._runcrate_client,
+            prefix="runcrate/",
+            provider_name="Runcrate",
+            env_var="RUNCRATE_API_KEY",
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        )
 
     def _generate_minimax(
         self,
@@ -1287,6 +1374,8 @@ class CloudEngine(InferenceEngine):
             return self._generate_openrouter(messages, **kw)
         if _is_atlascloud_model(model):
             return self._generate_atlascloud(messages, **kw)
+        if _is_runcrate_model(model):
+            return self._generate_runcrate(messages, **kw)
         if _is_minimax_model(model):
             return self._generate_minimax(messages, **kw)
         if _is_deepseek_model(model):
@@ -1320,6 +1409,9 @@ class CloudEngine(InferenceEngine):
                 yield token
         elif _is_atlascloud_model(model):
             async for token in self._stream_atlascloud(messages, **kw):
+                yield token
+        elif _is_runcrate_model(model):
+            async for token in self._stream_runcrate(messages, **kw):
                 yield token
         elif _is_minimax_model(model):
             async for token in self._stream_minimax(messages, **kw):
@@ -1679,6 +1771,40 @@ class CloudEngine(InferenceEngine):
             if delta and delta.content:
                 yield delta.content
 
+    async def _stream_aggregator(
+        self,
+        messages: Sequence[Message],
+        *,
+        client: Any,
+        prefix: str,
+        provider_name: str,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        if client is None:
+            raise EngineConnectionError(f"{provider_name} client not available")
+        actual_model = model.removeprefix(prefix)
+        create_kwargs: Dict[str, Any] = {
+            "model": actual_model,
+            "messages": messages_to_dicts(messages),
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+        }
+        tools = kwargs.pop("tools", None)
+        if tools:
+            create_kwargs["tools"] = tools
+        tool_choice = kwargs.pop("tool_choice", None)
+        if tool_choice is not None:
+            create_kwargs["tool_choice"] = tool_choice
+        resp = _chat_completion_with_temperature_retry(client, create_kwargs)
+        for chunk in resp:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            if delta and delta.content:
+                yield delta.content
+
     async def _stream_atlascloud(
         self,
         messages: Sequence[Message],
@@ -1688,30 +1814,38 @@ class CloudEngine(InferenceEngine):
         max_tokens: int,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
-        if self._atlascloud_client is None:
-            raise EngineConnectionError("Atlas Cloud client not available")
-        actual_model = model.removeprefix("atlascloud/")
-        create_kwargs: Dict[str, Any] = {
-            "model": actual_model,
-            "messages": messages_to_dicts(messages),
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": True,
-        }
-        # Forward tools / tool_choice (Atlas Cloud is OpenAI-compatible).
-        tools = kwargs.pop("tools", None)
-        if tools:
-            create_kwargs["tools"] = tools
-        tool_choice = kwargs.pop("tool_choice", None)
-        if tool_choice is not None:
-            create_kwargs["tool_choice"] = tool_choice
-        resp = _chat_completion_with_temperature_retry(
-            self._atlascloud_client, create_kwargs
-        )
-        for chunk in resp:
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if delta and delta.content:
-                yield delta.content
+        async for token in self._stream_aggregator(
+            messages,
+            client=self._atlascloud_client,
+            prefix="atlascloud/",
+            provider_name="Atlas Cloud",
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        ):
+            yield token
+
+    async def _stream_runcrate(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        async for token in self._stream_aggregator(
+            messages,
+            client=self._runcrate_client,
+            prefix="runcrate/",
+            provider_name="Runcrate",
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        ):
+            yield token
 
     async def _stream_minimax(
         self,
@@ -1806,12 +1940,15 @@ class CloudEngine(InferenceEngine):
                 "stream": True,
                 **kwargs,
             }
-        elif _is_atlascloud_model(model):
-            client = self._atlascloud_client
+        elif _is_atlascloud_model(model) or _is_runcrate_model(model):
+            is_runcrate = _is_runcrate_model(model)
+            client = self._runcrate_client if is_runcrate else self._atlascloud_client
             if client is None:
-                raise EngineConnectionError("Atlas Cloud client not available")
+                label = "Runcrate" if is_runcrate else "Atlas Cloud"
+                raise EngineConnectionError(f"{label} client not available")
+            prefix = "runcrate/" if is_runcrate else "atlascloud/"
             create_kwargs = {
-                "model": model.removeprefix("atlascloud/"),
+                "model": model.removeprefix(prefix),
                 "messages": messages_to_dicts(messages),
                 "max_tokens": max_tokens,
                 "temperature": temperature,
@@ -2012,6 +2149,8 @@ class CloudEngine(InferenceEngine):
             models.extend(_OPENROUTER_POPULAR)
         if self._atlascloud_client is not None:
             models.extend(_ATLASCLOUD_POPULAR)
+        if self._runcrate_client is not None:
+            models.extend(_RUNCRATE_POPULAR)
         if self._minimax_client is not None:
             models.extend(_MINIMAX_MODELS)
         if self._deepseek_client is not None:
@@ -2039,6 +2178,8 @@ class CloudEngine(InferenceEngine):
             return self._openrouter_client
         if _is_atlascloud_model(model):
             return self._atlascloud_client
+        if _is_runcrate_model(model):
+            return self._runcrate_client
         if _is_minimax_model(model):
             return self._minimax_client
         if _is_deepseek_model(model):
@@ -2071,6 +2212,7 @@ class CloudEngine(InferenceEngine):
             or self._google_client is not None
             or self._openrouter_client is not None
             or self._atlascloud_client is not None
+            or self._runcrate_client is not None
             or self._minimax_client is not None
             or self._deepseek_client is not None
             or self._codex_client is not None
@@ -2095,6 +2237,10 @@ class CloudEngine(InferenceEngine):
             if hasattr(self._atlascloud_client, "close"):
                 self._atlascloud_client.close()
             self._atlascloud_client = None
+        if self._runcrate_client is not None:
+            if hasattr(self._runcrate_client, "close"):
+                self._runcrate_client.close()
+            self._runcrate_client = None
         if self._minimax_client is not None:
             if hasattr(self._minimax_client, "close"):
                 self._minimax_client.close()
