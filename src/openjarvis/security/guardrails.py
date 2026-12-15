@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -20,6 +21,22 @@ from openjarvis.security.types import RedactionMode, ScanResult
 
 class SecurityBlockError(Exception):
     """Raised when mode is BLOCK and security findings are detected."""
+
+
+# A scanner match can span a sentence/newline cut.  Keywords mirror the
+# password_assignment and generic_api_key patterns in security/scanner.py.
+_OPEN_ASSIGNMENT = re.compile(
+    r"""(?:password|passwd|pwd|api_key|secret_key|auth_token)\s*[=:]\s*"""
+    r"""(?:(['"])(?:(?!\1).)*\Z|\Z)""",
+    re.DOTALL,
+)
+# Digit or ")" then a newline: a card or phone number may continue next line.
+_NUMBER_THEN_NEWLINE = re.compile(r"[\d)][^\S\n]*\n\s*\Z")
+
+
+def _may_continue_match(text: str) -> bool:
+    """True if *text* could be the first half of a scanner match."""
+    return bool(_OPEN_ASSIGNMENT.search(text) or _NUMBER_THEN_NEWLINE.search(text))
 
 
 class GuardrailsEngine(InferenceEngine):
@@ -251,11 +268,22 @@ class GuardrailsEngine(InferenceEngine):
     ) -> Dict[str, Any]:
         """Run the inner call, scanning each streamed sentence before it leaves."""
 
-        def emit(piece: str) -> None:
-            result = self._scan_text(piece)
+        held = ""
+
+        def release(text: str) -> None:
+            result = self._scan_text(text)
             if not result.clean:
-                piece = self._handle_findings(piece, result, "output")
-            outer_sink(piece)
+                text = self._handle_findings(text, result, "output")
+            outer_sink(text)
+
+        def emit(piece: str) -> None:
+            nonlocal held
+            text = held + piece
+            if _may_continue_match(text):
+                held = text  # wait: a match may straddle this cut
+                return
+            held = ""
+            release(text)
 
         chunker = SentenceChunker(emit)
         with engine_text_sink(chunker.feed):
@@ -263,6 +291,9 @@ class GuardrailsEngine(InferenceEngine):
         # Flush only on success: if the inner call raised, the reply is
         # abandoned and a partial sentence must not be spoken or shown.
         chunker.flush()
+        if held:
+            text, held = held, ""
+            release(text)
         return response
 
     async def stream(

@@ -107,3 +107,51 @@ def test_inner_error_does_not_flush_partial_sentence() -> None:
         with pytest.raises(RuntimeError):
             ge.generate([], model="m")
     assert "partial tail" not in "".join(out)
+
+
+# -- secrets split across a sentence/newline cut ------------------------------
+
+from openjarvis.security.scanner import PIIScanner, SecretScanner  # noqa: E402
+
+
+def _user_engine(deltas):
+    return GuardrailsEngine(
+        _FakeInner(deltas),
+        mode=RedactionMode.REDACT,
+        scanners=[SecretScanner(), PIIScanner(allow=["email"])],
+    )
+
+
+@pytest.mark.parametrize(
+    "deltas,raw",
+    [
+        (['Set password = "Summer2024! go team" ok. Next.'], "Summer2024"),
+        (['Set password = "Summer2024! ', 'go team" ok. Next.'], "go team"),
+        (['The api_key: "abcd. ', 'efgh1234" is set. Next.'], "efgh1234"),
+        (["Card 4111\n", "1111 1111 1111 ok. Next."], "1111 1111"),
+        (["Call (555)\n", "123-4567 now. Next."], "123-4567"),
+    ],
+)
+def test_secret_split_at_chunk_cut_is_redacted(deltas, raw) -> None:
+    resp, text, _ = _run(_user_engine(deltas))
+    assert raw not in text
+    assert "[REDACTED:" in text
+    assert text == resp["content"]
+
+
+def test_normal_reply_streams_first_sentence_before_second() -> None:
+    seen = []
+
+    class Inner(_FakeInner):
+        def generate(self, messages, *, model, **kwargs):
+            sink = current_engine_sink()
+            sink("The weather is sunny today. ")
+            seen.append(list(out))
+            sink("Bring a hat.")
+            return {"content": "The weather is sunny today. Bring a hat."}
+
+    out: list[str] = []
+    ge = GuardrailsEngine(Inner([]), mode=RedactionMode.REDACT)
+    with engine_text_sink(out.append):
+        ge.generate([], model="m")
+    assert seen[0] == ["The weather is sunny today. "]
