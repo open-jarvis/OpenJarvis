@@ -370,3 +370,49 @@ def test_oauth_callback_rejects_missing_access_token_without_false_success(
     from openjarvis.connectors.spotify import SpotifyConnector
 
     assert SpotifyConnector().is_connected() is False
+
+
+# ---------------------------------------------------------------------------
+# Spotify setup hint must name the redirect URI the web flow actually sends.
+# It used to say "http://127.0.0.1:8888/callback" (the CLI flow's address), so
+# Spotify rejected every web-UI login with "Invalid redirect URI".
+# ---------------------------------------------------------------------------
+
+
+def _sent_redirect_uri(client: TestClient, base: str) -> str:
+    from urllib.parse import parse_qs, urlparse
+
+    resp = client.get(
+        f"{base}/v1/connectors/spotify/oauth/start", follow_redirects=False
+    )
+    assert resp.status_code in (302, 307), resp.text
+    return parse_qs(urlparse(resp.headers["location"]).query)["redirect_uri"][0]
+
+
+def test_spotify_setup_hint_names_the_redirect_uri_oauth_start_sends(
+    client: TestClient,
+) -> None:
+    base = "http://127.0.0.1:8000"
+    setup = client.get(f"{base}/v1/connectors/spotify").json()["oauth_setup"]
+    expected = f"{base}/v1/connectors/spotify/oauth/callback"
+    assert setup["redirect_uri"] == expected
+    assert expected in setup["setup_hint"]
+    assert "8888" not in setup["setup_hint"]
+
+    client.post(f"{base}/v1/connectors/spotify/connect", json={"code": "id:secret"})
+    assert _sent_redirect_uri(client, base) == expected
+
+
+def test_spotify_setup_hint_warns_when_opened_on_localhost(
+    client: TestClient,
+) -> None:
+    # Spotify refuses "localhost" redirect URIs; only loopback IPs are allowed.
+    setup = client.get("http://localhost:8000/v1/connectors/spotify").json()[
+        "oauth_setup"
+    ]
+    assert (
+        "http://127.0.0.1:8000/v1/connectors/spotify/oauth/callback"
+        in setup["setup_hint"]
+    )
+    assert "http://127.0.0.1:8000" in setup["setup_hint"]
+    assert "localhost" in setup["setup_hint"]

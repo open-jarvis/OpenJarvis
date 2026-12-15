@@ -112,6 +112,40 @@ except ImportError:
     ConnectRequest = None  # type: ignore[assignment,misc]
 
 
+def _oauth_callback_url(request: Request, connector_id: str) -> str:
+    """The redirect URI the in-process OAuth flow sends to the provider."""
+    base_url = str(request.base_url).rstrip("/")
+    return f"{base_url}/v1/connectors/{connector_id}/oauth/callback"
+
+
+def _registered_redirect_uri(provider: Any, request: Request, connector_id: str) -> str:
+    """The redirect URI to register with *provider* for the web flow."""
+    uri = _oauth_callback_url(request, connector_id)
+    if provider.loopback_ip_only and request.url.hostname == "localhost":
+        uri = uri.replace("://localhost", "://127.0.0.1", 1)
+    return uri
+
+
+def _web_setup_hint(provider: Any, request: Request, connector_id: str) -> str:
+    """Setup hint naming the redirect URI the web flow will really send.
+
+    For providers that refuse "localhost" redirects, a page opened on
+    localhost is told to reopen Jarvis on 127.0.0.1, which is what makes
+    /oauth/start send the address the hint asks the user to register.
+    """
+    if not provider.web_setup_hint:
+        return provider.setup_hint
+    redirect_uri = _registered_redirect_uri(provider, request, connector_id)
+    hint = provider.web_setup_hint.format(redirect_uri=redirect_uri)
+    if provider.loopback_ip_only and request.url.hostname == "localhost":
+        jarvis_url = redirect_uri.split("/v1/", 1)[0]
+        hint = (
+            f"{provider.display_name} does not accept localhost: open Jarvis "
+            f"at {jarvis_url} instead. Then: {hint}"
+        )
+    return hint
+
+
 def stop_auto_sync() -> None:
     """Stop the background re-sync loop started by ``create_connectors_router``."""
     global _auto_sync_stop
@@ -519,7 +553,7 @@ def create_connectors_router(
         return {"connectors": results}
 
     @router.get("/{connector_id}")
-    async def connector_detail(connector_id: str):
+    async def connector_detail(connector_id: str, request: Request):
         """Return detail for a single connector."""
         _ensure_connectors_registered()
         if not ConnectorRegistry.contains(connector_id):
@@ -558,7 +592,10 @@ def create_connectors_router(
                 oauth_setup = {
                     "provider": provider.name,
                     "setup_url": provider.setup_url,
-                    "setup_hint": provider.setup_hint,
+                    "setup_hint": _web_setup_hint(provider, request, connector_id),
+                    "redirect_uri": _registered_redirect_uri(
+                        provider, request, connector_id
+                    ),
                     "has_credentials": has_creds,
                 }
         except Exception:
@@ -844,8 +881,7 @@ def create_connectors_router(
 
         client_id, _ = creds
         # Build callback URL pointing to our own server
-        base_url = str(request.base_url).rstrip("/")
-        callback_url = f"{base_url}/v1/connectors/{connector_id}/oauth/callback"
+        callback_url = _oauth_callback_url(request, connector_id)
 
         params = {
             "client_id": client_id,
@@ -909,8 +945,7 @@ def create_connectors_router(
             raise HTTPException(400, "No client credentials configured")
 
         client_id, client_secret = creds
-        base_url = str(request.base_url).rstrip("/")
-        redirect_uri = f"{base_url}/v1/connectors/{connector_id}/oauth/callback"
+        redirect_uri = _oauth_callback_url(request, connector_id)
 
         try:
             tokens = _exchange_token(

@@ -50,6 +50,13 @@ class OAuthProvider:
     connector_ids: Tuple[str, ...] = ()
     # Filenames in ~/.openjarvis/connectors/ to save tokens to
     credential_files: Tuple[str, ...] = ()
+    # Hint for the web UI's in-process flow, whose redirect URI is the
+    # server's own /oauth/callback rather than the CLI's callback port.
+    # ``{redirect_uri}`` is filled in by the server. Empty: use setup_hint.
+    web_setup_hint: str = ""
+    # The provider refuses "localhost" redirect URIs and only accepts a
+    # loopback IP such as 127.0.0.1 (Spotify, since 2025).
+    loopback_ip_only: bool = False
 
 
 # Combined scopes for all Google connectors so a single OAuth consent
@@ -113,6 +120,8 @@ OAUTH_PROVIDERS: Dict[str, OAuthProvider] = {
         scopes=["user-read-recently-played"],
         setup_url="https://developer.spotify.com/dashboard",
         setup_hint=("Create an app, add redirect URI: http://127.0.0.1:8888/callback"),
+        web_setup_hint="Create an app, add redirect URI: {redirect_uri}",
+        loopback_ip_only=True,
         callback_port=8888,
         token_auth="basic",
         connector_ids=("spotify",),
