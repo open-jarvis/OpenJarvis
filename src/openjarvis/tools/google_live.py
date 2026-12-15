@@ -13,6 +13,7 @@ and events is done by the ``delete`` tool (``delete_tool.py``).
 from __future__ import annotations
 
 import base64
+import dataclasses
 import re
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List
@@ -37,6 +38,12 @@ def _spec(connector_cls: Callable[[], Any], name: str) -> ToolSpec:
         if spec.name == name:
             return spec
     raise LookupError(f"connector declares no tool named {name!r}")
+
+
+def _with_timeout(spec: ToolSpec, seconds: float | None) -> ToolSpec:
+    if seconds is None:
+        return spec
+    return dataclasses.replace(spec, timeout_seconds=seconds)
 
 
 def _google_error(tool: str, exc: Exception) -> ToolResult:
@@ -68,12 +75,15 @@ def _clamp(value: Any, default: int, low: int, high: int) -> int:
 
 class _CalendarTool(BaseTool):
     _spec_name = ""
+    _timeout: float | None = None  # read tools set 10.0
 
     @property
     def spec(self) -> ToolSpec:
         from openjarvis.connectors.gcalendar import GCalendarConnector
 
-        return _spec(GCalendarConnector, self._spec_name)
+        return _with_timeout(
+            _spec(GCalendarConnector, self._spec_name), self._timeout
+        )
 
     def _connector(self) -> Any:
         from openjarvis.connectors.gcalendar import GCalendarConnector
@@ -207,6 +217,7 @@ class CalendarEventsTodayTool(_CalendarTool):
 
     tool_id = "calendar_get_events_today"
     _spec_name = "calendar_get_events_today"
+    _timeout = 10.0
 
     def _run(
         self, connector: Any, calendar_id: str, params: Dict[str, Any]
@@ -231,6 +242,7 @@ class CalendarSearchEventsTool(_CalendarTool):
 
     tool_id = "calendar_search_events"
     _spec_name = "calendar_search_events"
+    _timeout = 10.0
 
     def _run(
         self, connector: Any, calendar_id: str, params: Dict[str, Any]
@@ -286,6 +298,7 @@ class CalendarListEventsTool(_CalendarTool):
 
     tool_id = "calendar_list_events"
     _spec_name = "calendar_list_events"
+    _timeout = 10.0
 
     def _run(
         self, connector: Any, calendar_id: str, params: Dict[str, Any]
@@ -335,6 +348,7 @@ class CalendarNextMeetingTool(_CalendarTool):
 
     tool_id = "calendar_next_meeting"
     _spec_name = "calendar_next_meeting"
+    _timeout = 10.0
 
     def _run(
         self, connector: Any, calendar_id: str, params: Dict[str, Any]
@@ -592,12 +606,13 @@ class CalendarUpdateEventTool(_CalendarChangeTool):
 
 class _GmailTool(BaseTool):
     _spec_name = ""
+    _timeout: float | None = 10.0
 
     @property
     def spec(self) -> ToolSpec:
         from openjarvis.connectors.gmail import GmailConnector
 
-        return _spec(GmailConnector, self._spec_name)
+        return _with_timeout(_spec(GmailConnector, self._spec_name), self._timeout)
 
     def execute(self, **params: Any) -> ToolResult:
         from openjarvis.connectors.gmail import GmailConnector
@@ -609,8 +624,11 @@ class _GmailTool(BaseTool):
                 content="Gmail is not connected. Run: jarvis connect gmail",
                 success=False,
             )
+        from openjarvis.connectors.gmail import gmail_retry_budget
+
         try:
-            return self._run(connector._credentials_path, params)
+            with gmail_retry_budget(3.0):
+                return self._run(connector._credentials_path, params)
         except Exception as exc:  # noqa: BLE001
             return _google_error(self.tool_id, exc)
 

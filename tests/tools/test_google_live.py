@@ -557,3 +557,25 @@ def test_list_events_says_which_days_it_covered(fake_google):
     assert content.startswith(
         "Covering Sunday 20 December 2026 to Thursday 24 December 2026."
     )
+
+
+@pytest.mark.parametrize(
+    "tool",
+    [
+        CalendarEventsTodayTool,
+        CalendarListEventsTool,
+        CalendarSearchEventsTool,
+        CalendarNextMeetingTool,
+        GmailSearchTool,
+        GmailListUnreadTool,
+        GmailGetThreadTool,
+    ],
+)
+def test_read_tools_time_out_after_ten_seconds(tool):
+    assert tool().spec.timeout_seconds == 10.0
+
+
+def test_write_tools_keep_default_timeout():
+    from openjarvis.tools.google_live import CalendarCreateEventTool
+
+    assert CalendarCreateEventTool().spec.timeout_seconds == 30.0

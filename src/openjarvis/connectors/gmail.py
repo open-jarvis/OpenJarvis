@@ -8,6 +8,8 @@ to make them trivially mockable in tests.
 from __future__ import annotations
 
 import base64
+import contextlib
+import contextvars
 import email.utils
 import logging
 import random
@@ -76,8 +78,25 @@ def _is_rate_limited(response: httpx.Response) -> bool:
     )
 
 
-def _gmail_get(url: str, token: str, params: Dict[str, str]) -> httpx.Response:
+_retry_budget: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "gmail_retry_budget", default=None
+)
+
+
+@contextlib.contextmanager
+def gmail_retry_budget(seconds: float) -> Iterator[None]:
+    """Cap the total rate-limit backoff of ``_gmail_get`` inside the block."""
+    token = _retry_budget.set(float(seconds))
+    try:
+        yield
+    finally:
+        _retry_budget.reset(token)
+
+
+def _gmail_get(url: str, token: str, params: Dict[str, Any]) -> httpx.Response:
     """Retry idempotent Gmail reads with a bounded exponential quota backoff."""
+    budget = _retry_budget.get()
+    slept = 0.0
     for attempt in range(6):
         response = httpx.get(
             url,
@@ -87,15 +106,17 @@ def _gmail_get(url: str, token: str, params: Dict[str, str]) -> httpx.Response:
         )
         if not _is_rate_limited(response):
             return response
-        if attempt == 5:
+        delay = min(60.0, 2.0 ** (attempt + 1) + random.random())
+        if attempt == 5 or (budget is not None and slept + delay > budget):
             raise httpx.HTTPStatusError(
-                f"Gmail rate limited after 6 attempts (HTTP {response.status_code})",
+                f"Gmail rate limited after {attempt + 1} attempts "
+                f"(HTTP {response.status_code})",
                 request=response.request,
                 response=response,
             )
-        delay = min(60.0, 2.0 ** (attempt + 1) + random.random())
         logger.info("Gmail rate limited; retrying in %.1fs", delay)
         time.sleep(delay)
+        slept += delay
     raise AssertionError("unreachable retry loop")
 
 
@@ -200,6 +221,24 @@ def _gmail_api_get_message(token: str, msg_id: str) -> Dict[str, Any]:
         Raw API response for the message resource.
     """
     resp = _gmail_get(f"{_GMAIL_API_BASE}/messages/{msg_id}", token, {"format": "full"})
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gmail_api_get_message_metadata(token: str, msg_id: str) -> Dict[str, Any]:
+    """Fetch a message in ``metadata`` format (From, Subject, Date headers only)."""
+    resp = _gmail_get(
+        f"{_GMAIL_API_BASE}/messages/{msg_id}",
+        token,
+        {"format": "metadata", "metadataHeaders": ["From", "Subject", "Date"]},
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _gmail_api_label(token: str, label_id: str) -> Dict[str, Any]:
+    """Fetch a label resource (includes ``messagesUnread``)."""
+    resp = _gmail_get(f"{_GMAIL_API_BASE}/labels/{label_id}", token, {})
     resp.raise_for_status()
     return resp.json()
 
