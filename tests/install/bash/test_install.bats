@@ -366,3 +366,27 @@ IDEOF
     # (the upper bound of >=3.11,<3.14 is 3.14, so the highest usable is 3.13).
     grep -q '^venv --python 3.13' "$UV_STUB_LOG"
 }
+
+@test "install_uv uses pinned versioned URL and clone_repo defaults to latest release tag (#1376)" {
+    cat > "$PER_TEST_STUBS/git" <<EOF
+#!/usr/bin/env bash
+echo "\$@" >> "\${GIT_STUB_LOG:-/dev/null}"
+if [[ "\$1" == "ls-remote" ]]; then
+    printf "aaa\trefs/tags/v1.0.3\nbbb\trefs/tags/v1.0.10\nccc\trefs/tags/v1.0.11.dev1\n"
+    exit 0
+fi
+exec "$STUBS_DIR/git" "\$@"
+EOF
+    chmod +x "$PER_TEST_STUBS/git"
+
+    run bash "$SCRIPT" --no-bg-orchestrator --minimal
+    [ "$status" -eq 0 ]
+    grep -q 'https://astral.sh/uv/0\.13\.15/install\.sh' "$CURL_STUB_LOG"
+    grep -q 'clone --filter=blob:none --branch v1\.0\.10 ' "$GIT_STUB_LOG"
+}
+
+@test "--main flag opts into main branch instead of latest release tag (#1376)" {
+    run bash "$SCRIPT" --no-bg-orchestrator --minimal --main
+    [ "$status" -eq 0 ]
+    grep -q 'clone --filter=blob:none --branch main ' "$GIT_STUB_LOG"
+}
