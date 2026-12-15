@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from openjarvis.security.taint import auto_detect_taint
 from openjarvis.snapshot.model import (
     CalendarData,
@@ -78,8 +80,8 @@ def test_ok_snapshot_lists_events_and_mail():
     assert "- Tuesday 15 December 2026, 14:00–15:00: Dentist (Main St 4)" in text
     assert "- Saturday 19 December 2026 (all day): Anna's birthday" in text
     assert "Unread inbox: 38 unread, newest 1 shown." in text
-    assert "- today 10:31, Anna Smith: Re: Saturday plans" in text
-    assert "Start your first reply" not in text
+    assert "- today 10:31, Anna Smith — Re: Saturday plans" in text
+    assert "Start your next reply" not in text
     assert "never retry silently" in text
 
 
@@ -123,7 +125,7 @@ def test_failed_source_with_recent_data_is_marked_and_announced():
     assert "Dentist" in text
     assert "(from 10:20; refresh failing since 10:40)" in text
     assert (
-        "Start your first reply in this conversation with one short sentence "
+        "Start your next reply with one short sentence "
         "telling the user: I couldn't reach Google Calendar at 10:40 (timed out). "
         "Do not repeat it in later replies."
     ) in text
@@ -164,7 +166,7 @@ def test_loading_is_not_announced():
     text = render_snapshot(Snapshot(SourceState(), SourceState()), NOW, stale_minutes=3)
     assert "Calendar: still loading; use the calendar tools." in text
     assert "Inbox: still loading; use the Gmail tools." in text
-    assert "Start your first reply" not in text
+    assert "Start your next reply" not in text
 
 
 def test_rendered_snapshot_never_taints():
@@ -217,3 +219,54 @@ def test_stale_data_kept_at_exactly_the_stale_window():
 
     assert "Dentist" in render(3)
     assert "Dentist" not in render(3.01)
+
+
+@pytest.mark.parametrize(
+    "sender,subject",
+    [
+        ("SurveyMonkey", "Reminder: your survey closes"),
+        ("Victoria's Secret", "Exclusive offer inside"),
+        ("Mikey", "Tomorrow's plans"),
+        ("USA Hockey", "Registration opens today"),
+    ],
+)
+def test_sender_and_subject_never_combine_into_a_secret(sender, subject):
+    text = render_snapshot(
+        Snapshot(_cal([]), _mail([EmailHeader(NOW, sender, subject)])),
+        NOW,
+        stale_minutes=3,
+    )
+    assert not auto_detect_taint(text).labels
+    assert f"{sender} — {subject}" in text
+
+
+def test_random_sender_subject_pairs_never_taint():
+    import random
+
+    words = [
+        "key", "Key", "secret", "Secret", "token", "password", "bearer",
+        "Survey", "Monkey", "Mikey", "Hockey", "plans:", "=", ":", "a1b2c3d4e5",
+        "opens", "today", "12345678", "x@y.com", "Reminder:", "'s", "-",
+    ]  # fmt: skip
+    rng = random.Random(7)
+    for _ in range(1500):
+        sender = "".join(rng.choice(words) + rng.choice(["", " "]) for _ in range(3))
+        subject = "".join(rng.choice(words) + rng.choice(["", " "]) for _ in range(4))
+        text = render_snapshot(
+            Snapshot(_cal([]), _mail([EmailHeader(NOW, sender, subject)])),
+            NOW,
+            stale_minutes=3,
+        )
+        assert not auto_detect_taint(text).labels, (sender, subject)
+
+
+def test_final_mask_leaves_fixed_text_alone():
+    from openjarvis.snapshot.clean import mask_text
+
+    cal = _cal([DENTIST])
+    cal.status = "failed"
+    cal.error = "timed out"
+    cal.last_success = NOW.replace(minute=20)
+    cal.failing_since = NOW.replace(minute=40)
+    text = render_snapshot(Snapshot(cal, _mail([_header()])), NOW, stale_minutes=3)
+    assert mask_text(text) == text

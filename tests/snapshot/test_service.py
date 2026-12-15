@@ -222,6 +222,7 @@ def test_request_refresh_without_service_is_noop():
 def test_refresh_soon_during_loop_swap_is_not_lost():
     s = make()
     holder = {}
+    injected = threading.Event()
 
     class RacyEvent(threading.Event):
         calls = 0
@@ -230,11 +231,13 @@ def test_refresh_soon_during_loop_swap_is_not_lost():
             RacyEvent.calls += 1
             if RacyEvent.calls == 2:  # a request lands as the loop starts a pass
                 holder["f"] = s.refresh_soon()
+                injected.set()
             super().clear()
 
     s._wake = RacyEvent()
     s.start()
     s.refresh_soon().result(timeout=2)
+    assert injected.wait(timeout=2)
     holder["f"].result(timeout=2)
     s.stop()
 

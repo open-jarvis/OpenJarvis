@@ -515,9 +515,17 @@ def serve(
 
                 warm_up_in_background(agent)
                 if getattr(agent, "_prompt_builder", None) is not None:
-                    from openjarvis.snapshot.service import start_snapshot_service
+                    try:
+                        from openjarvis.snapshot.service import (
+                            start_snapshot_service,
+                        )
 
-                    start_snapshot_service(config)
+                        start_snapshot_service(config)
+                    except Exception as snap_exc:
+                        logging.getLogger("openjarvis.snapshot").warning(
+                            "snapshot service failed to start: %s",
+                            type(snap_exc).__name__,
+                        )
         except Exception as exc:
             import traceback
 

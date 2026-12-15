@@ -34,6 +34,11 @@ def _mask(text: str) -> str:
             return text
 
 
+def mask_text(text: str) -> str:
+    """Mask emails, PII-like numbers and secrets, without shortening the text."""
+    return _mask(text)
+
+
 def clean_text(text: str, limit: int = 100) -> str:
     """Mask emails, PII-like numbers and secrets; cut to ``limit`` characters."""
     text = _mask(" ".join(text.split()))

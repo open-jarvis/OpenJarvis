@@ -137,3 +137,20 @@ def test_conversation_turn_survives_failing_render(caplog):
     assert "ValueError" in caplog.text
     assert "secret subject line" not in caplog.text
     assert p._last_turn_end is not None
+
+
+def test_conversation_turn_uses_the_services_timezone(monkeypatch):
+    class FakeService:
+        timezone = "Pacific/Kiritimati"  # UTC+14, never the host's zone
+
+        def render(self, now=None):
+            return "x"
+
+    monkeypatch.setattr(
+        "openjarvis.snapshot.service.get_snapshot_service", lambda: FakeService()
+    )
+    p = ConversationPin()
+    with conversation_turn(p):
+        pass
+    assert p._pinned_at.utcoffset() == timedelta(hours=14)
+    assert p._last_turn_end.utcoffset() == timedelta(hours=14)

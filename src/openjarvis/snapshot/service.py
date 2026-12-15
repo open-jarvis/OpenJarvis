@@ -190,6 +190,11 @@ class SnapshotService:
 
     # -- reading ----------------------------------------------------------------
 
+    @property
+    def timezone(self) -> str:
+        """The configured time zone name ("" means the host's zone)."""
+        return self._timezone
+
     def snapshot(self) -> Snapshot:
         with self._lock:
             return copy.deepcopy(self._state)

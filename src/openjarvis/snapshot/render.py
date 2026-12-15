@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 from typing import List
 
-from openjarvis.snapshot.clean import clean_text
+from openjarvis.snapshot.clean import clean_text, mask_text
 from openjarvis.snapshot.model import Snapshot, SourceState
 from openjarvis.tools.google_live import _long_date, _spoken_when
 
@@ -136,7 +136,7 @@ def _inbox_lines(state: SourceState, now: datetime, stale: float) -> List[str]:
         )
         head = f"Unread inbox: {count}"
         body = [
-            f"- {_mail_time(m.received, now)}, {clean_text(m.sender)}: "
+            f"- {_mail_time(m.received, now)}, {clean_text(m.sender)} — "
             f"{clean_text(m.subject)}"
             for m in data.newest
         ]
@@ -166,9 +166,11 @@ def render_snapshot(snap: Snapshot, now: datetime, *, stale_minutes: float) -> s
     ]
     if problems:
         parts.append(
-            "Start your first reply in this conversation with one short sentence "
+            "Start your next reply with one short sentence "
             f"telling the user: {'; '.join(problems)}. "
             "Do not repeat it in later replies."
         )
     parts.append(_CLOSING)
-    return "\n\n".join(parts)
+    # Fields are cleaned one by one, but joining them can create a new match
+    # (e.g. "...Key" + ": " + "Reminder..."); one last pass guarantees none.
+    return mask_text("\n\n".join(parts))

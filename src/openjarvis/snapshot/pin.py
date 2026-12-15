@@ -105,6 +105,13 @@ class WebPinStore:
             return pin
 
 
+def _now(configured: str) -> datetime:
+    """Now in the zone the snapshot is rendered in (request, configured, host)."""
+    from openjarvis.prompt.time_context import resolve_timezone
+
+    return datetime.now(resolve_timezone(configured)[1])
+
+
 @contextmanager
 def conversation_turn(
     pin: Optional[ConversationPin],
@@ -114,6 +121,7 @@ def conversation_turn(
     if pin is None:
         yield
         return
+    configured = ""
     if render is None:
         from openjarvis.snapshot.service import get_snapshot_service
 
@@ -122,8 +130,9 @@ def conversation_turn(
             yield
             return
         render = service.render
+        configured = getattr(service, "timezone", "") or ""
     try:
-        text: Optional[str] = pin.text_for_turn(render, datetime.now().astimezone())
+        text: Optional[str] = pin.text_for_turn(render, _now(configured))
     except Exception as exc:
         logger.warning("snapshot render failed: %s", type(exc).__name__)
         text = None
@@ -134,4 +143,4 @@ def conversation_turn(
             with use_snapshot(text):
                 yield
     finally:
-        pin.turn_finished(datetime.now().astimezone())
+        pin.turn_finished(_now(configured))

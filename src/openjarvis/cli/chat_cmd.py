@@ -397,9 +397,17 @@ def chat(
                     from openjarvis.agents.warmup import warm_up_in_background
 
                     warm_up_in_background(agent)
-                    from openjarvis.snapshot.service import start_snapshot_service
+                    try:
+                        from openjarvis.snapshot.service import (
+                            start_snapshot_service,
+                        )
 
-                    start_snapshot_service(config)
+                        start_snapshot_service(config)
+                    except Exception as snap_exc:
+                        logging.getLogger("openjarvis.snapshot").warning(
+                            "snapshot service failed to start: %s",
+                            type(snap_exc).__name__,
+                        )
         except Exception as exc:
             console.print(
                 f"[yellow]Agent '{_safe_rich_label(agent_key)}' failed: "
