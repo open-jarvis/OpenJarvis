@@ -27,6 +27,28 @@ from openjarvis.intelligence.model_catalog import resolve_model_id_for_engine
 logger = logging.getLogger(__name__)
 
 
+def _visible_content(choice: Dict[str, Any]) -> str:
+    """The reply's answer text.
+
+    After a tool result, Qwen3.5's chat template opens a ``<think>`` block and
+    the model sometimes writes its final answer straight into it, never
+    closing it. llama-server then returns the whole answer as
+    ``reasoning_content`` with an empty ``content``, and the user got a blank
+    reply. A reply that finished normally (``stop``) with no content and no
+    tool call is that case: its reasoning text is the answer. A reply cut off
+    by the token cap (``length``) is an unfinished thought and stays empty.
+    """
+    message = choice.get("message") or {}
+    content = message.get("content") or ""
+    if content.strip() or message.get("tool_calls"):
+        return content
+    reasoning = message.get("reasoning_content") or ""
+    if reasoning.strip() and choice.get("finish_reason", "stop") == "stop":
+        logger.info("Answer came back inside an unclosed thinking block; using it")
+        return reasoning.strip()
+    return content
+
+
 class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
     """Base for engines that serve the OpenAI ``/v1/chat/completions`` API."""
 
@@ -148,7 +170,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         prompt_tokens = max(reported_prompt, estimated_prompt)
         completion_tokens = usage.get("completion_tokens", 0)
         result: Dict[str, Any] = {
-            "content": choice["message"].get("content") or "",
+            "content": _visible_content(choice),
             "usage": {
                 "prompt_tokens": prompt_tokens,
                 "prompt_tokens_evaluated": reported_prompt or prompt_tokens,
