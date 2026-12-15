@@ -18,6 +18,7 @@ from openjarvis.core.config import load_config
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
+from openjarvis.engine.streaming import current_reply, engine_text_sink
 
 logger = logging.getLogger(__name__)
 
@@ -314,13 +315,25 @@ class BaseAgent(ABC):
         # Callers may raise the budget for one request (see
         # ``_generate_with_room``); otherwise the agent's own cap applies.
         max_tokens = gen_kwargs.pop("max_tokens", self._max_tokens)
-        result = self._engine.generate(
-            messages,
-            model=self._model,
-            temperature=self._temperature,
-            max_tokens=max_tokens,
-            **gen_kwargs,
-        )
+        reply = current_reply()
+        if reply is None:
+            result = self._engine.generate(
+                messages,
+                model=self._model,
+                temperature=self._temperature,
+                max_tokens=max_tokens,
+                **gen_kwargs,
+            )
+        else:
+            reply.new_response()
+            with engine_text_sink(reply.feed):
+                result = self._engine.generate(
+                    messages,
+                    model=self._model,
+                    temperature=self._temperature,
+                    max_tokens=max_tokens,
+                    **gen_kwargs,
+                )
 
         if self._bus and not getattr(self._engine, "_publishes_events", False):
             usage = result.get("usage", {})

@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import ToolCall, ToolResult
+from openjarvis.engine.streaming import muted_reply
 from openjarvis.tools.user_approval import ApprovalRequest, UserConfirmation
 
 logger = logging.getLogger(__name__)
@@ -310,7 +311,15 @@ class ToolExecutor:
         return request.run
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
-        """Parse arguments, dispatch to tool, measure latency, emit events."""
+        """Parse arguments, dispatch to tool, measure latency, emit events.
+
+        Runs with the reply stream muted: model calls made inside a tool
+        (or a nested agent) must not leak into the user's reply.
+        """
+        with muted_reply():
+            return self._execute(tool_call)
+
+    def _execute(self, tool_call: ToolCall) -> ToolResult:
         tool = self._tools.get(tool_call.name)
         if tool is None:
             return ToolResult(
