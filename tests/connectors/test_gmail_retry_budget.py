@@ -28,8 +28,18 @@ def test_budget_stops_backoff(rate_limited):
     with gmail_retry_budget(3.0):
         with pytest.raises(httpx.HTTPStatusError):
             _gmail_get("https://x", "t", {})
+    # first backoff (2-3 s) fits; the next (4+ s) does not
+    assert len(slept) == 1 and 2.0 <= slept[0] < 3.0
+    assert len(calls) == 2
+
+
+def test_budget_is_shared_across_calls(rate_limited):
+    calls, slept = rate_limited
+    with gmail_retry_budget(3.0):
+        for _ in range(3):
+            with pytest.raises(httpx.HTTPStatusError):
+                _gmail_get("https://x", "t", {})
     assert sum(slept) <= 3.0
-    assert len(calls) < 6
 
 
 def test_budget_zero_never_sleeps(rate_limited):

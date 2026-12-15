@@ -78,7 +78,8 @@ def _is_rate_limited(response: httpx.Response) -> bool:
     )
 
 
-_retry_budget: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+# Holds a one-element list (remaining seconds) shared by every call in a block.
+_retry_budget: contextvars.ContextVar[Optional[List[float]]] = contextvars.ContextVar(
     "gmail_retry_budget", default=None
 )
 
@@ -86,7 +87,7 @@ _retry_budget: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
 @contextlib.contextmanager
 def gmail_retry_budget(seconds: float) -> Iterator[None]:
     """Cap the total rate-limit backoff of ``_gmail_get`` inside the block."""
-    token = _retry_budget.set(float(seconds))
+    token = _retry_budget.set([float(seconds)])
     try:
         yield
     finally:
@@ -96,7 +97,6 @@ def gmail_retry_budget(seconds: float) -> Iterator[None]:
 def _gmail_get(url: str, token: str, params: Dict[str, Any]) -> httpx.Response:
     """Retry idempotent Gmail reads with a bounded exponential quota backoff."""
     budget = _retry_budget.get()
-    slept = 0.0
     for attempt in range(6):
         response = httpx.get(
             url,
@@ -107,7 +107,7 @@ def _gmail_get(url: str, token: str, params: Dict[str, Any]) -> httpx.Response:
         if not _is_rate_limited(response):
             return response
         delay = min(60.0, 2.0 ** (attempt + 1) + random.random())
-        if attempt == 5 or (budget is not None and slept + delay > budget):
+        if attempt == 5 or (budget is not None and delay > budget[0]):
             raise httpx.HTTPStatusError(
                 f"Gmail rate limited after {attempt + 1} attempts "
                 f"(HTTP {response.status_code})",
@@ -115,8 +115,9 @@ def _gmail_get(url: str, token: str, params: Dict[str, Any]) -> httpx.Response:
                 response=response,
             )
         logger.info("Gmail rate limited; retrying in %.1fs", delay)
+        if budget is not None:
+            budget[0] -= delay
         time.sleep(delay)
-        slept += delay
     raise AssertionError("unreachable retry loop")
 
 

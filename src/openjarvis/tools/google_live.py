@@ -615,7 +615,7 @@ class _GmailTool(BaseTool):
         return _with_timeout(_spec(GmailConnector, self._spec_name), self._timeout)
 
     def execute(self, **params: Any) -> ToolResult:
-        from openjarvis.connectors.gmail import GmailConnector
+        from openjarvis.connectors.gmail import GmailConnector, gmail_retry_budget
 
         connector = GmailConnector()
         if not connector.is_connected():
@@ -624,8 +624,6 @@ class _GmailTool(BaseTool):
                 content="Gmail is not connected. Run: jarvis connect gmail",
                 success=False,
             )
-        from openjarvis.connectors.gmail import gmail_retry_budget
-
         try:
             with gmail_retry_budget(3.0):
                 return self._run(connector._credentials_path, params)
