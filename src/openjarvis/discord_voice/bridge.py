@@ -51,9 +51,11 @@ from openjarvis.snapshot.service import get_snapshot_service, start_snapshot_ser
 
 logger = logging.getLogger(__name__)
 
-_CALENDAR_POLL_SECONDS = 30
+# Events are due anywhere in the ``call_minutes_before`` window, so a
+# one-minute poll rings at most a minute later and halves the Google calls.
+_CALENDAR_POLL_SECONDS = 60
 _CONFIRM_ANSWER_SECONDS = 30
-_SEGMENT_POLL_SECONDS = 0.1
+_SEGMENT_POLL_SECONDS = 0.05  # end-of-speech check; adds half of this on average
 
 
 def _secs(end: Optional[float], start: Optional[float]) -> str:

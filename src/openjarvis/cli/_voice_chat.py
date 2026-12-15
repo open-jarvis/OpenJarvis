@@ -326,6 +326,12 @@ def is_affirmative(reply: str) -> bool:
     return words[0] in _AFFIRMATIVE or (len(words) > 1 and words[1] in _AFFIRMATIVE)
 
 
+# Quiet time that ends a spoken command. The recorder default (1.5 s) added
+# about half a second to every voice turn; Discord calls use 0.8 s. A pause
+# right after the wake word is fine: "Jarvis" alone gets "Yes?" and a
+# follow-up listen.
+_UTTERANCE_SILENCE_SECONDS = 0.9
+
 def _transcribe_utterance(
     console: Any,
     session: VoiceSession,
@@ -356,7 +362,10 @@ def _transcribe_utterance(
             {"startup_silence_seconds": None} if wait_forever else {}
         )
         audio_bytes = record_until_silence(
-            require_speech=True, noise=session.noise_filter(), **extra
+            require_speech=True,
+            noise=session.noise_filter(),
+            silence_seconds=_UTTERANCE_SILENCE_SECONDS,
+            **extra,
         )
     except KeyboardInterrupt:
         return VOICE_EXIT
