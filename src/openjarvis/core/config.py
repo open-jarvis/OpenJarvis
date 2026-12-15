@@ -1760,6 +1760,17 @@ class MemoryFilesConfig:
 
 
 @dataclass(slots=True)
+class SnapshotConfig:
+    """Calendar and inbox snapshot pinned into each conversation."""
+
+    enabled: bool = True
+    refresh_minutes: float = 3.0
+    stale_minutes: float = 3.0
+    fetch_timeout_seconds: float = 10.0
+    max_unread: int = 15
+
+
+@dataclass(slots=True)
 class SystemPromptConfig:
     """Limits and strategy for system-prompt assembly."""
 
@@ -1888,6 +1899,7 @@ class JarvisConfig:
     agent_manager: AgentManagerConfig = field(default_factory=AgentManagerConfig)
     memory_files: MemoryFilesConfig = field(default_factory=MemoryFilesConfig)
     system_prompt: SystemPromptConfig = field(default_factory=SystemPromptConfig)
+    snapshot: SnapshotConfig = field(default_factory=SnapshotConfig)
     compression: CompressionConfig = field(default_factory=CompressionConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     digest: DigestConfig = field(default_factory=DigestConfig)
@@ -2223,6 +2235,7 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             "proactive",
             "memory_files",
             "system_prompt",
+            "snapshot",
             "compression",
             "skills",
             "connectors",

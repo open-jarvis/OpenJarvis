@@ -627,3 +627,12 @@ def test_mining_config_pool_parsed_as_pool_target(tmp_path):
     cfg = load_config(target)
     assert isinstance(cfg.mining.submit_target, PoolTarget)
     assert cfg.mining.submit_target.url == "https://pool.openjarvis.ai/submit"
+
+
+def test_snapshot_section_defaults_and_override(tmp_path):
+    p = tmp_path / "config.toml"
+    p.write_text("[snapshot]\nrefresh_minutes = 5\n")
+    cfg = load_config(p)
+    assert cfg.snapshot.refresh_minutes == 5
+    assert cfg.snapshot.stale_minutes == 3.0 and cfg.snapshot.max_unread == 15
+    assert cfg.snapshot.enabled is True

@@ -83,6 +83,16 @@ _SECRET_PATTERNS = [
 ]
 
 
+def pii_patterns() -> tuple[re.Pattern, ...]:
+    """The compiled patterns that mark text as PII."""
+    return tuple(_PII_PATTERNS)
+
+
+def secret_patterns() -> tuple[re.Pattern, ...]:
+    """The compiled patterns that mark text as a secret."""
+    return tuple(_SECRET_PATTERNS)
+
+
 def check_taint(tool_name: str, taint: TaintSet) -> Optional[str]:
     """Check if *taint* labels violate the sink policy for *tool_name*.
 
