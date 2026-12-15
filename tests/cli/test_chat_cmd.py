@@ -1190,26 +1190,31 @@ class TestVoiceStreaming:
         assert "engine went away" in result.output
         assert "Goodbye" in result.output
 
-    def test_ctrl_c_while_speaking_interrupts_the_agent(self) -> None:
+    def test_ctrl_c_while_speaking_cancels_the_agent(self) -> None:
         from openjarvis.cli import chat_cmd
 
-        agent_stopped = threading.Event()
+        agent_running = threading.Event()
+        agent_cancelled = threading.Event()
 
         class _EndlessAgent(BaseAgent):
             agent_id = "endless_voice_agent"
 
             def run(self, input, context=None, **kwargs):
-                import time
+                from openjarvis.engine.streaming import current_reply
 
+                stream = current_reply()
+                agent_running.set()
                 try:
-                    for _ in range(500):
-                        time.sleep(0.01)
-                except KeyboardInterrupt:
-                    agent_stopped.set()
+                    # Keeps writing until the next token after Ctrl+C stops it.
+                    while not agent_cancelled.wait(0.01):
+                        stream.feed("more ")
+                except chat_cmd.TurnCancelled:
+                    agent_cancelled.set()
                     raise
                 return AgentResult(content="too late", turns=1)
 
         def ctrl_c(*_args, **_kwargs):
+            assert agent_running.wait(5)
             raise KeyboardInterrupt
 
         env = _VoiceEnv()
@@ -1218,5 +1223,177 @@ class TestVoiceStreaming:
 
         assert result.exit_code == 0, result.output
         assert "Generation interrupted." in result.output
-        assert agent_stopped.wait(2)
+        assert agent_cancelled.wait(5)
         assert "too late" not in result.output
+        assert "Error" not in result.output
+
+    def test_ctrl_c_after_the_answer_keeps_it_in_history(self) -> None:
+        from openjarvis.cli import chat_cmd
+
+        contexts: list = []
+
+        class _QuickAgent(BaseAgent):
+            agent_id = "quick_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                contexts.append([m.content for m in context.conversation.messages])
+                return AgentResult(content="Finished answer.", turns=1)
+
+        calls = []
+
+        def speak_stream(chunks, *_args, **_kwargs):
+            calls.append(1)
+            for _ in chunks:  # ends once the agent has finished
+                pass
+            if len(calls) == 1:
+                raise KeyboardInterrupt  # Ctrl+C while the answer is spoken
+            return None
+
+        env = _VoiceEnv()
+        with patch.object(chat_cmd, "speak_stream", side_effect=speak_stream):
+            result = _run_voice_chat(env, _QuickAgent, "hello\nagain\n/quit\n")
+
+        assert result.exit_code == 0, result.output
+        assert "Generation interrupted." not in result.output
+        assert len(contexts) == 2
+        assert "Finished answer." in contexts[1]
+
+    def test_next_turn_waits_for_a_cancelled_agent(self) -> None:
+        from openjarvis.cli import chat_cmd
+
+        release = threading.Event()
+        previous = chat_cmd._SpokenReply()
+        previous.worker = threading.Thread(target=lambda: release.wait(5))
+        previous.worker.start()
+        printed: list[str] = []
+
+        class _Console:
+            def print(self, message="", **_kwargs):
+                printed.append(str(message))
+                release.set()  # the agent stops once the wait is shown
+
+        chat_cmd._finish_previous_turn(previous, _Console())
+
+        assert not previous.worker.is_alive()
+        assert any("Finishing the last answer" in m for m in printed)
+
+    def test_confirm_denied_when_the_speaker_stalls(self) -> None:
+        from openjarvis.cli import chat_cmd
+
+        env = _VoiceEnv()
+        release = threading.Event()
+        asked: list[str] = []
+        preamble = b"I will run the dangerous tool for you now."
+        play = env.play_interruptible
+
+        def stuck_play(audio, sample_rate=24000, *, interrupt):
+            if audio == preamble:
+                assert release.wait(5)  # stuck until the approval is settled
+            return play(audio, sample_rate, interrupt=interrupt)
+
+        class _StreamingToolAgent(ToolUsingAgent):
+            agent_id = "stalled_tool_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                from openjarvis.engine.streaming import current_reply
+
+                current_reply().feed("I will run the dangerous tool for you now. ")
+                result = self._executor.execute(
+                    ToolCall(id="chat", name="dangerous_chat", arguments="{}")
+                )
+                release.set()
+                return AgentResult(content=result.content, turns=1)
+
+        config = JarvisConfig()
+        config.agent.tools = "dangerous_chat"
+        config.agent.max_turns = 3
+        ToolRegistry.register_value("dangerous_chat", _DangerousChatTool)
+
+        with (
+            patch.object(chat_cmd, "_CONFIRM_STALL_SECONDS", 0.0),
+            patch.object(env, "play_interruptible", side_effect=stuck_play),
+            patch(
+                "openjarvis.cli.chat_cmd.confirm_by_voice",
+                side_effect=lambda prompt, *_a: asked.append(prompt) or True,
+            ),
+        ):
+            result = _run_voice_chat(
+                env, _StreamingToolAgent, "run tool\n/quit\n", config=config
+            )
+
+        assert result.exit_code == 0, result.output
+        assert asked == []  # never asked over the reply
+        assert "still speaking" in result.output
+        assert "chat executed!" not in result.output
+
+    def test_long_speech_before_approval_is_waited_out(self) -> None:
+        from openjarvis.cli import chat_cmd
+
+        env = _VoiceEnv()
+        now = [0.0]
+        about_to_ask = threading.Event()
+        at_confirm: list = []
+        sentences = [
+            "The first long sentence of the preamble is here.",
+            "The second long sentence of the preamble is here.",
+            "The third long sentence of the preamble is here.",
+            "The fourth long sentence of the preamble is here.",
+        ]
+        play = env.play_interruptible
+
+        clock_read = threading.Event()
+
+        def clock():
+            clock_read.set()
+            return now[0]
+
+        def slow_play(audio, sample_rate=24000, *, interrupt):
+            if audio not in [sentence.encode() for sentence in sentences]:
+                return play(audio, sample_rate, interrupt=interrupt)
+            if audio == sentences[0].encode():
+                assert about_to_ask.wait(5)
+            clock_read.clear()
+            now[0] += 6.0  # each sentence takes 6 s of a 10 s stall limit
+            # Only the waiting approval reads the clock while a piece plays:
+            # make sure it looks at least once during every sentence.
+            assert clock_read.wait(5)
+            return play(audio, sample_rate, interrupt=interrupt)
+
+        class _ChattyToolAgent(ToolUsingAgent):
+            agent_id = "chatty_tool_voice_agent"
+
+            def run(self, input, context=None, **kwargs):
+                from openjarvis.engine.streaming import current_reply
+
+                current_reply().feed(" ".join(sentences) + " ")
+                about_to_ask.set()
+                result = self._executor.execute(
+                    ToolCall(id="chat", name="dangerous_chat", arguments="{}")
+                )
+                return AgentResult(content=result.content, turns=1)
+
+        def confirm(prompt, console, session):
+            at_confirm.append((len(env.played), env.monitor.open))
+            return True
+
+        config = JarvisConfig()
+        config.agent.tools = "dangerous_chat"
+        config.agent.max_turns = 3
+        ToolRegistry.register_value("dangerous_chat", _DangerousChatTool)
+
+        with (
+            patch.object(chat_cmd, "_CONFIRM_STALL_SECONDS", 10.0),
+            patch.object(chat_cmd, "_clock", side_effect=clock),
+            patch.object(chat_cmd, "_WAIT_POLL_SECONDS", 0.01),
+            patch.object(env, "play_interruptible", side_effect=slow_play),
+            patch("openjarvis.cli.chat_cmd.confirm_by_voice", side_effect=confirm),
+        ):
+            result = _run_voice_chat(
+                env, _ChattyToolAgent, "run tool\n/quit\n", config=config
+            )
+
+        assert result.exit_code == 0, result.output
+        # 24 s of speech against a 10 s limit: still asked, once it all played.
+        assert at_confirm == [(4, False)]
+        assert "chat executed!" in result.output
+        assert env.played[-1] == b"chat executed!"

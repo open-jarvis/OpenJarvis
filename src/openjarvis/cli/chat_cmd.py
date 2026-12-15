@@ -51,9 +51,25 @@ def _run_agent_turn(
         return agent.run(user_input, context=context)
 
 
-# A spoken confirmation waits at most this long for the reply's earlier
-# sentences to finish playing before it asks anyway.
-_CONFIRM_WAIT_SECONDS = 30.0
+# A spoken approval first waits for the reply so far to finish playing. If
+# the speaker makes no progress (no piece starts or ends playing) for this
+# long, it is stuck: the approval is denied rather than asked over audio
+# that may still be playing, with the barge-in mic still open.
+_CONFIRM_STALL_SECONDS = 30.0
+# How often waits re-check the stall deadline (and let Ctrl+C in).
+_WAIT_POLL_SECONDS = 0.1
+
+
+def _clock() -> float:
+    return time.monotonic()
+
+
+class TurnCancelled(BaseException):
+    """Stops a voice turn's agent at its next streamed token after Ctrl+C.
+
+    A BaseException, like KeyboardInterrupt, so the broad ``except Exception``
+    handlers in agents and engines let it through.
+    """
 
 
 class _SpokenReply:
@@ -70,23 +86,50 @@ class _SpokenReply:
         self.idle = threading.Event()
         self.cancelled = False
         self.worker: Optional[threading.Thread] = None
+        self.response: Any = None
+        self.error: Optional[BaseException] = None
+        self._answered = False
         self._chunker = SentenceChunker(self._emit)
-        self.stream = ReplyStream(self._chunker.feed)
+        self.stream = ReplyStream(self._write)
         self._lock = threading.Lock()
         self._speaker_done = False
+        self._stalled = False
+        self._last_progress = _clock()
+
+    def _write(self, text: str) -> None:
+        # Runs under ReplyStream's lock: must not block.
+        if self.cancelled:
+            raise TurnCancelled
+        self._chunker.feed(text)
 
     def _emit(self, piece: str) -> None:
-        # Runs under ReplyStream's lock: must not block.
         from openjarvis.discord_voice.conversation import speakable
 
         text = speakable(piece)
         if text:
             self.pieces.put_nowait(text)
 
+    def deliver(self, response: Any) -> bool:
+        """Record the agent's answer; False if the turn was already cancelled."""
+        with self._lock:
+            if self.cancelled:
+                return False
+            self.response, self._answered = response, True
+            return True
+
+    def cancel(self) -> bool:
+        """Cancel the turn (Ctrl+C); False if the answer had already arrived."""
+        with self._lock:
+            if self._answered:
+                return False
+            self.cancelled = True
+            return True
+
     def finish(self, content: Optional[str]) -> None:
         """The agent is done: queue what was not streamed, then the end.
 
-        ``content`` is None when the agent failed; nothing more is spoken.
+        ``content`` is None when the agent failed or was cancelled; nothing
+        more is spoken.
         """
         try:
             if content is not None:
@@ -101,21 +144,38 @@ class _SpokenReply:
         finally:
             self.pieces.put_nowait(None)
 
-    def wait_until_quiet(self, timeout: float = _CONFIRM_WAIT_SECONDS) -> bool:
+    def mark_progress(self) -> None:
+        """The speaker started or finished playing a piece."""
+        self._last_progress = _clock()
+
+    def wait_until_quiet(self) -> bool:
         """Let everything said so far play, then free the speakers and mic.
 
         Called on the agent thread (the approval callback), so nothing else is
         written meanwhile. A sync point is queued after the text so far; the
         speaker sets ``idle`` only on reaching it, with the barge-in monitor
-        closed. Returns False if it was not reached within ``timeout``.
+        closed. Long speech is waited out for as long as pieces keep playing.
+        Returns False when the speaker made no progress for
+        ``_CONFIRM_STALL_SECONDS``; it is then treated as stuck for the rest
+        of the turn (an old sync point could otherwise set ``idle`` early).
         """
         self._chunker.flush()
         with self._lock:
             if self._speaker_done:
                 return True
+            if self._stalled:
+                return False
             self.idle.clear()
+            self._last_progress = _clock()
             self.pieces.put_nowait("")
-        return self.idle.wait(timeout)
+        while not self.idle.wait(_WAIT_POLL_SECONDS):
+            if _clock() - self._last_progress > _CONFIRM_STALL_SECONDS:
+                with self._lock:
+                    if self.idle.is_set():
+                        return True
+                    self._stalled = True
+                return False
+        return True
 
     def speaker_done(self) -> None:
         """The main thread stopped speaking: later confirmations need not wait."""
@@ -124,18 +184,23 @@ class _SpokenReply:
             self.idle.set()
 
 
-def _interrupt_thread(thread: threading.Thread) -> None:
-    """Raise KeyboardInterrupt in ``thread``, as Ctrl+C did when it ran inline.
+def _join_interruptibly(thread: threading.Thread) -> None:
+    """Wait for ``thread`` in short steps, so Ctrl+C always gets through."""
+    while thread.is_alive():
+        thread.join(_WAIT_POLL_SECONDS)
 
-    The exception fires at the thread's next Python instruction (for a
-    streaming engine, when the next token arrives).
+
+def _finish_previous_turn(previous: Optional[_SpokenReply], console: Any) -> None:
+    """Wait for a cancelled turn's agent to stop before the next turn starts.
+
+    A cancelled agent stops at its next streamed token, but a tool or a
+    non-streaming engine call it is in finishes first. Ctrl+C ends the wait.
     """
-    import ctypes
-
-    if thread.ident is not None and thread.is_alive():
-        ctypes.pythonapi.PyThreadState_SetAsyncExc(
-            ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt)
-        )
+    worker = previous.worker if previous is not None else None
+    if worker is None or not worker.is_alive():
+        return
+    console.print("[dim]Finishing the last answer…[/dim]")
+    _join_interruptibly(worker)
 
 
 def _speak_agent_turn(
@@ -151,11 +216,13 @@ def _speak_agent_turn(
     Returns ``(response, interrupted_by)``. When the user talks over the reply
     the speaker stops at once, but the agent is still waited for, so its
     answer can be recorded. An agent error is raised here once the speaker has
-    stopped. On Ctrl+C the turn is cancelled and the agent is interrupted.
+    stopped. On Ctrl+C speaking stops at once; a finished answer is still
+    returned, otherwise the turn is cancelled (the agent stops at its next
+    streamed token, and its answer is dropped) and KeyboardInterrupt is
+    raised.
     """
     from openjarvis.engine.streaming import stream_reply_to
 
-    outcome: dict[str, Any] = {}
     started = time.monotonic()
 
     def work() -> None:
@@ -168,23 +235,26 @@ def _speak_agent_turn(
                 time.monotonic() - started,
                 getattr(response, "turns", "?"),
             )
-            outcome["response"] = response
-            content = (
-                response.content if hasattr(response, "content") else str(response)
-            )
-            if not spoken.cancelled:
+            if spoken.deliver(response):
+                content = (
+                    response.content if hasattr(response, "content") else str(response)
+                )
                 # Shown as soon as it is written, while it may still be spoken.
                 console.print()
                 console.print(Markdown(content))
                 console.print()
+        except TurnCancelled:
+            logger.info("Voice turn cancelled; agent stopped")
         except BaseException as exc:
-            outcome["error"] = exc
+            if not spoken.cancelled:
+                spoken.error = exc
         finally:
             spoken.finish(content)
 
     worker = threading.Thread(target=work, name="voice-agent-turn", daemon=True)
     spoken.worker = worker
     worker.start()
+    heard: Optional[str] = None
     try:
         try:
             heard = speak_stream(
@@ -195,23 +265,29 @@ def _speak_agent_turn(
                 wake_word=wake_word,
                 idle=spoken.idle,
                 started_at=started,
+                on_progress=spoken.mark_progress,
             )
+        except KeyboardInterrupt:
+            # Cancelled before the speaker is marked done, so an approval
+            # waiting for it wakes up to a cancelled turn and denies.
+            if spoken.cancel():
+                raise
+            heard = None  # the answer is complete: keep it, just stop speaking
         finally:
             spoken.speaker_done()
-        worker.join()
+        _join_interruptibly(worker)
     except KeyboardInterrupt:
-        spoken.cancelled = True
-        _interrupt_thread(worker)
-        raise
+        if spoken.cancel():
+            raise
     # Whatever the speaker never reached is dropped.
     while True:
         try:
             spoken.pieces.get_nowait()
         except queue.Empty:
             break
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome["response"], heard
+    if spoken.error is not None:
+        raise spoken.error
+    return spoken.response, heard
 
 
 def _safe_rich_label(value: object) -> str:
@@ -515,15 +591,25 @@ def chat(
                         # Resolved at call time: the voice session is created
                         # after the agent. Voice approval is deny-by-default.
                         if voice_mode and voice_session is not None:
+                            # A cancelled turn's agent finishes before the
+                            # next turn starts, so this is the asking turn.
                             turn = spoken_turn
-                            if turn is not None:
-                                if turn.cancelled:
-                                    return False
-                                # Let the answer so far finish first: the
-                                # question needs the speakers and the mic.
-                                if not turn.wait_until_quiet():
-                                    logger.info("Speech still busy; asking anyway")
-                            return confirm_by_voice(prompt, console, voice_session)
+                            if turn is None:
+                                return confirm_by_voice(prompt, console, voice_session)
+                            if turn.cancelled:
+                                return False
+                            # Let the answer so far finish first: the question
+                            # needs the speakers and the mic to itself.
+                            if not turn.wait_until_quiet():
+                                console.print(
+                                    "[yellow]Denied: Jarvis was still speaking, so "
+                                    "the question could not be asked safely.[/yellow]"
+                                )
+                                return False
+                            if turn.cancelled:
+                                return False
+                            approved = confirm_by_voice(prompt, console, voice_session)
+                            return approved and not turn.cancelled
                         console.print(
                             f"[yellow]Confirm:[/yellow] {_safe_rich_label(prompt)} "
                             r"\[y/N] ",
@@ -822,10 +908,7 @@ def chat(
                     # Spoken while the agent is still writing it; the
                     # Markdown is printed as soon as the agent is done.
                     assert voice_session is not None
-                    previous = spoken_turn.worker if spoken_turn else None
-                    if previous is not None and previous.is_alive():
-                        console.print("[dim]Waiting for the last answer to stop…[/dim]")
-                        previous.join()
+                    _finish_previous_turn(spoken_turn, console)
                     spoken_turn = _SpokenReply()
                     response, interrupted_by = _speak_agent_turn(
                         lambda: _run_agent_turn(

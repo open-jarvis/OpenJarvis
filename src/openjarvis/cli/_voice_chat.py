@@ -7,7 +7,7 @@ import queue
 import re
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Optional
 
 from rich.markup import escape
@@ -501,6 +501,7 @@ def speak_stream(
     wake_word: Optional[str] = None,
     idle: Optional[threading.Event] = None,
     started_at: Optional[float] = None,
+    on_progress: Optional[Callable[[], None]] = None,
 ) -> Optional[str]:
     """Speak pieces of a reply as they arrive, e.g. while it is being written.
 
@@ -516,7 +517,9 @@ def speak_stream(
     speaker runs out of text, and opened again for the next piece.
 
     ``started_at`` (``time.monotonic()``) is when the turn began, for the
-    first-audio timing log; it defaults to now.
+    first-audio timing log; it defaults to now. ``on_progress`` is called
+    just before and just after each piece plays, so a caller waiting for a
+    sync point can tell a busy speaker from a stalled one.
     """
     from openjarvis.speech.voice_io import play_wav
 
@@ -574,6 +577,7 @@ def speak_stream(
                 interruptible=interruptible,
                 wake_word=wake_word,
                 idle=idle,
+                on_progress=on_progress,
             )
 
         console.print(
@@ -735,6 +739,7 @@ def _play_pipelined(
     interruptible: bool = False,
     wake_word: Optional[str] = None,
     idle: Optional[threading.Event] = None,
+    on_progress: Optional[Callable[[], None]] = None,
 ) -> Optional[str]:
     """Play ``first`` while prefetching at most one subsequent chunk.
 
@@ -821,6 +826,8 @@ def _play_pipelined(
                 if idle is not None:
                     idle.clear()
                 if result.audio:
+                    if on_progress is not None:
+                        on_progress()
                     if (
                         interruptible
                         and monitor is None
@@ -841,6 +848,8 @@ def _play_pipelined(
                         )
                         if heard is not None:
                             return heard
+                    if on_progress is not None:
+                        on_progress()
             while True:
                 try:
                     item = results.get(timeout=0.05)
