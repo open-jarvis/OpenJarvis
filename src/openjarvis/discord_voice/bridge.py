@@ -15,6 +15,7 @@ import io
 import logging
 import queue
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, List, Optional
@@ -44,6 +45,8 @@ from openjarvis.discord_voice.conversation import (
     voice_query,
 )
 from openjarvis.discord_voice.segmenter import UtteranceSegmenter
+from openjarvis.snapshot.pin import ConversationPin, conversation_turn
+from openjarvis.snapshot.service import get_snapshot_service, start_snapshot_service
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +121,8 @@ class _Call:
     speech_started_at: float = 0.0
     agent: Any = None
     history: List[Any] = field(default_factory=list)
+    pin: ConversationPin = field(default_factory=ConversationPin)
+    snapshot_ready: Optional[Future] = None
 
     def user_started_speaking(self) -> None:
         self.speech_started_at = time.monotonic()
@@ -191,6 +196,10 @@ class DiscordVoiceBridge:
             return
         logger.info("Connected as %s; voice channel #%s", self.client.user, channel)
         self.voice.warm_up()
+        try:
+            start_snapshot_service(self.config)
+        except Exception as exc:  # noqa: BLE001 - calls work without it
+            logger.warning("snapshot service not started: %s", type(exc).__name__)
         if self._system is None:
             self._system = await asyncio.to_thread(self._build_system)
             await asyncio.to_thread(self._warm_prompt_cache)
@@ -226,6 +235,12 @@ class DiscordVoiceBridge:
             conversation=CallConversation(self.dv.wake_word, self.dv.follow_up_seconds),
             segmenter=UtteranceSegmenter(),
         )
+        service = get_snapshot_service()
+        if service is not None:
+            try:
+                call.snapshot_ready = service.refresh_soon()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("snapshot refresh failed: %s", type(exc).__name__)
         self._call = call
         asyncio.create_task(self._run_call(call, intro, ring))
 
@@ -567,6 +582,17 @@ class DiscordVoiceBridge:
         )
         return agent
 
+    def _render_snapshot(self, call: _Call) -> str:
+        """Wait briefly, once per call, for the call-start refresh, then render."""
+        ready, call.snapshot_ready = call.snapshot_ready, None
+        if ready is not None:
+            try:
+                ready.result(timeout=2.0)
+            except Exception:  # noqa: BLE001 - timeout or failed refresh
+                pass
+        service = get_snapshot_service()
+        return service.render() if service is not None else ""
+
     def _run_agent(self, call: _Call, command: str) -> str:
         """Runs in a worker thread; the confirmation callback blocks here."""
         from openjarvis.agents._stubs import AgentContext
@@ -577,7 +603,8 @@ class DiscordVoiceBridge:
         context = AgentContext()
         for message in call.history:
             context.conversation.add(message)
-        response = call.agent.run(voice_query(command), context=context)
+        with conversation_turn(call.pin, lambda: self._render_snapshot(call)):
+            response = call.agent.run(voice_query(command), context=context)
         content = getattr(response, "content", None) or str(response)
         call.history += [
             Message(role=Role.USER, content=command),
