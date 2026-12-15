@@ -9,7 +9,11 @@ from unittest.mock import Mock
 
 import pytest
 
-from openjarvis.speech.voice_io import play_audio_file, record_until_silence
+from openjarvis.speech.voice_io import (
+    open_input_stream,
+    play_audio_file,
+    record_until_silence,
+)
 
 
 class _FakeStream:
@@ -103,3 +107,33 @@ def test_play_audio_file_stops_on_failure_or_interrupt(monkeypatch, failure):
     with pytest.raises(type(failure)):
         play_audio_file("digest.wav")
     device.stop.assert_called_once()
+
+
+def test_record_until_silence_reuses_and_drains_shared_stream() -> None:
+    silence = bytes(1024 * 2)
+    stale = bytes(512 * 2)
+    stream = Mock()
+    stream.read_available = 512
+    stream.read.side_effect = [(stale, False), (silence, False), (silence, False)]
+
+    audio = record_until_silence(
+        sample_rate=1024,
+        startup_silence_seconds=2,
+        max_seconds=30,
+        stream=stream,
+    )
+
+    assert len(audio) > 44
+    assert stream.read.call_args_list[0].args == (512,)
+    stream.close.assert_not_called()
+
+
+def test_open_input_stream_starts_stream(monkeypatch) -> None:
+    created = Mock()
+    fake_sd = SimpleNamespace(RawInputStream=Mock(return_value=created))
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+
+    stream = open_input_stream(sample_rate=16000)
+
+    assert stream is created
+    created.start.assert_called_once()
