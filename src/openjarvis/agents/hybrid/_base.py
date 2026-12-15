@@ -57,13 +57,6 @@ from openjarvis.agents.hybrid._prices import (
 )
 from openjarvis.engine._stubs import InferenceEngine
 
-# Install OpenAI SDK retry + per-org concurrency cap at import time so
-# every paradigm (advisors, conductor, minions, mini_swe_agent's cloud
-# loop, archon, …) inherits the hardening without each call site having
-# to remember to opt in. See ``_openai_retry.py`` for the env knobs
-# (default: 4 concurrent, 8 retries, 2s/60s exponential backoff w/ jitter).
-patch_openai_globally()
-
 # Anthropic server-side web_search: $10 per 1000 searches.
 WEB_SEARCH_COST_PER_CALL = 0.01
 
@@ -423,6 +416,13 @@ class LocalCloudAgent(BaseAgent):
         rate_limiter: Optional[Any] = None,
         agent_id: Optional[str] = None,
     ) -> None:
+        # Install the OpenAI SDK retry + per-org concurrency cap before any
+        # paradigm (advisors, conductor, minions, mini_swe_agent's cloud
+        # loop, archon, …) builds a client. Done here rather than at import
+        # time: importing ``openai`` costs ~0.3-0.5 s and every ``jarvis``
+        # start imports this package. See ``_openai_retry.py`` for the env
+        # knobs (default: 4 concurrent, 8 retries, 2s/60s backoff w/ jitter).
+        patch_openai_globally()
         super().__init__(
             engine,
             model,
