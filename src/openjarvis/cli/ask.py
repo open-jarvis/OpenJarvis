@@ -1035,8 +1035,15 @@ def ask(
                 ensure_registered()
                 configured_default = config.intelligence.default_model
                 configured_fallback = config.intelligence.fallback_model
+                router_allowlist = {
+                    m.strip()
+                    for m in (getattr(config.intelligence, "router_models", None) or [])
+                    if isinstance(m, str) and m.strip()
+                }
                 engine_models = all_models.get(engine_name, [])
                 available_models = set(engine_models)
+                if router_allowlist:
+                    available_models &= router_allowlist
                 # A configured fallback may belong to another engine.
                 candidates = list(
                     dict.fromkeys(
