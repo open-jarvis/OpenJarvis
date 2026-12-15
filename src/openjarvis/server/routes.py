@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import threading
 import uuid
@@ -16,6 +17,7 @@ from fastapi.responses import StreamingResponse
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
+from openjarvis.engine.streaming import ReplyStream, stream_reply_to
 from openjarvis.server.model_capabilities import is_embed_only_model
 from openjarvis.server.models import (
     ChatCompletionChunk,
@@ -659,6 +661,7 @@ def _handle_agent(
     *,
     trace_store=None,
     bus=None,
+    reply_stream: ReplyStream | None = None,
 ) -> ChatCompletionResponse:
     """Run through agent.
 
@@ -694,7 +697,11 @@ def _handle_agent(
             pin = _WEB_PINS.pin_for(
                 [(m.role, m.content or "") for m in req.messages], now
             )
-            with conversation_turn(pin):
+            # Entered here, not by the caller: this runs in a worker thread
+            # and the ContextVar must be set in that thread.
+            with conversation_turn(pin), contextlib.ExitStack() as stack:
+                if reply_stream is not None:
+                    stack.enter_context(stream_reply_to(reply_stream))
                 if trace_store is not None:
                     from openjarvis.traces.collector import TraceCollector
 
@@ -775,8 +782,26 @@ async def _handle_agent_stream(
         )
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
-        try:
-            response = await asyncio.to_thread(
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[str] = asyncio.Queue()
+
+        # Called under ReplyStream's lock from the worker thread: must stay
+        # non-blocking and never call back into the stream.
+        def _write(text: str) -> None:
+            loop.call_soon_threadsafe(queue.put_nowait, text)
+
+        stream = ReplyStream(_write)
+
+        def _piece_chunk(text: str) -> str:
+            chunk = ChatCompletionChunk(
+                id=chunk_id,
+                model=model,
+                choices=[StreamChoice(delta=DeltaMessage(content=text))],
+            )
+            return f"data: {chunk.model_dump_json()}\n\n"
+
+        task = asyncio.create_task(
+            asyncio.to_thread(
                 _handle_agent,
                 agent,
                 model,
@@ -784,13 +809,37 @@ async def _handle_agent_stream(
                 complexity_info,
                 trace_store=trace_store,
                 bus=bus,
+                reply_stream=stream,
             )
+        )
+        try:
+            while True:
+                getter = asyncio.ensure_future(queue.get())
+                try:
+                    await asyncio.wait(
+                        {getter, task}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                except BaseException:
+                    getter.cancel()
+                    raise
+                if getter.done():
+                    yield _piece_chunk(getter.result())
+                    continue
+                getter.cancel()
+                break
+            # The task is done; its writes were scheduled before it finished.
+            await asyncio.sleep(0)
+            while not queue.empty():
+                yield _piece_chunk(queue.get_nowait())
+            response = task.result()
         except Exception as exc:
             logging.getLogger("openjarvis.server").error(
                 "Agent stream error: %s",
                 exc,
                 exc_info=True,
             )
+            while not queue.empty():
+                yield _piece_chunk(queue.get_nowait())
             error_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
@@ -806,15 +855,16 @@ async def _handle_agent_stream(
             yield f"data: {error_chunk.model_dump_json()}\n\n"
             yield "data: [DONE]\n\n"
             return
+        finally:
+            if not task.done():
+                # Client went away. The worker thread cannot be cancelled;
+                # just make sure its outcome is retrieved.
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
         content = _response_content(response)
-        if content:
-            content_chunk = ChatCompletionChunk(
-                id=chunk_id,
-                model=model,
-                choices=[StreamChoice(delta=DeltaMessage(content=content))],
-            )
-            yield f"data: {content_chunk.model_dump_json()}\n\n"
+        remainder = stream.remainder(content)
+        if remainder:
+            yield _piece_chunk(remainder)
 
         import json as _json
 
