@@ -486,6 +486,9 @@ class _CalendarChangeTool(_CalendarTool):
 
     def _done(self, verb: str, event: Dict[str, Any], cal_id: str) -> ToolResult:
         event = {**event, "_calendar_id": cal_id}
+        from openjarvis.snapshot.service import request_refresh
+
+        request_refresh()
         return ToolResult(
             tool_name=self.tool_id,
             content=f"Event {verb}.\n{_describe_event(event)}",

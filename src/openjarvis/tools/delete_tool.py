@@ -274,12 +274,14 @@ class DeleteTool(BaseTool):
             label = f'"{title}" on {_clean(_spoken_when(event))}'
             if event.get("recurrence"):
                 label += " and every repeat of it"
-            return _Item(
-                label,
-                lambda: self._google(
-                    _gcal_api_event_delete, credentials, calendar_id, event_id
-                ),
-            )
+
+            def delete() -> None:
+                self._google(_gcal_api_event_delete, credentials, calendar_id, event_id)
+                from openjarvis.snapshot.service import request_refresh
+
+                request_refresh()
+
+            return _Item(label, delete)
 
         return [item(event_id) for event_id in ids]
 

@@ -579,3 +579,16 @@ def test_write_tools_keep_default_timeout():
     from openjarvis.tools.google_live import CalendarCreateEventTool
 
     assert CalendarCreateEventTool().spec.timeout_seconds == 30.0
+
+
+def test_calendar_write_requests_snapshot_refresh(fake_google, monkeypatch):
+    from openjarvis.tools.google_live import CalendarCreateEventTool
+
+    _, responses = fake_google
+    responses["_gcal_api_event_insert"] = lambda cal, body: {"id": "new1", **body}
+    seen = []
+    monkeypatch.setattr(
+        "openjarvis.snapshot.service.request_refresh", lambda: seen.append(1)
+    )
+    result = CalendarCreateEventTool().execute(summary="Dentist", start="2026-12-20")
+    assert result.success and seen == [1]
