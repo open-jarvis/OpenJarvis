@@ -268,7 +268,6 @@ class TestWireChannelSessionIsolation:
         assert contents.count("first") == 1
         assert contents.count("second") == 1
 
-
 class TestWireChannelErrorHandling:
     """Handler sends a user-visible error message when ask() raises."""
 
@@ -283,7 +282,7 @@ class TestWireChannelErrorHandling:
 
         mock_channel.send.assert_called_once()
         sent_content = mock_channel.send.call_args[0][1]
-        assert "error" in sent_content.lower()
+        assert sent_content == "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
 
 
 class TestChannelToolLoading:

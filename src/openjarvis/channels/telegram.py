@@ -7,6 +7,7 @@ import logging
 import os
 import textwrap
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from openjarvis.channels._stubs import (
@@ -44,6 +45,7 @@ class TelegramChannel(BaseChannel):
         bot_token: str = "",
         *,
         allowed_chat_ids: str = "",
+        allowed_user_ids: str = "",
         parse_mode: str = "Markdown",
         bus: Optional[EventBus] = None,
     ) -> None:
@@ -52,12 +54,22 @@ class TelegramChannel(BaseChannel):
             allowed_chat_ids
             or os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
         )
+        self._allowed_user_ids = (
+            allowed_user_ids
+            or os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
+        )
         self._parse_mode = parse_mode
         self._bus = bus
         self._handlers: List[ChannelHandler] = []
         self._status = ChannelStatus.DISCONNECTED
         self._listener_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
+        self._active_handler_tasks: set[asyncio.Task] = set()
+        self._active_handler_threads: set[threading.Thread] = set()
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._session_locks_lock = threading.Lock()
+        self._processed_update_ids: set[str] = set()
+        self._update_ids_lock = threading.Lock()
         # Serialize connect/disconnect all the way through listener
         # registration and shutdown.  Without this lock, disconnect() can
         # complete just before a concurrent connect() clears the shared stop
@@ -128,6 +140,9 @@ class TelegramChannel(BaseChannel):
         """
         with self._lifecycle_lock:
             self._stop_event.set()
+            for worker in list(self._active_handler_threads):
+                if worker is not threading.current_thread():
+                    worker.join(timeout=5.0)
 
             with self._runtime_lock:
                 loop = self._loop
@@ -164,12 +179,27 @@ class TelegramChannel(BaseChannel):
         if not self._token:
             logger.warning("Cannot send: no Telegram bot token")
             return False
+        if not str(content or "").strip():
+            return False
 
         try:
             import httpx
 
             _TELEGRAM_MAX_LEN = 4096
             url = f"https://api.telegram.org/bot{self._token}/sendMessage"
+            def post_with_429_retry(payload: Dict[str, Any]) -> Any:
+                response = httpx.post(url, json=payload, timeout=10.0)
+                retries = 0
+                while response.status_code == 429 and retries < 2:
+                    retry_after = response.headers.get("Retry-After")
+                    try:
+                        delay = min(float(retry_after), 5.0) if retry_after else 1.0
+                    except (TypeError, ValueError):
+                        delay = 1.0
+                    time.sleep(delay)
+                    retries += 1
+                    response = httpx.post(url, json=payload, timeout=10.0)
+                return response
             # Canonical channel send contract (see BaseChannel.send): the first
             # positional ``channel`` arg is the DESTINATION (the Telegram chat
             # id).  ``conversation_id`` is the inbound message id used as a
@@ -178,6 +208,9 @@ class TelegramChannel(BaseChannel):
             # for backwards compatibility with legacy callers that passed the
             # chat id via ``conversation_id``.
             chat_id = channel or conversation_id
+            chat_id = str(chat_id or "").strip()
+            if not chat_id:
+                return False
             reply_to = conversation_id if (channel and conversation_id) else ""
             chunks = textwrap.wrap(
                 content,
@@ -201,7 +234,7 @@ class TelegramChannel(BaseChannel):
                 if reply_to:
                     payload["reply_to_message_id"] = reply_to
 
-                resp = httpx.post(url, json=payload, timeout=10.0)
+                resp = post_with_429_retry(payload)
                 if resp.status_code >= 300:
                     # Telegram rejects unparseable Markdown (lone asterisks,
                     # unclosed code fences, unescaped snake_case
@@ -232,7 +265,7 @@ class TelegramChannel(BaseChannel):
                         plain_payload = {
                             k: v for k, v in payload.items() if k != "parse_mode"
                         }
-                        resp = httpx.post(url, json=plain_payload, timeout=10.0)
+                        resp = post_with_429_retry(plain_payload)
                     if resp.status_code >= 300:
                         logger.warning(
                             "Telegram API returned status %d: %s",
@@ -257,6 +290,98 @@ class TelegramChannel(BaseChannel):
     def on_message(self, handler: ChannelHandler) -> None:
         """Register a callback for incoming messages."""
         self._handlers.append(handler)
+
+    def _is_update_allowed(
+        self,
+        chat_id: str,
+        sender_id: str,
+        chat_type: str = "",
+    ) -> bool:
+        chat_id = str(chat_id or "").strip()
+        sender_id = str(sender_id or "").strip()
+        chat_type = str(chat_type or "").strip().lower()
+        if not sender_id:
+            return False
+        if self._allowed_chat_ids:
+            allowed_chats = {
+                cid.strip()
+                for cid in self._allowed_chat_ids.split(",")
+                if cid.strip()
+            }
+            if chat_id not in allowed_chats:
+                return False
+        if self._allowed_user_ids:
+            allowed_users = {
+                uid.strip()
+                for uid in self._allowed_user_ids.split(",")
+                if uid.strip()
+            }
+            if sender_id not in allowed_users:
+                return False
+        if chat_type in {"group", "supergroup", "channel"}:
+            if not self._allowed_user_ids:
+                return False
+        return True
+
+    def _get_session_lock(self, session_key: str) -> asyncio.Lock:
+        with self._session_locks_lock:
+            lock = self._session_locks.get(session_key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._session_locks[session_key] = lock
+            return lock
+
+    def _dispatch_channel_message(self, cm: Any) -> None:
+        """Dispatch one inbound Telegram message in a bounded worker thread."""
+        if self._stop_event.is_set():
+            return
+        worker = threading.current_thread()
+        self._active_handler_threads.add(worker)
+        try:
+            for handler in self._handlers:
+                try:
+                    handler(cm)
+                except Exception:
+                    logger.exception("Telegram handler error")
+            if self._bus is not None and not self._stop_event.is_set():
+                self._bus.publish(
+                    EventType.CHANNEL_MESSAGE_RECEIVED,
+                    {
+                        "channel": cm.channel,
+                        "sender": cm.sender,
+                        "content": cm.content,
+                        "message_id": cm.message_id,
+                    },
+                )
+        finally:
+            self._active_handler_threads.discard(worker)
+
+    async def _handle_channel_message(
+        self,
+        cm: Any,
+        handler_lock: asyncio.Lock,
+        handler_semaphore: asyncio.Semaphore | None = None,
+    ) -> None:
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_handler_tasks.add(current_task)
+        try:
+            if handler_semaphore is not None:
+                async with handler_semaphore:
+                    async with handler_lock:
+                        await asyncio.to_thread(
+                            self._dispatch_channel_message,
+                            cm,
+                        )
+            else:
+                async with handler_lock:
+                    await asyncio.to_thread(
+                        self._dispatch_channel_message,
+                        cm,
+                    )
+        finally:
+            if current_task is not None:
+                self._active_handler_tasks.discard(current_task)
 
     # -- internal helpers -------------------------------------------------------
 
@@ -384,7 +509,7 @@ class TelegramChannel(BaseChannel):
                     return
 
             if not await self._run_stage_until_stopped(
-                updater.start_polling(drop_pending_updates=True),
+                updater.start_polling(drop_pending_updates=False),
                 async_stop_event,
             ):
                 return
@@ -394,6 +519,33 @@ class TelegramChannel(BaseChannel):
 
             await async_stop_event.wait()
         finally:
+            active_handlers = [
+                task
+                for task in list(self._active_handler_tasks)
+                if not task.done()
+            ]
+            if active_handlers:
+                done, pending = await asyncio.wait(
+                    active_handlers,
+                    timeout=5.0,
+                )
+                for task in pending:
+                    task.cancel()
+                if done or pending:
+                    await asyncio.gather(
+                        *list(done) + list(pending),
+                        return_exceptions=True,
+                    )
+            try:
+                await asyncio.wait_for(
+                    asyncio.get_running_loop().shutdown_default_executor(),
+                    timeout=5.0,
+                )
+            except Exception:
+                logger.debug(
+                    "Telegram default executor shutdown failed",
+                    exc_info=True,
+                )
             if getattr(updater, "running", False):
                 await updater.stop()
             if getattr(app, "running", False):
@@ -417,6 +569,7 @@ class TelegramChannel(BaseChannel):
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             async_stop_event = asyncio.Event()
+            handler_semaphore = asyncio.Semaphore(8)
             with self._runtime_lock:
                 self._async_stop_event = async_stop_event
                 self._loop = loop
@@ -429,41 +582,41 @@ class TelegramChannel(BaseChannel):
                 msg = update.message
                 if msg is None:
                     return
+                chat_type = str(
+                    getattr(getattr(msg, "chat", None), "type", "") or ""
+                )
                 cm = ChannelMessage(
                     channel="telegram",
                     sender=str(msg.from_user.id) if msg.from_user else "",
                     content=msg.text or "",
                     message_id=str(msg.message_id),
                     conversation_id=str(msg.chat.id),
+                    metadata={
+                        "chat_type": chat_type,
+                        "update_id": str(
+                            getattr(update, "update_id", "") or ""
+                        ),
+                    },
                 )
-                # Enforce allow-list when configured
-                if self._allowed_chat_ids:
-                    _allowed = {
-                        cid.strip()
-                        for cid in self._allowed_chat_ids.split(",")
-                        if cid.strip()
-                    }
-                    if cm.conversation_id not in _allowed:
-                        logger.debug(
-                            "Ignoring message from unlisted chat %s",
-                            cm.conversation_id,
-                        )
-                        return
-                for handler in self._handlers:
-                    try:
-                        handler(cm)
-                    except Exception:
-                        logger.exception("Telegram handler error")
-                if self._bus is not None:
-                    self._bus.publish(
-                        EventType.CHANNEL_MESSAGE_RECEIVED,
-                        {
-                            "channel": cm.channel,
-                            "sender": cm.sender,
-                            "content": cm.content,
-                            "message_id": cm.message_id,
-                        },
+                # Enforce chat and immutable-sender allowlists separately.
+                if not self._is_update_allowed(
+                    cm.conversation_id,
+                    cm.sender,
+                    chat_type,
+                ):
+                    logger.debug(
+                        "Ignoring Telegram message outside chat/sender allowlist",
                     )
+                    return
+                session_key = (
+                    f"{cm.channel}:{cm.sender}:{cm.conversation_id}"
+                )
+                session_lock = self._get_session_lock(session_key)
+                await self._handle_channel_message(
+                    cm,
+                    session_lock,
+                    handler_semaphore,
+                )
 
             app.add_handler(MessageHandler(filters.TEXT, _handle_msg))
             loop.run_until_complete(self._run_polling_lifecycle(app, async_stop_event))

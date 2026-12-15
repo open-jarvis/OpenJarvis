@@ -97,13 +97,58 @@ class TestChannelSend:
     def test_send_success(self, client_with_bridge, mock_bridge):
         resp = client_with_bridge.post(
             "/v1/channels/send",
-            json={"channel": "slack", "content": "Hello from Jarvis"},
+            json={
+                "channel": "slack",
+                "recipient": "channel-123",
+                "content": "Hello from Jarvis",
+            },
         )
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "sent"
         assert data["channel"] == "slack"
-        mock_bridge.send.assert_called_once()
+        mock_bridge.send_to.assert_called_once_with(
+            "slack",
+            "channel-123",
+            "Hello from Jarvis",
+            conversation_id="",
+        )
+
+    def test_telegram_send_requires_native_recipient(
+        self,
+        client_with_bridge,
+        mock_bridge,
+    ):
+        resp = client_with_bridge.post(
+            "/v1/channels/send",
+            json={"channel": "telegram", "content": "Hello"},
+        )
+        assert resp.status_code == 400
+        mock_bridge.send.assert_not_called()
+        mock_bridge.send_to.assert_not_called()
+
+    def test_telegram_send_uses_recipient(
+        self,
+        client_with_bridge,
+        mock_bridge,
+    ):
+        mock_bridge.send_to.return_value = True
+        resp = client_with_bridge.post(
+            "/v1/channels/send",
+            json={
+                "channel": "telegram",
+                "recipient": "-222",
+                "content": "Hello",
+                "conversation_id": "55",
+            },
+        )
+        assert resp.status_code == 200
+        mock_bridge.send_to.assert_called_once_with(
+            "telegram",
+            "-222",
+            "Hello",
+            conversation_id="55",
+        )
 
     def test_send_no_bridge(self, client_without_bridge):
         resp = client_without_bridge.post(
@@ -127,10 +172,14 @@ class TestChannelSend:
         assert resp.status_code == 400
 
     def test_send_failure(self, client_with_bridge, mock_bridge):
-        mock_bridge.send.return_value = False
+        mock_bridge.send_to.return_value = False
         resp = client_with_bridge.post(
             "/v1/channels/send",
-            json={"channel": "slack", "content": "Hello"},
+            json={
+                "channel": "slack",
+                "recipient": "channel-123",
+                "content": "Hello",
+            },
         )
         assert resp.status_code == 502
 

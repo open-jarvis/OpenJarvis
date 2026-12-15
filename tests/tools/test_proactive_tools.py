@@ -14,6 +14,9 @@ from openjarvis.tools.approval_store import (
     ApprovalStore,
 )
 from openjarvis.tools.proactive_tools import ExecutePendingActionsTool, QueueActionTool
+from openjarvis.tools.request_context import request_context
+
+_TEST_REQUESTER_ID = "test-requester"
 
 
 def _approved_sms_draft(store: ApprovalStore, payload: dict[str, str]):
@@ -23,6 +26,7 @@ def _approved_sms_draft(store: ApprovalStore, payload: dict[str, str]):
         payload=payload,
         permission_key="sms_draft_reply:contact:+15551234567",
         tier=TIER_LOW,
+        requester_id=_TEST_REQUESTER_ID,
     )
     store.update_status(action.id, STATUS_APPROVED)
     return action
@@ -38,7 +42,9 @@ def test_sms_draft_uses_documented_body_and_marks_success(tmp_path) -> None:
         },
     )
 
-    result = ExecutePendingActionsTool(store=store).execute()
+    tool = ExecutePendingActionsTool(store=store)
+    tool.set_requester(_TEST_REQUESTER_ID)
+    result = tool.execute()
     entry = json.loads(result.content)[0]
 
     assert entry["success"] is True
@@ -60,7 +66,9 @@ def test_invalid_sms_draft_does_not_report_or_mark_success(tmp_path) -> None:
         {"contact": "+15551234567", "body": " \n"},
     )
 
-    result = ExecutePendingActionsTool(store=store).execute()
+    tool = ExecutePendingActionsTool(store=store)
+    tool.set_requester(_TEST_REQUESTER_ID)
+    result = tool.execute()
     entry = json.loads(result.content)[0]
 
     assert entry["success"] is False
@@ -88,7 +96,9 @@ def test_non_string_sms_fields_are_not_executed(
     store = ApprovalStore(str(tmp_path / "approvals.db"))
     action = _approved_sms_draft(store, payload)
 
-    result = ExecutePendingActionsTool(store=store).execute()
+    tool = ExecutePendingActionsTool(store=store)
+    tool.set_requester(_TEST_REQUESTER_ID)
+    result = tool.execute()
     entry = json.loads(result.content)[0]
 
     assert result.success is False
@@ -115,7 +125,9 @@ def test_non_string_sms_fields_are_not_executed(
 def test_invalid_sms_draft_is_rejected_before_queueing(tmp_path, payload) -> None:
     store = ApprovalStore(str(tmp_path / "approvals.db"))
 
-    result = QueueActionTool(store=store).execute(
+    tool = QueueActionTool(store=store)
+    tool.set_requester(_TEST_REQUESTER_ID)
+    result = tool.execute(
         action_type="sms_draft_reply",
         description="Reply to the message",
         payload=payload,
@@ -126,7 +138,7 @@ def test_invalid_sms_draft_is_rejected_before_queueing(tmp_path, payload) -> Non
     assert result.success is False
     assert result.metadata == {"status": "rejected"}
     assert store.list_pending() == []
-    assert store.list_approved() == []
+    assert store.list_approved(requester_id=_TEST_REQUESTER_ID) == []
     store.close()
 
 
@@ -141,6 +153,7 @@ def test_concurrent_execute_claim_is_one_time(tmp_path) -> None:
         },
         permission_key="sms_draft_reply:contact:+15550001234",
         tier=TIER_LOW,
+        requester_id=_TEST_REQUESTER_ID,
     )
     store.update_status(action.id, STATUS_APPROVED)
 
@@ -154,8 +167,15 @@ def test_concurrent_execute_claim_is_one_time(tmp_path) -> None:
         ExecutePendingActionsTool(store=store, executor_fn=executor),
         ExecutePendingActionsTool(store=store, executor_fn=executor),
     ]
+    for tool in tools:
+        tool.set_requester(_TEST_REQUESTER_ID)
+
+    def execute_in_request_context(tool):
+        with request_context(requester_id=_TEST_REQUESTER_ID):
+            return tool.execute()
+
     with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda tool: tool.execute(), tools))
+        results = list(pool.map(execute_in_request_context, tools))
 
     assert sum(entry.metadata["attempted"] for entry in results) == 1
     assert len(executor_calls) == 1

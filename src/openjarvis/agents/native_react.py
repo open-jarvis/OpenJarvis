@@ -330,6 +330,21 @@ class NativeReActAgent(ToolUsingAgent):
                 id=f"react_{turns}",
                 name=parsed["action"],
                 arguments=parsed["action_input"] or "{}",
+                requester_id=(
+                    context.metadata.get("requester_id", "")
+                    if context is not None
+                    else ""
+                ),
+                chat_id=(
+                    context.metadata.get("chat_id", "")
+                    if context is not None
+                    else ""
+                ),
+                correlation_id=(
+                    context.metadata.get("correlation_id", "")
+                    if context is not None
+                    else ""
+                ),
             )
 
             # Loop guard check before execution

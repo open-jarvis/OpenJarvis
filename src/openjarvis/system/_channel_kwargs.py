@@ -20,6 +20,12 @@ def _telegram(c: Any) -> Dict[str, Any]:
     )
     if allowed_chat_ids:
         kw["allowed_chat_ids"] = allowed_chat_ids
+    allowed_user_ids = getattr(c, "allowed_user_ids", "") or os.environ.get(
+        "TELEGRAM_ALLOWED_USER_IDS",
+        "",
+    )
+    if allowed_user_ids:
+        kw["allowed_user_ids"] = allowed_user_ids
     return kw
 
 

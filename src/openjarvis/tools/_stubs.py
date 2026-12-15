@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import concurrent.futures
+import contextvars
 import json
 import logging
 import queue
@@ -48,12 +49,15 @@ class _BoundedToolRunner:
         self._closed = False
 
     def submit(
-        self, function: Callable[..., ToolResult], **params: Any
+        self,
+        function: Callable[..., ToolResult],
+        *args: Any,
+        **params: Any,
     ) -> concurrent.futures.Future[ToolResult] | None:
         self._ensure_started()
         future: concurrent.futures.Future[ToolResult] = concurrent.futures.Future()
         try:
-            self._queue.put_nowait((future, function, params))
+            self._queue.put_nowait((future, function, args, params))
         except queue.Full:
             return None
         return future
@@ -79,11 +83,11 @@ class _BoundedToolRunner:
             try:
                 if item is _STOP_WORKER:
                     return
-                future, function, params = item
+                future, function, args, params = item
                 if not future.set_running_or_notify_cancel():
                     continue
                 try:
-                    future.set_result(function(**params))
+                    future.set_result(function(*args, **params))
                 except BaseException as exc:  # propagate tool failures to caller
                     future.set_exception(exc)
             finally:
@@ -101,7 +105,7 @@ class _BoundedToolRunner:
                 except queue.Empty:
                     break
                 if item is not _STOP_WORKER:
-                    future, _, _ = item
+                    future = item[0]
                     future.cancel()
                 self._queue.task_done()
             for _ in self._threads:
@@ -435,7 +439,49 @@ class ToolExecutor:
         timeout = tool.spec.timeout_seconds or self._default_timeout
         # perf_counter: time.time() is ~16 ms on Windows; fast tools read as 0 s.
         t0 = time.perf_counter()
-        future = _TOOL_RUNNER.submit(tool.execute, **params)
+        tool_context = contextvars.copy_context()
+        from openjarvis.tools.request_context import (
+            get_chat_id,
+            get_correlation_id,
+            get_requester_id,
+            set_chat_id,
+            set_correlation_id,
+            set_requester_id,
+        )
+        effective_requester_id = (
+            get_requester_id()
+            or getattr(tool_call, "requester_id", "")
+        )
+        effective_chat_id = (
+            get_chat_id()
+            or getattr(tool_call, "chat_id", "")
+        )
+        effective_correlation_id = (
+            get_correlation_id()
+            or getattr(tool_call, "correlation_id", "")
+        )
+        tool_call.requester_id = str(effective_requester_id or "").strip()
+        tool_call.chat_id = str(effective_chat_id or "").strip()
+        tool_call.correlation_id = str(
+            effective_correlation_id or ""
+        ).strip()
+        tool_context.run(
+            set_requester_id,
+            effective_requester_id,
+        )
+        tool_context.run(
+            set_chat_id,
+            effective_chat_id,
+        )
+        tool_context.run(
+            set_correlation_id,
+            effective_correlation_id,
+        )
+        future = _TOOL_RUNNER.submit(
+            tool_context.run,
+            tool.execute,
+            **params,
+        )
         try:
             if future is None:
                 result = ToolResult(

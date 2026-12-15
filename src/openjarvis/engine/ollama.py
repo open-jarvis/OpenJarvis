@@ -113,6 +113,14 @@ def _ollama_request_options(
         options["num_ctx"] = _default_num_ctx()
     if kwargs.get("num_gpu") is not None:
         options["num_gpu"] = int(kwargs["num_gpu"])
+    if kwargs.get("top_p") is not None:
+        options["top_p"] = float(kwargs["top_p"])
+    if kwargs.get("top_k") is not None:
+        options["top_k"] = int(kwargs["top_k"])
+    if kwargs.get("repetition_penalty") is not None:
+        options["repeat_penalty"] = float(
+            kwargs["repetition_penalty"]
+        )
     return options
 
 
@@ -202,14 +210,40 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 payload["format"] = "json"
             elif isinstance(response_format, dict):
                 payload["format"] = "json"
+        request_timeout = kwargs.get("timeout")
         try:
-            resp = self._client.post("/api/chat", json=payload)
+            post_kwargs = (
+                {"timeout": request_timeout}
+                if request_timeout is not None
+                else {}
+            )
+            resp = self._client.post("/api/chat", json=payload, **post_kwargs)
             if resp.status_code == 400 and tools:
-                # Model may not support function calling -- retry without tools
-                payload.pop("tools", None)
-                resp = self._client.post("/api/chat", json=payload)
+                detail = resp.text[:500] if resp.text else ""
+                detail_lower = detail.lower()
+                tool_markers = (
+                    "does not support tools",
+                    "does not support function",
+                    "tool calling is not supported",
+                    "function calling is not supported",
+                    "invalid tools",
+                    "unknown tool",
+                )
+                if any(marker in detail_lower for marker in tool_markers):
+                    return {
+                        "content": "",
+                        "usage": {},
+                        "model": model,
+                        "finish_reason": "tool_error",
+                        "done_reason": "tool_error",
+                        "tool_error": detail,
+                    }
             resp.raise_for_status()
-        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+        except httpx.TimeoutException as exc:
+            raise EngineConnectionError(
+                f"Ollama request timed out at {self._host}"
+            ) from exc
+        except httpx.ConnectError as exc:
             raise EngineConnectionError(
                 f"Ollama not reachable at {self._host}"
             ) from exc
@@ -232,6 +266,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         )
         completion_tokens = data.get("eval_count", 0)
         content = data.get("message", {}).get("content", "")
+        done_reason = str(data.get("done_reason") or "").strip() or "stop"
         result: Dict[str, Any] = {
             "content": content,
             "usage": {
@@ -241,7 +276,8 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 "total_tokens": prompt_tokens + completion_tokens,
             },
             "model": data.get("model", model),
-            "finish_reason": "stop",
+            "finish_reason": done_reason,
+            "done_reason": done_reason,
         }
         # Extract timing from Ollama response (nanoseconds → seconds)
         result["ttft"] = data.get("prompt_eval_duration", 0) / 1e9
@@ -312,6 +348,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             payload["think"] = False
         elif kwargs["think"] is not None:
             payload["think"] = kwargs["think"]
+        request_timeout = kwargs.get("timeout")
         try:
             # ASYNC streaming: ``httpx.AsyncClient`` + ``aiter_lines`` never
             # blocks the event loop between tokens (the previous SYNC
@@ -320,7 +357,17 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # concurrent chats and letting one wedged read freeze the whole API).
             # The shared client keeps pooled connections across turns.
             client = self._get_async_client()
-            async with client.stream("POST", "/api/chat", json=payload) as resp:
+            stream_kwargs = (
+                {"timeout": request_timeout}
+                if request_timeout is not None
+                else {}
+            )
+            async with client.stream(
+                "POST",
+                "/api/chat",
+                json=payload,
+                **stream_kwargs,
+            ) as resp:
                 # ``not is_success`` covers 3xx as well as 4xx/5xx and maps
                 # to ``EngineConnectionError`` (matching the OpenAI-compat
                 # path) instead of leaking a raw ``httpx.HTTPStatusError``.
@@ -379,8 +426,8 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         Unlike the default ``stream_full`` in the base class (which wraps
         ``stream()`` and drops tools), this posts to ``/api/chat`` with
         ``tools`` from kwargs and parses tool_calls out of the streamed
-        response. Falls back to a tools-less retry on 400 (mirrors
-        ``generate()``'s behaviour for models that don't support tools).
+        response. A 400 with tools is surfaced as ``tool_error`` instead
+        of silently retrying without tools.
         """
         msg_dicts = messages_to_dicts(messages)
         for md in msg_dicts:
@@ -414,7 +461,10 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             payload["tools"] = tools
 
         async for chunk in self._run_stream(
-            payload, messages, retry_without_tools=bool(tools)
+            payload,
+            messages,
+            retry_without_tools=bool(tools),
+            timeout=kwargs.get("timeout"),
         ):
             yield chunk
 
@@ -424,6 +474,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         messages: Sequence[Message],
         *,
         retry_without_tools: bool,
+        timeout: float | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Execute the streaming request and yield parsed StreamChunks."""
         try:
@@ -431,17 +482,41 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # ``aiter_lines`` so rich streaming never stalls the event loop and
             # honours ``timeout``.
             client = self._get_async_client()
-            async with client.stream("POST", "/api/chat", json=payload) as resp:
+            stream_kwargs = (
+                {"timeout": timeout}
+                if timeout is not None
+                else {}
+            )
+            async with client.stream(
+                "POST",
+                "/api/chat",
+                json=payload,
+                **stream_kwargs,
+            ) as resp:
                 if resp.status_code == 400 and retry_without_tools:
-                    # Model doesn't support tools — retry without them.
-                    # PRESERVED: this specific 400 path must still trigger the
-                    # tools-less retry; only OTHER non-2xx responses map to
-                    # EngineConnectionError below.
-                    payload.pop("tools", None)
-                    async for c in self._run_stream(
-                        payload, messages, retry_without_tools=False
+                    await resp.aread()
+                    detail_lower = resp.text.lower()
+                    tool_markers = (
+                        "does not support tools",
+                        "does not support function",
+                        "tool calling is not supported",
+                        "function calling is not supported",
+                        "invalid tools",
+                        "unknown tool",
+                    )
+                    if any(
+                        marker in detail_lower
+                        for marker in tool_markers
                     ):
-                        yield c
+                        yield StreamChunk(
+                            finish_reason="tool_error",
+                            content=None,
+                        )
+                    else:
+                        self._raise_stream_http_error(
+                            resp.status_code,
+                            resp.text,
+                        )
                     return
                 # ``not is_success`` covers 3xx as well as 4xx/5xx and maps
                 # to ``EngineConnectionError`` (matching the OpenAI-compat

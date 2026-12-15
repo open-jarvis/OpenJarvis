@@ -14,12 +14,13 @@ pytest.importorskip("fastapi", reason="openjarvis[server] not installed")
 from openjarvis.channels._stubs import (
     BaseChannel,
     ChannelHandler,
+    ChannelMessage,
     ChannelStatus,
 )
 from openjarvis.core.events import EventBus
 from openjarvis.server.channel_bridge import ChannelBridge
 from openjarvis.server.session_store import SessionStore
-from openjarvis.tools.approval_store import ApprovalStore, TIER_HIGH
+from openjarvis.tools.approval_store import TIER_HIGH, ApprovalStore
 
 
 class FakeChannel(BaseChannel):
@@ -148,6 +149,7 @@ class TestCommandParsing:
             payload={"entity_id": "lock.front_door"},
             permission_key="homeassistant:hassUnlockDoor",
             tier=TIER_HIGH,
+            requester_id="user1",
         )
         bridge = ChannelBridge(
             channels={"fake": MagicMock()},
@@ -175,9 +177,9 @@ class TestCommandParsing:
         assert "no" in reply.lower() or "agent" in reply.lower()
 
     def test_unknown_command_falls_through_to_chat(self, bridge, mock_system):
-        bridge.handle_incoming("user1", "/unknown_cmd", "fake")
-        # Should treat as regular chat
-        mock_system.ask.assert_called_once()
+        reply = bridge.handle_incoming("user1", "/unknown_cmd", "fake")
+        assert "לא מוכרת" in reply
+        mock_system.ask.assert_not_called()
 
     def test_more_command_returns_pending(self, bridge, store):
         store.get_or_create("user1", "fake")
@@ -223,7 +225,28 @@ class TestChatRouting:
     def test_error_returns_friendly_message(self, bridge, mock_system):
         mock_system.ask.side_effect = RuntimeError("engine down")
         reply = bridge.handle_incoming("user1", "hello", "fake")
-        assert "sorry" in reply.lower() or "couldn't" in reply.lower()
+        assert reply == "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+
+    def test_ollama_timeout_returns_hebrew_fallback(self, bridge, mock_system):
+        mock_system.ask.side_effect = TimeoutError("ollama timeout")
+        reply = bridge.handle_incoming("user1", "שלום", "fake")
+        assert reply == "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+
+    @pytest.mark.parametrize("content", ["", "   ", "\n\t"])
+    def test_empty_or_whitespace_response_uses_hebrew_fallback(
+        self,
+        bridge,
+        mock_system,
+        content,
+    ):
+        mock_system.ask.return_value = {"content": content}
+        reply = bridge.handle_incoming("user1", "מה מצב הבית?", "telegram")
+        assert reply == "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+        session = bridge._session_store.get_or_create("user1", "telegram")
+        assert all(
+            str(item.get("content", "")).strip()
+            for item in session["conversation_history"]
+        )
 
     def test_smart_home_status_commands_route_to_agent(
         self,
@@ -235,11 +258,30 @@ class TestChatRouting:
         assert "מצב הבית" in str(mock_system.ask.call_args.args[0])
         assert reply == "Hello from Jarvis!"
 
+    def test_status_command_stores_original_command_not_synthetic_prompt(
+        self,
+        bridge,
+        mock_system,
+    ):
+        bridge.handle_incoming("user1", "/status", "telegram")
+        session = bridge._session_store.get_or_create("user1", "telegram")
+        assert session["conversation_history"][0]["content"] == "/status"
+
     def test_known_door_light_alias_executes_without_clarification(
         self,
         bridge,
         mock_system,
     ):
+        mock_system.ask.return_value = {
+            "content": "הדלקתי",
+            "tool_results": [
+                {
+                    "tool_name": "ha_call_write_tool",
+                    "success": True,
+                    "content": '{"state":"on"}',
+                }
+            ],
+        }
         reply = bridge.handle_incoming(
             "user1",
             "הדלק את האור מעל הדלת",
@@ -251,7 +293,70 @@ class TestChatRouting:
         assert "domain=switch" in prompt
         assert "service=turn_on" in prompt
         assert "switch.mtbkh_channel_1_switch" in prompt
-        assert reply == "Hello from Jarvis!"
+        assert reply == "הדלקתי"
+
+    def test_alias_verification_requires_write_result(
+        self,
+        bridge,
+    ):
+        alias_query = (
+            "service=turn_on entity_id=switch.test "
+            "return_response=true"
+        )
+        assert bridge._alias_action_verified(
+            alias_query,
+            [
+                {
+                    "tool_name": "ha_call_read_tool",
+                    "success": True,
+                    "content": '{"state":"on"}',
+                }
+            ],
+        ) is False
+        assert bridge._alias_action_verified(
+            alias_query,
+            [
+                {
+                    "tool_name": "ha_call_write_tool",
+                    "success": True,
+                    "content": '{"verified_state":"on"}',
+                }
+            ],
+        ) is True
+        assert bridge._general_ha_tool_results_verified(
+            [
+                {
+                    "tool_name": "ha_call_write_tool",
+                    "success": True,
+                    "arguments": {
+                        "service": "turn_off",
+                        "entity_id": "light.test",
+                    },
+                    "content": '{"state":"on"}',
+                }
+            ]
+        ) is False
+
+    def test_alias_does_not_claim_success_without_verified_state(
+        self,
+        bridge,
+        mock_system,
+    ):
+        mock_system.ask.return_value = {
+            "content": "הדלקתי",
+            "tool_results": [
+                {
+                    "success": True,
+                    "content": '{"ok":true}',
+                }
+            ],
+        }
+        reply = bridge.handle_incoming(
+            "user1",
+            "הדלק את האור מעל הדלת",
+            "telegram",
+        )
+        assert "לא אומתה" in reply
 
     def test_negated_door_light_alias_is_not_executed(
         self,
@@ -263,6 +368,86 @@ class TestChatRouting:
                 "אל תדליק את האור מעל הדלת"
             )
             == ""
+        )
+
+    def test_missing_telegram_sender_is_rejected(
+        self,
+        store,
+        bus,
+        mock_system,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            system=mock_system,
+        )
+
+        bridge._on_channel_message(
+            ChannelMessage(
+                channel="telegram",
+                sender="",
+                content="hello",
+                message_id="55",
+                conversation_id="-222",
+            )
+        )
+
+        mock_system.ask.assert_not_called()
+
+    def test_duplicate_telegram_update_is_dispatched_once(
+        self,
+        store,
+        bus,
+        mock_system,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            system=mock_system,
+        )
+        update = ChannelMessage(
+            channel="telegram",
+            sender="111",
+            content="hello",
+            message_id="55",
+            conversation_id="-222",
+            metadata={"update_id": "update-55"},
+        )
+
+        bridge._on_channel_message(update)
+        bridge._on_channel_message(update)
+
+        assert mock_system.ask.call_count == 1
+
+    def test_group_chat_requires_explicit_sender_allowlist(
+        self,
+        store,
+        bus,
+    ):
+        bridge = ChannelBridge(
+            channels={"telegram": FakeChannel()},
+            session_store=store,
+            bus=bus,
+            allowed_chat_ids={"telegram": "-222"},
+            allowed_user_ids={"telegram": ""},
+        )
+        assert not bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="-222",
+            chat_type="group",
+        )
+
+        bridge._allowed_user_ids["telegram"] = "111"
+        assert bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="-222",
+            chat_type="group",
         )
 
     def test_telegram_allowlist_rejects_unlisted_sender(
@@ -283,7 +468,44 @@ class TestChatRouting:
 
         assert bridge.handle_incoming("222", "hello", "telegram") == ""
         mock_system.ask.assert_not_called()
-        assert bridge.handle_incoming("111", "hello", "telegram") == "Hello from Jarvis!"
+        assert (
+            bridge.handle_incoming("111", "hello", "telegram")
+            == "Hello from Jarvis!"
+        )
+
+    def test_telegram_sender_and_chat_are_separated(
+        self,
+        store,
+        bus,
+        mock_system,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            system=mock_system,
+            allowed_senders={"telegram": "111"},
+            require_authorized_senders={"telegram": True},
+        )
+
+        bridge._on_channel_message(
+            ChannelMessage(
+                channel="telegram",
+                sender="111",
+                content="hello",
+                message_id="55",
+                conversation_id="-222",
+            )
+        )
+
+        mock_system.ask.assert_called_once()
+        assert fake.sent[-1]["channel"] == "-222"
+        session = store.get_or_create(
+            "telegram:user:111:chat:-222",
+            "telegram",
+        )
+        assert session["conversation_history"]
 
 
 class TestResponseFormatting:

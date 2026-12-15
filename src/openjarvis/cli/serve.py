@@ -530,7 +530,6 @@ def serve(
             sb._bus = bus
             channel_bridge = sb._resolve_channel(config, bus)
             if channel_bridge is not None:
-                channel_bridge.connect()
                 console.print(
                     f"  Channel: [cyan]{config.channel.default_channel}[/cyan]"
                 )
@@ -866,14 +865,18 @@ def serve(
                     getattr(config.channel.telegram, "allowed_chat_ids", "")
                     or _os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
                 )
-                allowed_senders["telegram"] = getattr(
-                    config.channel.telegram,
-                    "allowed_chat_ids",
-                    "",
+                telegram_allowed_user_ids = (
+                    getattr(config.channel.telegram, "allowed_user_ids", "")
+                    or _os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
                 )
-                if telegram_allowed_chat_ids:
-                    allowed_senders["telegram"] = telegram_allowed_chat_ids
-                require_authorized_senders["telegram"] = True
+                allowed_senders["telegram"] = (
+                    telegram_allowed_user_ids
+                    or telegram_allowed_chat_ids
+                )
+                require_authorized_senders["telegram"] = bool(
+                    telegram_allowed_chat_ids
+                    or telegram_allowed_user_ids
+                )
             elif config.channel.default_channel == "whatsapp":
                 allowed_senders["whatsapp"] = getattr(
                     config.channel.whatsapp,
@@ -905,6 +908,20 @@ def serve(
                 agent_manager=agent_manager,
                 allowed_senders=allowed_senders,
                 require_authorized_senders=require_authorized_senders,
+                allowed_chat_ids={
+                    "telegram": (
+                        telegram_allowed_chat_ids
+                        if "telegram_allowed_chat_ids" in locals()
+                        else ""
+                    )
+                },
+                allowed_user_ids={
+                    "telegram": (
+                        telegram_allowed_user_ids
+                        if "telegram_allowed_user_ids" in locals()
+                        else ""
+                    )
+                },
                 approval_store=approval_store if "approval_store" in locals() else None,
                 approval_executor=(
                     _approval_executor if "_approval_executor" in locals() else None
@@ -912,6 +929,20 @@ def serve(
             )
         except Exception as exc:
             logger.debug("ChannelBridge init skipped: %s", exc)
+
+    # Start transport polling only after ChannelBridge handlers, session
+    # routing and approvals have been constructed. The raw Telegram channel
+    # must not accept updates before application wiring is complete.
+    if channel_bridge is not None:
+        try:
+            if "_wire_system" in locals():
+                _wire_system.wire_channel(channel_bridge)
+        except Exception as exc:
+            logger.debug("Channel system wiring skipped: %s", exc)
+        try:
+            channel_bridge.connect()
+        except Exception as exc:
+            logger.exception("Channel transport start failed: %s", exc)
 
     cors_origins = _resolve_server_cors_origins(config.server.cors_origins)
     app = create_app(

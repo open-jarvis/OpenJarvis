@@ -398,6 +398,21 @@ class NativeOpenHandsAgent(ToolUsingAgent):
                         id=tc.get("id", f"call_{turns}_{i}"),
                         name=tc.get("name", ""),
                         arguments=tc.get("arguments", "{}"),
+                        requester_id=(
+                            context.metadata.get("requester_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        chat_id=(
+                            context.metadata.get("chat_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        correlation_id=(
+                            context.metadata.get("correlation_id", "")
+                            if context is not None
+                            else ""
+                        ),
                     )
                     # Preserve thought_signature for Gemini reasoning
                     sig = tc.get("thought_signature")
@@ -439,6 +454,21 @@ class NativeOpenHandsAgent(ToolUsingAgent):
                     id=f"code_{turns}",
                     name="code_interpreter",
                     arguments=_json.dumps({"code": code}),
+                    requester_id=(
+                        context.metadata.get("requester_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    chat_id=(
+                        context.metadata.get("chat_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    correlation_id=(
+                        context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
                 )
                 tool_result = self._executor.execute(tool_call)
                 all_tool_results.append(tool_result)
@@ -458,7 +488,24 @@ class NativeOpenHandsAgent(ToolUsingAgent):
                 messages.append(Message(role=Role.ASSISTANT, content=content))
 
                 tool_call = ToolCall(
-                    id=f"tool_{turns}", name=action, arguments=action_input
+                    id=f"tool_{turns}",
+                    name=action,
+                    arguments=action_input,
+                    requester_id=(
+                        context.metadata.get("requester_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    chat_id=(
+                        context.metadata.get("chat_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    correlation_id=(
+                        context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
                 )
                 tool_result = self._executor.execute(tool_call)
                 all_tool_results.append(tool_result)

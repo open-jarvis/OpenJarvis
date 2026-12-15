@@ -174,7 +174,20 @@ class OrchestratorAgent(ToolUsingAgent):
             return self._governance_denial(tc.name, "tool arguments are not an object")
 
         try:
-            allowed = self._before_tool_call(tc.name, tool_args)
+            set_requester = getattr(
+                self._before_tool_call,
+                "set_requester",
+                None,
+            )
+            if callable(set_requester):
+                set_requester(
+                    getattr(tc, "requester_id", "")
+                )
+            try:
+                allowed = self._before_tool_call(tc.name, tool_args)
+            finally:
+                if callable(set_requester):
+                    set_requester("")
         except Exception:
             logger.exception("before_tool_call hook failed for tool %s", tc.name)
             return self._governance_denial(tc.name, "governance check failed")
@@ -223,8 +236,17 @@ class OrchestratorAgent(ToolUsingAgent):
             if self._loop_guard:
                 messages = self._loop_guard.compress_context(messages)
 
-            result = self._generate(messages)
-            content = result.get("content", "")
+            gen_kwargs: dict[str, Any] = {}
+            request_timeout = kwargs.get("timeout")
+            if request_timeout is not None:
+                gen_kwargs["timeout"] = request_timeout
+            result = self._generate(messages, **gen_kwargs)
+            content = self._check_continuation(
+                result,
+                messages,
+                **gen_kwargs,
+            )
+            content = self._strip_think_tags(content)
 
             parsed = self._parse_structured_response(content)
 
@@ -247,6 +269,21 @@ class OrchestratorAgent(ToolUsingAgent):
                     arguments=self._normalize_structured_tool_input(
                         parsed["tool"],
                         parsed["input"],
+                    ),
+                    requester_id=(
+                        context.metadata.get("requester_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    chat_id=(
+                        context.metadata.get("chat_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    correlation_id=(
+                        context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
                     ),
                 )
                 denial = self._check_tool_allowed(tool_call)
@@ -420,7 +457,11 @@ class OrchestratorAgent(ToolUsingAgent):
     # Function-calling mode (original behaviour)
     # ------------------------------------------------------------------
 
-    def _try_home_assistant_action(self, input_text: str) -> Optional[AgentResult]:
+    def _try_home_assistant_action(
+        self,
+        input_text: str,
+        context: Optional[AgentContext] = None,
+    ) -> Optional[AgentResult]:
         """Handle unambiguous reversible light/switch commands outside the LLM."""
         input_text = extract_current_turn(input_text)
         lowered = input_text.lower()
@@ -466,14 +507,34 @@ class OrchestratorAgent(ToolUsingAgent):
         service = "turn_on" if turn_on else "turn_off"
         tool_call = ToolCall(
             id=f"ha_action_{turn_on}_{turn_off}",
-            name="ha_call_service",
+            name="ha_call_write_tool",
             arguments=json.dumps(
                 {
-                    "domain": domain,
-                    "service": service,
-                    "entity_id": entity_id,
+                    "name": "ha_call_service",
+                    "arguments": {
+                        "domain": domain,
+                        "service": service,
+                        "entity_id": entity_id,
+                        "wait": True,
+                        "return_response": True,
+                    },
                 },
                 ensure_ascii=False,
+            ),
+            requester_id=(
+                context.metadata.get("requester_id", "")
+                if context is not None
+                else ""
+            ),
+            chat_id=(
+                context.metadata.get("chat_id", "")
+                if context is not None
+                else ""
+            ),
+            correlation_id=(
+                context.metadata.get("correlation_id", "")
+                if context is not None
+                else ""
             ),
         )
         denial = self._check_tool_allowed(tool_call)
@@ -484,16 +545,7 @@ class OrchestratorAgent(ToolUsingAgent):
                 turns=1,
                 metadata={"home_assistant_action": True},
             )
-        result = write_proxy.execute(
-            name="ha_call_service",
-            arguments={
-                "domain": domain,
-                "service": service,
-                "entity_id": entity_id,
-                "wait": True,
-                "result_fields": ["entity_id", "state", "friendly_name"],
-            },
-        )
+        result = self._executor.execute(tool_call)
         if not result.success:
             return AgentResult(
                 content=f"לא הצלחתי לבצע את הפעולה על {entity_id}.",
@@ -502,21 +554,102 @@ class OrchestratorAgent(ToolUsingAgent):
                 metadata={"home_assistant_action": True},
             )
 
-        payload: Any = result.content
+        read_proxy = None
+        for tool in self._tools:
+            spec = getattr(tool, "spec", None)
+            if getattr(spec, "name", "") == "ha_call_read_tool":
+                read_proxy = tool
+                break
+        if read_proxy is None:
+            return AgentResult(
+                content="לא הצלחתי לאמת שהפעולה בוצעה.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
+
+        read_call = ToolCall(
+            id=f"ha_read_{turn_on}_{turn_off}",
+            name="ha_call_read_tool",
+            arguments=json.dumps(
+                {
+                    "name": "ha_get_state",
+                    "arguments": {"entity_id": entity_id},
+                },
+                ensure_ascii=False,
+            ),
+            requester_id=tool_call.requester_id,
+            chat_id=tool_call.chat_id,
+            correlation_id=tool_call.correlation_id,
+        )
+        read_result = self._executor.execute(read_call)
+        if not read_result.success:
+            return AgentResult(
+                content="לא הצלחתי לאמת שהפעולה בוצעה.",
+                tool_results=[result, read_result],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
+
+        payload: Any = read_result.content
         if isinstance(payload, str):
             try:
                 payload = json.loads(payload)
             except (json.JSONDecodeError, TypeError):
                 payload = {}
         expected_state = "on" if turn_on else "off"
-        if isinstance(payload, dict):
-            verified_state = str(
-                payload.get("verified_state")
-                or payload.get("state")
-                or ""
+
+        def find_verified_entity_id(value: Any) -> str:
+            if isinstance(value, dict):
+                for key in ("entity_id", "verified_entity_id"):
+                    entity = value.get(key)
+                    if entity is not None:
+                        return str(entity).strip().lower()
+                for nested in value.values():
+                    nested_entity = find_verified_entity_id(nested)
+                    if nested_entity:
+                        return nested_entity
+            elif isinstance(value, list):
+                for nested in value:
+                    nested_entity = find_verified_entity_id(nested)
+                    if nested_entity:
+                        return nested_entity
+            return ""
+
+        verified_entity_id = find_verified_entity_id(payload)
+        if verified_entity_id and verified_entity_id != entity_id:
+            return AgentResult(
+                content="לא אומת שהמצב שייך לישות המבוקשת.",
+                tool_results=[result, read_result],
+                turns=1,
+                metadata={"home_assistant_action": True},
             )
-        else:
-            verified_state = ""
+
+        def find_verified_state(value: Any) -> str:
+            if isinstance(value, dict):
+                for key in ("verified_state", "state"):
+                    state = value.get(key)
+                    if state is not None:
+                        return str(state).strip().lower()
+                for nested in value.values():
+                    nested_state = find_verified_state(nested)
+                    if nested_state:
+                        return nested_state
+            elif isinstance(value, list):
+                for nested in value:
+                    nested_state = find_verified_state(nested)
+                    if nested_state:
+                        return nested_state
+            return ""
+
+        verified_state = find_verified_state(payload)
+        if not verified_state:
+            return AgentResult(
+                content="לא הצלחתי לאמת שהפעולה בוצעה.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
         if verified_state and verified_state != expected_state:
             return AgentResult(
                 content=(
@@ -536,7 +669,11 @@ class OrchestratorAgent(ToolUsingAgent):
             metadata={"home_assistant_action": True},
         )
 
-    def _try_home_assistant_read(self, input_text: str) -> Optional[AgentResult]:
+    def _try_home_assistant_read(
+        self,
+        input_text: str,
+        context: Optional[AgentContext] = None,
+    ) -> Optional[AgentResult]:
         """Handle explicit Home Assistant state reads outside the LLM loop."""
         input_text = extract_current_turn(input_text)
         if not re.search(
@@ -565,10 +702,33 @@ class OrchestratorAgent(ToolUsingAgent):
         if read_proxy is None:
             return None
 
-        result = read_proxy.execute(
-            name="ha_get_state",
-            arguments={"entity_id": entity_id},
+        read_call = ToolCall(
+            id=f"ha_read_{entity_id}",
+            name="ha_call_read_tool",
+            arguments=json.dumps(
+                {
+                    "name": "ha_get_state",
+                    "arguments": {"entity_id": entity_id},
+                },
+                ensure_ascii=False,
+            ),
+            requester_id=(
+                context.metadata.get("requester_id", "")
+                if context is not None
+                else ""
+            ),
+            chat_id=(
+                context.metadata.get("chat_id", "")
+                if context is not None
+                else ""
+            ),
+            correlation_id=(
+                context.metadata.get("correlation_id", "")
+                if context is not None
+                else ""
+            ),
         )
+        result = self._executor.execute(read_call)
         if not result.success:
             return AgentResult(
                 content=f"לא הצלחתי לקרוא את המצב של {entity_id}.",
@@ -614,12 +774,12 @@ class OrchestratorAgent(ToolUsingAgent):
     ) -> AgentResult:
         self._emit_turn_start(input)
 
-        ha_action = self._try_home_assistant_action(input)
+        ha_action = self._try_home_assistant_action(input, context)
         if ha_action is not None:
             self._emit_turn_end(turns=1, content_length=len(ha_action.content))
             return ha_action
 
-        ha_read = self._try_home_assistant_read(input)
+        ha_read = self._try_home_assistant_read(input, context)
         if ha_read is not None:
             self._emit_turn_end(turns=1, content_length=len(ha_read.content))
             return ha_read
@@ -649,6 +809,9 @@ class OrchestratorAgent(ToolUsingAgent):
             gen_kwargs: dict[str, Any] = {}
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
+            request_timeout = kwargs.get("timeout")
+            if request_timeout is not None:
+                gen_kwargs["timeout"] = request_timeout
 
             result = self._generate(messages, **gen_kwargs)
 
@@ -662,19 +825,33 @@ class OrchestratorAgent(ToolUsingAgent):
 
             # No tool calls -> check continuation, then final answer
             if not raw_tool_calls:
-                content = self._check_continuation(result, messages)
-                content = self._strip_think_tags(content)
-                self._emit_turn_end(turns=turns, content_length=len(content))
-                return AgentResult(
-                    content=content,
-                    tool_results=all_tool_results,
-                    turns=turns,
-                    metadata={
-                        "prompt_tokens": total_prompt_tokens,
-                        "completion_tokens": total_completion_tokens,
-                        "total_tokens": total_prompt_tokens + total_completion_tokens,
-                    },
+                content = self._check_continuation(
+                    result,
+                    messages,
+                    **gen_kwargs,
                 )
+                content = self._strip_think_tags(content)
+                raw_tool_calls = result.get("tool_calls", [])
+                if not raw_tool_calls:
+                    self._emit_turn_end(
+                        turns=turns,
+                        content_length=len(content),
+                    )
+                    return AgentResult(
+                        content=content,
+                        tool_results=all_tool_results,
+                        turns=turns,
+                        metadata={
+                            "prompt_tokens": total_prompt_tokens,
+                            "completion_tokens": (
+                                total_completion_tokens
+                            ),
+                            "total_tokens": (
+                                total_prompt_tokens
+                                + total_completion_tokens
+                            ),
+                        },
+                    )
 
             # Build ToolCall objects from raw dicts
             tool_calls = [
@@ -682,6 +859,21 @@ class OrchestratorAgent(ToolUsingAgent):
                     id=tc.get("id", f"call_{i}"),
                     name=tc.get("name", ""),
                     arguments=tc.get("arguments", "{}"),
+                    requester_id=(
+                        context.metadata.get("requester_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    chat_id=(
+                        context.metadata.get("chat_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    correlation_id=(
+                        context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
                 )
                 for i, tc in enumerate(raw_tool_calls)
             ]

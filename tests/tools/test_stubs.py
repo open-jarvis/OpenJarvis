@@ -167,6 +167,101 @@ class TestBaseTool:
 
 
 class TestToolExecutor:
+    def test_bounded_runner_shutdown_cancels_queued_future(self):
+        from openjarvis.tools._stubs import _BoundedToolRunner
+
+        runner = _BoundedToolRunner(max_workers=1, max_pending=8)
+        runner._ensure_started = lambda: None
+        future = runner.submit(
+            lambda: ToolResult(
+                tool_name="queued",
+                content="should not run",
+                success=True,
+            )
+        )
+
+        runner.shutdown()
+
+        assert future is not None
+        assert future.cancelled()
+
+    def test_contextvar_request_identity_reaches_worker_thread(self):
+        from openjarvis.tools.request_context import (
+            get_chat_id,
+            get_correlation_id,
+            get_requester_id,
+            request_context,
+        )
+
+        class IdentityTool(BaseTool):
+            tool_id = "identity"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(name="identity", description="identity test")
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="identity",
+                    content="|".join(
+                        (
+                            get_requester_id(),
+                            get_chat_id(),
+                            get_correlation_id(),
+                        )
+                    ),
+                    success=True,
+                )
+
+        executor = ToolExecutor([IdentityTool()])
+        call = ToolCall(
+            id="identity-1",
+            name="identity",
+            arguments="{}",
+            requester_id="sender-111",
+            chat_id="-222",
+            correlation_id="message-55",
+        )
+        with request_context(
+            requester_id="sender-111",
+            chat_id="-222",
+            correlation_id="message-55",
+        ):
+            result = executor.execute(call)
+
+        assert result.success is True
+        assert result.content == "sender-111|-222|message-55"
+
+    def test_toolcall_identity_supplies_context_without_outer_context(self):
+        from openjarvis.tools.request_context import get_requester_id
+
+        class RequesterTool(BaseTool):
+            tool_id = "requester"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(name="requester", description="requester test")
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="requester",
+                    content=get_requester_id(),
+                    success=True,
+                )
+
+        executor = ToolExecutor([RequesterTool()])
+        result = executor.execute(
+            ToolCall(
+                id="requester-1",
+                name="requester",
+                arguments="{}",
+                requester_id="sender-333",
+            )
+        )
+
+        assert result.success is True
+        assert result.content == "sender-333"
+
     def test_injection_alert_reaches_the_audit_log(self, tmp_path):
         """A real injection hit on external tool output must be persisted.
 

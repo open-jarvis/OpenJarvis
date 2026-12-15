@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
-import time
+import re
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from openjarvis.channels._stubs import BaseChannel, ChannelStatus
@@ -16,6 +18,21 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_LENGTH = 4000
 _SMS_MAX_LENGTH = 1600
+_EMPTY_RESPONSE_FALLBACK = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+_OLLAMA_REQUEST_TIMEOUT_SECONDS = 60.0
+
+
+def _telegram_session_key(sender_id: str, chat_id: str) -> str:
+    if chat_id:
+        return f"telegram:user:{sender_id}:chat:{chat_id}"
+    return sender_id
+
+
+def _normalize_channel_response(response: Any) -> str:
+    if isinstance(response, dict):
+        response = response.get("content", "")
+    text = str(response or "").strip()
+    return text if text else _EMPTY_RESPONSE_FALLBACK
 
 _HELP_TEXT = """\
 Jarvis — פקודות בית חכם:
@@ -67,6 +84,8 @@ class ChannelBridge:
         require_authorized_senders: Optional[Dict[str, bool]] = None,
         approval_store: Any = None,
         approval_executor: Any = None,
+        allowed_chat_ids: Optional[Dict[str, str]] = None,
+        allowed_user_ids: Optional[Dict[str, str]] = None,
     ) -> None:
         self._channels = channels
         self._session_store = session_store
@@ -78,12 +97,15 @@ class ChannelBridge:
         self._require_authorized_senders = dict(
             require_authorized_senders or {}
         )
+        self._allowed_chat_ids = dict(allowed_chat_ids or {})
+        self._allowed_user_ids = dict(allowed_user_ids or {})
         self._approval_store = approval_store
         self._approval_executor = approval_executor
         self._handlers: List[Any] = []
         self._notification_timestamps: Dict[str, float] = {}
         self._notification_lock = threading.Lock()
         self._notifications_subscribed = False
+        self._notification_recipients: Dict[str, str] = {}
         self._subscribe_notifications()
 
         for channel in self._channels.values():
@@ -113,6 +135,15 @@ class ChannelBridge:
                     logger.exception("Channel adapter disconnect failed")
         finally:
             self._unsubscribe_notifications()
+
+    def close(self) -> None:
+        self.disconnect()
+        self.close_session_store()
+
+    def close_session_store(self) -> None:
+        close_store = getattr(self._session_store, "close", None)
+        if callable(close_store):
+            close_store()
 
     def list_channels(self) -> List[str]:
         result: List[str] = []
@@ -178,37 +209,68 @@ class ChannelBridge:
 
     def _on_channel_message(self, msg: Any) -> Optional[str]:
         """Route an adapter ChannelMessage through the same chat bridge."""
-        sender_id = (
-            msg.conversation_id
-            if msg.channel == "telegram"
-            else msg.sender or msg.conversation_id
-        )
-        authorization_id = (
-            msg.conversation_id
-            if msg.channel == "telegram"
-            else sender_id
-        )
-        if not self._sender_allowed(authorization_id, msg.channel):
+        if msg.channel == "telegram":
+            sender_id = str(msg.sender or "").strip()
+            if not sender_id:
+                logger.warning(
+                    "Rejecting Telegram update without sender identity"
+                )
+                return None
+            authorization_id = sender_id
+            chat_id = str(msg.conversation_id or "").strip()
+            if not chat_id:
+                return None
+            metadata = getattr(msg, "metadata", {}) or {}
+            chat_type = str(metadata.get("chat_type", "")).strip()
+            update_id = str(metadata.get("update_id", "")).strip()
+            if update_id:
+                claim_update = getattr(
+                    self._session_store,
+                    "claim_update",
+                    None,
+                )
+                if callable(claim_update):
+                    try:
+                        if not claim_update("telegram", update_id):
+                            return None
+                    except Exception:
+                        logger.exception(
+                            "Failed to atomically claim Telegram update"
+                        )
+                        return None
+            session_sender_id = _telegram_session_key(sender_id, chat_id)
+        else:
+            sender_id = str(msg.sender or msg.conversation_id or "").strip()
+            authorization_id = sender_id
+            chat_id = ""
+            chat_type = ""
+            session_sender_id = sender_id
+        if not self._sender_allowed(
+            authorization_id,
+            msg.channel,
+            chat_id=chat_id,
+            chat_type=chat_type,
+        ):
             return None
 
         response = self.handle_incoming(
-            sender_id,
+            session_sender_id,
             msg.content,
             msg.channel,
+            metadata={"chat_type": chat_type} if chat_type else None,
             max_length=_DEFAULT_MAX_LENGTH,
-            authorization_id=(
-                msg.conversation_id
-                if msg.channel == "telegram"
-                else None
-            ),
+            authorization_id=authorization_id,
+            chat_id=chat_id,
+            requester_id=authorization_id,
+            correlation_id=str(msg.message_id or ""),
         )
-        if not response:
+        if not str(response or "").strip():
             return None
 
         self.send_to(
             msg.channel,
             msg.conversation_id or sender_id,
-            response,
+            _normalize_channel_response(response),
             conversation_id=msg.message_id,
         )
         for handler in self._handlers:
@@ -218,11 +280,57 @@ class ChannelBridge:
                 logger.exception("ChannelBridge external handler failed")
         return None
 
-    def _sender_allowed(self, sender_id: str, channel_type: str) -> bool:
+    def _sender_allowed(
+        self,
+        sender_id: str,
+        channel_type: str,
+        chat_id: str = "",
+        chat_type: str = "",
+    ) -> bool:
         """Apply a channel-specific sender allowlist, when configured."""
         from openjarvis.smart_home.auth import is_sender_allowed
 
         if channel_type == "telegram":
+            if not str(sender_id or "").strip():
+                return False
+            chat_type = str(chat_type or "").strip().lower()
+            allowed_user_ids = {
+                str(value).strip()
+                for value in str(
+                    self._allowed_user_ids.get(channel_type, "")
+                ).split(",")
+                if str(value).strip()
+            }
+            allowed_chat_ids = {
+                str(value).strip()
+                for value in str(
+                    self._allowed_chat_ids.get(channel_type, "")
+                ).split(",")
+                if str(value).strip()
+            }
+            if (
+                chat_type in {"group", "supergroup", "channel"}
+                and not allowed_user_ids
+            ):
+                return False
+            if allowed_user_ids or allowed_chat_ids:
+                sender_allowed = (
+                    str(sender_id).strip() in allowed_user_ids
+                    if allowed_user_ids
+                    else False
+                )
+                chat_allowed = (
+                    str(chat_id).strip() in allowed_chat_ids
+                    if allowed_chat_ids
+                    else False
+                )
+                if allowed_user_ids and allowed_chat_ids:
+                    return sender_allowed and chat_allowed
+                if allowed_user_ids:
+                    return sender_allowed
+                if allowed_chat_ids:
+                    return chat_allowed
+
             allowed = {
                 str(value).strip()
                 for value in str(
@@ -230,7 +338,15 @@ class ChannelBridge:
                 ).split(",")
                 if str(value).strip()
             }
-            if self._require_authorized_senders.get(channel_type, False) and not allowed:
+            if (
+                chat_type in {"group", "supergroup", "channel"}
+                and not allowed_user_ids
+            ):
+                return False
+            if (
+                self._require_authorized_senders.get(channel_type, False)
+                and not allowed
+            ):
                 return False
             if not allowed:
                 return True
@@ -252,43 +368,78 @@ class ChannelBridge:
         metadata: Optional[Dict[str, Any]] = None,
         max_length: int = _DEFAULT_MAX_LENGTH,
         authorization_id: str = "",
+        chat_id: str = "",
+        requester_id: str = "",
+        correlation_id: str = "",
     ) -> str:
+        chat_type = str(
+            (metadata or {}).get("chat_type", "")
+        ).strip()
         if not self._sender_allowed(
             authorization_id or sender_id,
             channel_type,
+            chat_id=chat_id,
+            chat_type=chat_type,
         ):
             return ""
 
-        self._session_store.get_or_create(sender_id, channel_type)
+        session_sender_id = sender_id
+        if channel_type == "telegram" and chat_id:
+            session_sender_id = _telegram_session_key(
+                requester_id or sender_id,
+                chat_id,
+            )
+        self._session_store.get_or_create(session_sender_id, channel_type)
 
         # Command routing
         stripped = content.strip()
-        approval_reply = self._handle_approval_reply(stripped)
+        approval_reply = self._handle_approval_reply(
+            stripped,
+            requester_id=requester_id or authorization_id or sender_id,
+        )
         if approval_reply is not None:
             return approval_reply
 
         if stripped.startswith("/"):
-            result = self._handle_command(sender_id, stripped, channel_type)
+            result = self._handle_command(
+                session_sender_id,
+                stripped,
+                channel_type,
+                requester_id=requester_id or authorization_id or sender_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+            )
             if result is not None:
                 return result
 
         # Regular chat — route to JarvisSystem.ask()
-        return self._handle_chat(sender_id, stripped, channel_type, max_length)
+        return self._handle_chat(
+            session_sender_id,
+            stripped,
+            channel_type,
+            max_length,
+            requester_id=requester_id or authorization_id or sender_id,
+            correlation_id=correlation_id,
+        )
 
-    def _handle_approval_reply(self, content: str) -> Optional[str]:
+    def _handle_approval_reply(
+        self,
+        content: str,
+        requester_id: str = "",
+    ) -> Optional[str]:
         """Process WhatsApp approval tokens before normal agent routing."""
         try:
-            from openjarvis.tools.approval_store import (
-                STATUS_APPROVED,
-                STATUS_EXECUTED,
-            )
             from openjarvis.tools.proactive_tools import (
                 get_store,
                 parse_approval_response,
             )
 
             store = self._approval_store or get_store()
-            processed = parse_approval_response(content, store)
+            processed = parse_approval_response(
+                content,
+                store,
+                requester_id=requester_id,
+            )
         except Exception:
             logger.exception("Failed to process approval reply")
             return None
@@ -303,6 +454,15 @@ class ChannelBridge:
             action = store.get_action(action_id)
             if action is None:
                 continue
+            if (
+                not requester_id
+                or not action.requester_id
+                or action.requester_id != requester_id
+            ):
+                lines.append(
+                    f"🚫 הפעולה {action_id} אינה מורשית למשתמש הנוכחי."
+                )
+                continue
 
             if not approved:
                 lines.append(f"🚫 הפעולה {action_id} נדחתה.")
@@ -310,7 +470,10 @@ class ChannelBridge:
 
             if self._approval_executor is not None:
                 try:
-                    if not store.claim_for_execution(action_id):
+                    if not store.claim_for_execution(
+                        action_id,
+                        requester_id=requester_id,
+                    ):
                         lines.append(
                             f"⚠️ הפעולה {action_id} כבר בביצוע או אינה מאושרת."
                         )
@@ -343,6 +506,9 @@ class ChannelBridge:
         sender_id: str,
         content: str,
         channel_type: str,
+        requester_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
     ) -> Optional[str]:
         parts = content.split(None, 2)
         cmd = parts[0].lower().split("@", 1)[0]
@@ -356,58 +522,117 @@ class ChannelBridge:
         if cmd == "/status":
             return self._handle_chat(
                 sender_id,
-                "תן סיכום קצר בעברית של מצב הבית החכם: תאורה, מזגנים, אזעקה וחיישנים חשובים. בדוק מצב אמיתי דרך הכלים ואל תציג פעולה כבוצעה.",
+                "תן סיכום קצר בעברית של מצב הבית החכם: תאורה, מזגנים, "
+                "אזעקה וחיישנים חשובים. בדוק מצב אמיתי דרך הכלים "
+                "ואל תציג פעולה כבוצעה.",
                 channel_type,
                 _DEFAULT_MAX_LENGTH,
+                requester_id=requester_id,
+                stored_user_content="/status",
+                correlation_id=correlation_id,
             )
 
         if cmd == "/lights":
             return self._handle_chat(
                 sender_id,
-                "בדוק ודווח בעברית קצרה מהם מצבי הנורות והמפסקים הדומיננטיים בבית. אל תשנה שום מצב.",
+                "בדוק ודווח בעברית קצרה מהם מצבי הנורות "
+                "והמפסקים הדומיננטיים בבית. אל תשנה שום מצב.",
                 channel_type,
                 _DEFAULT_MAX_LENGTH,
+                requester_id=requester_id,
+                stored_user_content="/lights",
+                correlation_id=correlation_id,
             )
 
         if cmd == "/climate":
             return self._handle_chat(
                 sender_id,
-                "בדוק ודווח בעברית קצרה את מצבי המזגנים והטמפרטורות הזמינות בבית. אל תשנה שום ערך.",
+                "בדוק ודווח בעברית קצרה את מצבי המזגנים "
+                "והטמפרטורות הזמינות בבית. אל תשנה שום ערך.",
                 channel_type,
                 _DEFAULT_MAX_LENGTH,
+                requester_id=requester_id,
+                stored_user_content="/climate",
+                correlation_id=correlation_id,
             )
 
         if cmd == "/security":
             return self._handle_chat(
                 sender_id,
-                "בדוק ודווח בעברית קצרה את מצב אזעקת הבית, מנעולים אם קיימים, דלתות וחיישני תנועה/מים/עשן. אל תבצע שינוי.",
+                "בדוק ודווח בעברית קצרה את מצב אזעקת הבית, מנעולים אם "
+                "קיימים, דלתות וחיישני תנועה/מים/עשן. אל תבצע שינוי.",
                 channel_type,
                 _DEFAULT_MAX_LENGTH,
+                requester_id=requester_id,
+                stored_user_content="/security",
+                correlation_id=correlation_id,
             )
 
+        if cmd == "/home":
+            return self._handle_chat(
+                sender_id,
+                "תן סיכום קצר בעברית של מצב הבית החכם. "
+                "בדוק מצב אמיתי דרך הכלים ואל תציג פעולה כבוצעה.",
+                channel_type,
+                _DEFAULT_MAX_LENGTH,
+                requester_id=requester_id,
+                stored_user_content="/home",
+                correlation_id=correlation_id,
+            )
+
+        if cmd in {"/history", "/export", "/settings"}:
+            if cmd == "/history":
+                session = self._session_store.get_or_create(sender_id, channel_type)
+                history = session.get("conversation_history", [])
+                if not history:
+                    return "אין היסטוריית שיחה זמינה כרגע."
+                lines = ["היסטוריית השיחה האחרונה:"]
+                for item in history[-10:]:
+                    role = "משתמש" if item.get("role") == "user" else "Jarvis"
+                    content = str(item.get("content", "")).strip()
+                    if content:
+                        lines.append(f"{role}: {content}")
+                return "\n".join(lines)
+            if cmd == "/export":
+                return "הייצוא עדיין אינו זמין בשלב זה."
+            return "הגדרות אדמיניסטרטוריות והעדפת שיחה יתווספו בשלבים הבאים."
+
         if cmd == "/pending":
-            return self._handle_pending_actions()
+            return self._handle_pending_actions(requester_id=requester_id)
 
         if cmd in {"/approve", "/deny"} and len(parts) >= 2:
             action_id = parts[1].strip().lower()
             if action_id:
                 decision = "כן" if cmd == "/approve" else "לא"
-                return self._handle_approval_reply(f"{action_id} {decision}") or (
+                return self._handle_approval_reply(
+                    f"{action_id} {decision}",
+                    requester_id=requester_id,
+                ) or (
                     f"לא נמצאה פעולה ממתינה עם מזהה {action_id}. "
                     "השתמש ב-/pending לרשימת הפעולות."
                 )
 
         if cmd == "/notify" and len(parts) >= 2:
             pref = parts[1]
+            notification_sender = sender_id
             if pref.lower() in {"none", "off", "clear", "unsubscribe"}:
                 self._session_store.clear_notification_preference(
-                    sender_id,
+                    notification_sender,
                     channel_type,
                 )
+                self._notification_recipients.pop(
+                    notification_sender,
+                    None,
+                )
                 return "Notification preferences cleared for this chat."
+            recipient = chat_id or requester_id or sender_id
             self._session_store.set_notification_preference(
-                sender_id, channel_type, pref
+                notification_sender,
+                channel_type,
+                pref,
+                recipient=recipient,
             )
+            self._notification_recipients[notification_sender] = recipient
             return f"Notifications will be sent to {pref}."
 
         if cmd == "/unsubscribe":
@@ -415,6 +640,7 @@ class ChannelBridge:
                 sender_id,
                 channel_type,
             )
+            self._notification_recipients.pop(sender_id, None)
             return "Notification preferences cleared for this chat."
 
         if cmd == "/sessions":
@@ -428,8 +654,8 @@ class ChannelBridge:
             rest = parts[2] if len(parts) > 2 else "status"
             return self._handle_agent_command(agent_id, rest)
 
-        # Unknown command — fall through to chat
-        return None
+        # Unknown commands must not be sent to the model or HA routing.
+        return "פקודה לא מוכרת. שלח /help לרשימת הפקודות הזמינות."
 
     def _handle_more(self, sender_id: str, channel_type: str) -> str:
         session = self._session_store.get_or_create(sender_id, channel_type)
@@ -439,12 +665,12 @@ class ChannelBridge:
             return pending
         return "No pending response."
 
-    def _handle_pending_actions(self) -> str:
+    def _handle_pending_actions(self, requester_id: str = "") -> str:
         try:
             from openjarvis.tools.proactive_tools import get_store
 
             store = self._approval_store or get_store()
-            pending = store.list_pending()
+            pending = store.list_pending(requester_id=requester_id)
         except Exception:
             logger.exception("Failed to list pending actions")
             return "לא הצלחתי לקרוא את רשימת הפעולות הממתינות."
@@ -514,7 +740,8 @@ class ChannelBridge:
         text = " ".join(str(content or "").lower().strip().split())
         if not text:
             return ""
-        if any(marker in text for marker in ("?", "לא ", "בלי ", "האם ", "אפשר ", "אל ")):
+        negation_markers = ("?", "לא ", "בלי ", "האם ", "אפשר ", "אל ")
+        if any(marker in text for marker in negation_markers):
             return ""
 
         turn_on = any(
@@ -571,11 +798,245 @@ class ChannelBridge:
             "return_response=true ו-wait=true. "
             "אל תשאל או תציע חלופות. לאחר תוצאת הכלי אמת את המצב אם אפשר "
             "וחזור תשובה עברית טבעית וקצרה בלבד. "
-            "הדלקה: אמור \"הדלקתי את <שם המכשיר בעברית>\" בלבד בלי entity_id או שמות כלי. "
+            "הדלקה: אמור \"הדלקתי את <שם המכשיר בעברית>\" "
+            "בלבד בלי entity_id או שמות כלי. "
             "כיבוי: אמור \"כיביתי את <שם המכשיר בעברית>\" בלבד. "
             "כישלון: אמור \"לא הצלחתי לבצע את הפעולה כרגע\". "
             "אל תשתמש ב-Markdown, JSON או שמות טכניים."
         )
+
+    def _alias_action_verified(
+        self,
+        alias_query: str,
+        tool_results: Any,
+    ) -> bool:
+        if not isinstance(tool_results, list) or not tool_results:
+            return False
+
+        expected_state = ""
+        if "service=turn_on" in alias_query:
+            expected_state = "on"
+        elif "service=turn_off" in alias_query:
+            expected_state = "off"
+        if not expected_state:
+            return False
+
+        entity_match = re.search(
+            r"\b(?:light|switch)\.[a-zA-Z0-9_-]+\b",
+            alias_query,
+        )
+        expected_entity_id = (
+            entity_match.group(0) if entity_match is not None else ""
+        )
+        if not expected_entity_id:
+            return False
+
+        def find_verified_entity_id(value: Any) -> str:
+            if isinstance(value, dict):
+                for key in ("entity_id", "verified_entity_id"):
+                    entity_id = value.get(key)
+                    if entity_id is not None:
+                        return str(entity_id).strip().lower()
+                for nested in value.values():
+                    nested_entity_id = find_verified_entity_id(nested)
+                    if nested_entity_id:
+                        return nested_entity_id
+            elif isinstance(value, list):
+                for nested in value:
+                    nested_entity_id = find_verified_entity_id(nested)
+                    if nested_entity_id:
+                        return nested_entity_id
+            elif isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except (json.JSONDecodeError, TypeError):
+                    return ""
+                if isinstance(parsed, (dict, list)):
+                    return find_verified_entity_id(parsed)
+            return ""
+
+        def find_verified_state(value: Any) -> str:
+            if isinstance(value, dict):
+                for key in ("verified_state", "state"):
+                    state = value.get(key)
+                    if state is not None:
+                        return str(state).strip().lower()
+                for nested in value.values():
+                    nested_state = find_verified_state(nested)
+                    if nested_state:
+                        return nested_state
+            elif isinstance(value, list):
+                for nested in value:
+                    nested_state = find_verified_state(nested)
+                    if nested_state:
+                        return nested_state
+            elif isinstance(value, str):
+                try:
+                    parsed = json.loads(value)
+                except (json.JSONDecodeError, TypeError):
+                    return ""
+                if isinstance(parsed, (dict, list)):
+                    return find_verified_state(parsed)
+            return ""
+
+        for tool_result in tool_results:
+            if not isinstance(tool_result, dict):
+                continue
+            if tool_result.get("success") is not True:
+                continue
+            tool_name = str(
+                tool_result.get("tool_name", "")
+            ).strip().lower()
+            if not (
+                "write" in tool_name
+                or "call_service" in tool_name
+                or "hassturn" in tool_name
+            ):
+                continue
+            arguments = tool_result.get("arguments", {})
+            argument_entity_id = ""
+            if isinstance(arguments, dict):
+                nested = arguments.get("arguments")
+                if isinstance(nested, dict):
+                    argument_entity_id = str(
+                        nested.get("entity_id", "")
+                    ).strip().lower()
+                else:
+                    argument_entity_id = str(
+                        arguments.get("entity_id", "")
+                    ).strip().lower()
+            if argument_entity_id and argument_entity_id != expected_entity_id:
+                continue
+            verified_entity_id = find_verified_entity_id(
+                tool_result.get("content")
+            )
+            if (
+                verified_entity_id
+                and verified_entity_id != expected_entity_id
+            ):
+                continue
+            verified_state = find_verified_state(tool_result.get("content"))
+            if verified_state == expected_state:
+                return True
+        return False
+
+    def _general_ha_tool_results_verified(
+        self,
+        tool_results: Any,
+    ) -> bool:
+        if not isinstance(tool_results, list):
+            return True
+
+        ha_results = [
+            item
+            for item in tool_results
+            if isinstance(item, dict)
+            and (
+                "ha_" in str(item.get("tool_name", "")).lower()
+                or "homeassistant" in str(item.get("tool_name", "")).lower()
+                or str(item.get("tool_name", "")).lower().startswith("hass")
+            )
+        ]
+        if not ha_results:
+            return True
+
+        for tool_result in ha_results:
+            if tool_result.get("success") is not True:
+                return False
+
+            tool_name = str(tool_result.get("tool_name", "")).lower()
+            if "write" not in tool_name and "call_service" not in tool_name:
+                continue
+
+            expected_state = ""
+            argument_entity_id = ""
+            arguments = tool_result.get("arguments", {})
+            if isinstance(arguments, dict):
+                nested = arguments.get("arguments")
+                if isinstance(nested, dict):
+                    service = str(nested.get("service", "")).strip().lower()
+                    argument_entity_id = str(
+                        nested.get("entity_id", "")
+                    ).strip().lower()
+                    if service == "turn_on":
+                        expected_state = "on"
+                    elif service == "turn_off":
+                        expected_state = "off"
+                else:
+                    service = str(arguments.get("service", "")).strip().lower()
+                    argument_entity_id = str(
+                        arguments.get("entity_id", "")
+                    ).strip().lower()
+                    if service == "turn_on":
+                        expected_state = "on"
+                    elif service == "turn_off":
+                        expected_state = "off"
+
+            content = tool_result.get("content")
+            parsed: Any = content
+            if isinstance(content, str):
+                try:
+                    parsed = json.loads(content)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = {}
+
+            def find_entity(value: Any) -> str:
+                if isinstance(value, dict):
+                    for key in ("entity_id", "verified_entity_id"):
+                        entity_id = value.get(key)
+                        if entity_id is not None:
+                            return str(entity_id).strip().lower()
+                    for nested in value.values():
+                        nested_entity = find_entity(nested)
+                        if nested_entity:
+                            return nested_entity
+                elif isinstance(value, list):
+                    for nested in value:
+                        nested_entity = find_entity(nested)
+                        if nested_entity:
+                            return nested_entity
+                return ""
+
+            if not argument_entity_id:
+                return False
+            verified_entity_id = find_entity(parsed)
+            if verified_entity_id and verified_entity_id != argument_entity_id:
+                return False
+
+            def find_state(value: Any) -> str:
+                if isinstance(value, dict):
+                    for key in ("verified_state", "state"):
+                        state = value.get(key)
+                        if state is not None:
+                            return str(state).strip().lower()
+                    for nested in value.values():
+                        nested_state = find_state(nested)
+                        if nested_state:
+                            return nested_state
+                elif isinstance(value, list):
+                    for nested in value:
+                        nested_state = find_state(nested)
+                        if nested_state:
+                            return nested_state
+                return ""
+
+            if isinstance(parsed, (dict, list)):
+                verified_state = find_state(parsed)
+                verified_states = {
+                    "on",
+                    "off",
+                    "open",
+                    "closed",
+                    "locked",
+                    "unlocked",
+                }
+                if verified_state not in verified_states:
+                    return False
+                if expected_state and verified_state != expected_state:
+                    return False
+            else:
+                return False
+        return True
 
     def _handle_chat(
         self,
@@ -583,8 +1044,18 @@ class ChannelBridge:
         content: str,
         channel_type: str,
         max_length: int,
+        requester_id: str = "",
+        stored_user_content: str = "",
+        correlation_id: str = "",
     ) -> str:
-        self._session_store.append_message(sender_id, channel_type, "user", content)
+        stored_content = stored_user_content or content
+        self._session_store.append_message(
+            sender_id,
+            channel_type,
+            "user",
+            stored_content,
+            correlation_id=correlation_id,
+        )
 
         session = self._session_store.get_or_create(sender_id, channel_type)
         history = session.get("conversation_history", [])
@@ -601,14 +1072,56 @@ class ChannelBridge:
         alias_query = self._resolve_smart_home_alias_query(content)
         if alias_query:
             try:
-                result = (
-                    self._system.ask(
-                        alias_query,
-                        prior_messages=prior_messages,
-                    )
+                before_tool_call = (
+                    getattr(self._system, "before_tool_call", None)
                     if self._system is not None
                     else None
                 )
+                set_requester = getattr(before_tool_call, "set_requester", None)
+                if callable(set_requester):
+                    set_requester(requester_id)
+                approval_tools = list(
+                    getattr(self._system, "tools", []) or []
+                )
+                approval_tools.extend(
+                    getattr(self._system, "mcp_tools", []) or []
+                )
+                for approval_tool in approval_tools:
+                    set_tool_requester = getattr(
+                        approval_tool,
+                        "set_requester",
+                        None,
+                    )
+                    if callable(set_tool_requester):
+                        set_tool_requester(requester_id)
+                try:
+                    result = (
+                        self._system.ask(
+                            alias_query,
+                            prior_messages=prior_messages,
+                            timeout=_OLLAMA_REQUEST_TIMEOUT_SECONDS,
+                            requester_id=requester_id,
+                            chat_id=(
+                                sender_id.rsplit(":chat:", 1)[1]
+                                if ":chat:" in sender_id
+                                else ""
+                            ),
+                            correlation_id=correlation_id,
+                        )
+                        if self._system is not None
+                        else None
+                    )
+                finally:
+                    if callable(set_requester):
+                        set_requester("")
+                    for approval_tool in approval_tools:
+                        clear_tool_requester = getattr(
+                            approval_tool,
+                            "set_requester",
+                            None,
+                        )
+                        if callable(clear_tool_requester):
+                            clear_tool_requester("")
                 response_text = (
                     result.get("content", str(result))
                     if isinstance(result, dict)
@@ -616,14 +1129,26 @@ class ChannelBridge:
                 )
             except Exception:
                 logger.exception("Smart-home alias routing failed")
-                error_msg = "Sorry, I couldn't process that smart-home command right now."
+                error_msg = _EMPTY_RESPONSE_FALLBACK
                 self._session_store.append_message(
-                    sender_id, channel_type, "assistant", error_msg
+                    sender_id,
+                    channel_type,
+                    "assistant",
+                    error_msg,
+                    correlation_id=correlation_id,
+                    action_outcome="failed",
                 )
                 return error_msg
 
-            if not response_text:
-                response_text = "לא התקבלה תשובה מכלי הבית החכם."
+            tool_results = (
+                result.get("tool_results", [])
+                if isinstance(result, dict)
+                else []
+            )
+            if not self._alias_action_verified(alias_query, tool_results):
+                response_text = "לא הצלחתי לבצע את הפעולה כרגע. לא אומתה תוצאת המכשיר."
+            else:
+                response_text = _normalize_channel_response(response_text)
             if len(response_text) > max_length:
                 self._session_store.set_pending_response(
                     sender_id,
@@ -640,6 +1165,12 @@ class ChannelBridge:
                 channel_type,
                 "assistant",
                 response_text,
+                correlation_id=correlation_id,
+                action_outcome=(
+                    "verified"
+                    if "לא אומתה" not in response_text
+                    else "unverified"
+                ),
             )
             return response_text
 
@@ -647,32 +1178,100 @@ class ChannelBridge:
         if self._deep_research_agent is not None:
             try:
                 result = self._deep_research_agent.run(content)
-                response_text = result.content or "No results found."
+                response_text = _normalize_channel_response(
+                    result.content if hasattr(result, "content") else ""
+                )
             except Exception as exc:
                 logger.error("DeepResearch agent failed: %s", exc)
-                response_text = f"Research error: {exc}"
+                response_text = _EMPTY_RESPONSE_FALLBACK
         elif self._system is not None:
             try:
-                result = self._system.ask(
-                    content,
-                    prior_messages=prior_messages,
+                before_tool_call = getattr(
+                    self._system,
+                    "before_tool_call",
+                    None,
                 )
-                response_text = result.get("content", str(result))
+                set_requester = getattr(
+                    before_tool_call,
+                    "set_requester",
+                    None,
+                )
+                if callable(set_requester):
+                    set_requester(requester_id)
+                approval_tools = list(
+                    getattr(self._system, "tools", []) or []
+                )
+                approval_tools.extend(
+                    getattr(self._system, "mcp_tools", []) or []
+                )
+                for approval_tool in approval_tools:
+                    set_tool_requester = getattr(
+                        approval_tool,
+                        "set_requester",
+                        None,
+                    )
+                    if callable(set_tool_requester):
+                        set_tool_requester(requester_id)
+                try:
+                    result = self._system.ask(
+                        content,
+                        prior_messages=prior_messages,
+                        timeout=_OLLAMA_REQUEST_TIMEOUT_SECONDS,
+                        requester_id=requester_id,
+                        chat_id=(
+                            sender_id.rsplit(":chat:", 1)[1]
+                            if ":chat:" in sender_id
+                            else ""
+                        ),
+                        correlation_id=correlation_id,
+                    )
+                finally:
+                    if callable(set_requester):
+                        set_requester("")
+                    for approval_tool in approval_tools:
+                        clear_tool_requester = getattr(
+                            approval_tool,
+                            "set_requester",
+                            None,
+                        )
+                        if callable(clear_tool_requester):
+                            clear_tool_requester("")
+                response_text = (
+                    result.get("content", str(result))
+                    if isinstance(result, dict)
+                    else str(result or "")
+                )
+                response_text = _normalize_channel_response(response_text)
+                tool_results = (
+                    result.get("tool_results", [])
+                    if isinstance(result, dict)
+                    else []
+                )
+                if not self._general_ha_tool_results_verified(tool_results):
+                    response_text = (
+                        "לא הצלחתי לאמת את תוצאת הפעולה או המכשיר כרגע."
+                    )
             except Exception:
                 logger.exception("Error in JarvisSystem.ask()")
-                error_msg = (
-                    "Sorry, I couldn't process that right now. Try again in a moment."
-                )
+                error_msg = _EMPTY_RESPONSE_FALLBACK
                 self._session_store.append_message(
-                    sender_id, channel_type, "assistant", error_msg
+                    sender_id,
+                    channel_type,
+                    "assistant",
+                    error_msg,
+                    correlation_id=correlation_id,
+                    action_outcome="failed",
                 )
                 return error_msg
         else:
-            error_msg = (
-                "Sorry, I couldn't process that right now. Try again in a moment."
-            )
+            error_msg = _EMPTY_RESPONSE_FALLBACK
             self._session_store.append_message(
-                sender_id, channel_type, "assistant", error_msg
+                sender_id,
+                channel_type,
+                "assistant",
+                error_msg,
+                correlation_id=correlation_id,
+                action_outcome="failed",
             )
             return error_msg
 
@@ -681,7 +1280,12 @@ class ChannelBridge:
             sender_id, channel_type, response_text, max_length
         )
         self._session_store.append_message(
-            sender_id, channel_type, "assistant", response_text
+            sender_id,
+            channel_type,
+            "assistant",
+            response_text,
+            correlation_id=correlation_id,
+            action_outcome="responded",
         )
         return formatted
 
@@ -728,17 +1332,36 @@ class ChannelBridge:
             last = self._notification_timestamps.get(event_key, 0)
             if now - last < 300:
                 return
-            self._notification_timestamps[event_key] = now
 
         message = self._format_notification(event)
         if not message:
             return
 
         targets = self._session_store.get_notification_targets()
+        delivered_any = False
         for target in targets:
             pref_channel = target["preferred_notification_channel"]
             sender_id = target["sender_id"]
-            self._send_notification(pref_channel, sender_id, message)
+            recipient = (
+                self._notification_recipients.get(sender_id)
+                or target.get("notification_recipient")
+                or sender_id
+            )
+            if (
+                pref_channel == "telegram"
+                and str(recipient).startswith("telegram:user:")
+                and ":chat:" in str(recipient)
+            ):
+                recipient = str(recipient).rsplit(":chat:", 1)[1]
+            if self._send_notification(
+                pref_channel,
+                recipient,
+                message,
+            ):
+                delivered_any = True
+        if delivered_any:
+            with self._notification_lock:
+                self._notification_timestamps[event_key] = now
 
     def _format_notification(  # noqa: ANN201
         self,
@@ -767,7 +1390,7 @@ class ChannelBridge:
         channel_type: str,
         sender_id: str,
         message: str,
-    ) -> None:
+    ) -> bool:
         try:
             delivered = self.send_to(channel_type, sender_id, message)
             if not delivered:
@@ -776,5 +1399,8 @@ class ChannelBridge:
                     channel_type,
                     sender_id,
                 )
+                return False
+            return True
         except Exception:
             logger.exception("Failed to send notification to %s", channel_type)
+            return False

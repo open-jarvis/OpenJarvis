@@ -269,7 +269,7 @@ class TestAskModelResolution:
             cfg.agent.default_agent = ""
             result = CliRunner().invoke(cli, ["ask", "hi"])
         assert result.exit_code == 0, result.output
-        assert engine.generate.call_args.kwargs["model"] == "llama3.2:3b"
+        assert engine.generate.call_args.kwargs["model"] == "qwen2.5-coder:7b"
 
     def test_cli_route_flag_overrides_config(self) -> None:
         """The --route flag enables router even when learning is disabled in config."""

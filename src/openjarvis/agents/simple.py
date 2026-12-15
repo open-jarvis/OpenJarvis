@@ -25,8 +25,13 @@ class SimpleAgent(BaseAgent):
         self._emit_turn_start(input)
 
         messages = self._build_messages(input, context)
-        result = self._generate(messages)
-        content = result.get("content", "")
+        result = self._generate(messages, **kwargs)
+        content = self._check_continuation(
+            result,
+            messages,
+            **kwargs,
+        )
+        content = self._strip_think_tags(content)
 
         self._emit_turn_end(content_length=len(content))
 

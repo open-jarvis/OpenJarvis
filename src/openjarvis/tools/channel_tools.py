@@ -34,7 +34,11 @@ class ChannelSendTool(BaseTool):
                 "properties": {
                     "channel": {
                         "type": "string",
-                        "description": "Target chat/channel ID to send to.",
+                        "description": "Channel type: telegram, slack, discord, etc.",
+                    },
+                    "recipient": {
+                        "type": "string",
+                        "description": "Native recipient/chat/channel ID.",
                     },
                     "content": {
                         "type": "string",
@@ -58,6 +62,7 @@ class ChannelSendTool(BaseTool):
                 success=False,
             )
         target = params.get("channel", "")
+        recipient = params.get("recipient", "")
         content = params.get("content", "")
         if not target or not content:
             return ToolResult(
@@ -65,12 +70,34 @@ class ChannelSendTool(BaseTool):
                 content="Both 'channel' and 'content' are required.",
                 success=False,
             )
-        try:
-            ok = self._channel.send(
-                target,
-                content,
-                conversation_id=params.get("conversation_id", ""),
+        if target == "telegram" and not recipient:
+            return ToolResult(
+                tool_name="channel_send",
+                content="A Telegram recipient/chat ID is required.",
+                success=False,
             )
+        try:
+            send_to = getattr(self._channel, "send_to", None)
+            if recipient and callable(send_to):
+                ok = send_to(
+                    target,
+                    recipient,
+                    content,
+                    conversation_id=params.get("conversation_id", ""),
+                )
+            else:
+                if recipient:
+                    ok = self._channel.send(
+                        recipient,
+                        content,
+                        conversation_id=params.get("conversation_id", ""),
+                    )
+                else:
+                    ok = self._channel.send(
+                        target,
+                        content,
+                        conversation_id=params.get("conversation_id", ""),
+                    )
             if ok:
                 return ToolResult(
                     tool_name="channel_send",

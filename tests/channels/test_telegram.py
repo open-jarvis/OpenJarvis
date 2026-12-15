@@ -109,6 +109,20 @@ class TestInit:
             ch = TelegramChannel(bot_token="test-token")
         assert ch._allowed_chat_ids == "111,222"
 
+    def test_allowed_user_ids_constructor_and_env_fallback(self):
+        ch = TelegramChannel(
+            bot_token="test-token",
+            allowed_user_ids="111,222",
+        )
+        assert ch._allowed_user_ids == "111,222"
+
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_ALLOWED_USER_IDS": "333,444"},
+        ):
+            env_ch = TelegramChannel(bot_token="test-token")
+        assert env_ch._allowed_user_ids == "333,444"
+
     def test_constructor_token(self):
         ch = TelegramChannel(bot_token="my-token")
         assert ch._token == "my-token"
@@ -170,6 +184,43 @@ class TestSend:
             result = ch.send("12345678", "Hello!")
             assert result is False
 
+    def test_send_retries_429_with_retry_after(self):
+        ch = TelegramChannel(bot_token="123:ABC")
+
+        rate_limited = MagicMock()
+        rate_limited.status_code = 429
+        rate_limited.headers = {"Retry-After": "0"}
+
+        success = MagicMock()
+        success.status_code = 200
+        success.headers = {}
+
+        with (
+            patch("httpx.post", side_effect=[rate_limited, success]) as mock_post,
+            patch("openjarvis.channels.telegram.time.sleep") as mock_sleep,
+        ):
+            result = ch.send("12345678", "Hello!")
+
+        assert result is True
+        assert mock_post.call_count == 2
+        mock_sleep.assert_called_once()
+
+    def test_send_stops_after_bounded_429_retries(self):
+        ch = TelegramChannel(bot_token="123:ABC")
+
+        rate_limited = MagicMock()
+        rate_limited.status_code = 429
+        rate_limited.headers = {"Retry-After": "0"}
+
+        with (
+            patch("httpx.post", return_value=rate_limited) as mock_post,
+            patch("openjarvis.channels.telegram.time.sleep"),
+        ):
+            result = ch.send("12345678", "Hello!")
+
+        assert result is False
+        assert mock_post.call_count == 3
+
     def test_send_exception(self):
         ch = TelegramChannel(bot_token="123:ABC")
 
@@ -212,6 +263,15 @@ class TestSend:
             assert payload["chat_id"] == "12345678"
             # conversation_id becomes the reply reference, not the chat id.
             assert payload["reply_to_message_id"] == "55"
+
+    def test_send_whitespace_content_returns_false_without_request(self):
+        ch = TelegramChannel(bot_token="123:ABC")
+
+        with patch("httpx.post") as mock_post:
+            result = ch.send("12345678", " \n\t ")
+
+        assert result is False
+        mock_post.assert_not_called()
 
     def test_send_empty_content_returns_false_without_request(self):
         """Regression for #783: textwrap.wrap("") returns an empty list,
@@ -459,7 +519,7 @@ class TestDisconnectStopsRealListener:
             running = False
 
             async def start_polling(self, *, drop_pending_updates):
-                assert drop_pending_updates is True
+                assert drop_pending_updates is False
                 await run_stage("start_polling")
                 self.running = True
 
@@ -666,6 +726,41 @@ class TestDisconnectStopsRealListener:
         assert ch.status() == ChannelStatus.DISCONNECTED
 
 
+@pytest.mark.asyncio
+async def test_channel_message_dispatch_does_not_run_handler_on_event_loop():
+    ch = TelegramChannel(bot_token="tok")
+    release = threading.Event()
+    worker_threads: list[int] = []
+
+    def handler(_cm):
+        worker_threads.append(threading.get_ident())
+        release.wait(timeout=2)
+
+    ch.on_message(handler)
+    cm = SimpleNamespace(
+        channel="telegram",
+        sender="111",
+        content="hello",
+        message_id="1",
+        conversation_id="-222",
+    )
+
+    task = asyncio.create_task(
+        ch._handle_channel_message(
+            cm,
+            asyncio.Lock(),
+        )
+    )
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    await asyncio.sleep(0.02)
+    release.set()
+    await task
+
+    assert worker_threads
+    assert worker_threads[0] != threading.get_ident()
+
+
 class TestAllowedChatIds:
     """Tests for the allowed_chat_ids enforcement in _poll_loop."""
 
@@ -691,16 +786,51 @@ class TestAllowedChatIds:
             message_id="1",
             conversation_id=chat_id,
         )
-        # Directly exercise the allow-list logic (mirrors _handle_msg body)
-        if ch._allowed_chat_ids:
-            _allowed = {
-                cid.strip() for cid in ch._allowed_chat_ids.split(",") if cid.strip()
+        if not ch._is_update_allowed(
+            cm.conversation_id,
+            cm.sender,
+        ):
+            return False
+        if ch._allowed_user_ids:
+            _allowed_users = {
+                uid.strip()
+                for uid in ch._allowed_user_ids.split(",")
+                if uid.strip()
             }
-            if cm.conversation_id not in _allowed:
-                return False  # would return inside _handle_msg
+            if cm.sender not in _allowed_users:
+                return False
         for handler in ch._handlers:
             handler(cm)
         return True
+
+    def test_missing_sender_is_rejected_even_without_allowlist(self):
+        ch = TelegramChannel(bot_token="tok")
+        assert ch._is_update_allowed("-222", "", "group") is False
+
+    def test_group_chat_requires_explicit_sender_allowlist(self):
+        ch = TelegramChannel(
+            bot_token="tok",
+            allowed_chat_ids="-222",
+        )
+        assert ch._is_update_allowed("-222", "111", "group") is False
+
+        ch._allowed_user_ids = "111"
+        assert ch._is_update_allowed("-222", "111", "group") is True
+
+    def test_private_chat_can_use_chat_allowlist(self):
+        ch = TelegramChannel(
+            bot_token="tok",
+            allowed_chat_ids="111",
+        )
+        assert ch._is_update_allowed("111", "111", "private") is True
+
+    def test_session_locks_are_per_session(self):
+        ch = TelegramChannel(bot_token="tok")
+        first = ch._get_session_lock("telegram:111:-222")
+        first_again = ch._get_session_lock("telegram:111:-222")
+        second = ch._get_session_lock("telegram:222:-222")
+        assert first is first_again
+        assert first is not second
 
     def test_no_allowlist_accepts_any(self):
         """When allowed_chat_ids is empty every chat is dispatched."""
@@ -719,6 +849,15 @@ class TestAllowedChatIds:
         dispatched = self._invoke_handle_msg(ch, "111")
         assert dispatched is True
         handler.assert_called_once()
+
+    def test_allowed_user_id_rejects_unlisted_sender(self):
+        ch = TelegramChannel(
+            bot_token="tok",
+            allowed_chat_ids="",
+            allowed_user_ids="111",
+        )
+        assert ch._is_update_allowed("-333", "111") is True
+        assert ch._is_update_allowed("-333", "222") is False
 
     def test_allowlist_blocks_unlisted_chat(self):
         """A chat ID not in the allow-list is silently dropped (not dispatched)."""

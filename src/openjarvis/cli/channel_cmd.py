@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional
 
 import click
@@ -45,6 +46,12 @@ def _get_channel(
         )
         if allowed_chat_ids:
             kwargs["allowed_chat_ids"] = allowed_chat_ids
+        allowed_user_ids = (
+            getattr(tc, "allowed_user_ids", "")
+            or os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
+        )
+        if allowed_user_ids:
+            kwargs["allowed_user_ids"] = allowed_user_ids
         if hasattr(tc, "parse_mode"):
             kwargs["parse_mode"] = tc.parse_mode
     elif key == "discord":
@@ -157,8 +164,6 @@ def _get_channel(
             False,
         )
     elif key == "sendblue":
-        import os
-
         kwargs["api_key_id"] = os.environ.get("SENDBLUE_API_KEY_ID", "")
         kwargs["api_secret_key"] = os.environ.get("SENDBLUE_API_SECRET_KEY", "")
         kwargs["from_number"] = os.environ.get("SENDBLUE_FROM_NUMBER", "")

@@ -397,6 +397,28 @@ def create_app(
         if alive:
             logger.warning("Managed workers did not stop during shutdown: %s", alive)
 
+        close_bridge_session_store = getattr(
+            channel_bridge,
+            "close_session_store",
+            None,
+        )
+        if callable(close_bridge_session_store):
+            try:
+                close_bridge_session_store()
+            except Exception:
+                logger.debug(
+                    "Channel bridge session-store close failed",
+                    exc_info=True,
+                )
+
+        engine = getattr(app.state, "engine", None)
+        close_engine = getattr(engine, "close", None)
+        if callable(close_engine):
+            try:
+                close_engine()
+            except Exception:
+                logger.debug("Inference engine close failed", exc_info=True)
+
         # A backend created by ``serve`` or lazily by a managed route belongs
         # to this app process. Close it only after every tracked consumer has
         # been drained; injected/borrowed backends remain the caller's concern.

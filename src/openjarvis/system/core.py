@@ -90,7 +90,6 @@ class JarvisSystem:
     # older positional JarvisSystem(...) calls retain their original meaning.
     mcp_tools: List[BaseTool] = field(default_factory=list)
     rate_limiter: Optional[Any] = None
-    before_tool_call: Optional[Any] = None
 
     @property
     def security(self) -> SecurityContext:
@@ -143,6 +142,10 @@ class JarvisSystem:
         context: bool = True,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+        requester_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
         agent: Optional[str] = None,
         tools: Optional[List[str]] = None,
         system_prompt: Optional[str] = None,
@@ -154,6 +157,10 @@ class JarvisSystem:
             context=context,
             temperature=temperature,
             max_tokens=max_tokens,
+            timeout=timeout,
+            requester_id=requester_id,
+            chat_id=chat_id,
+            correlation_id=correlation_id,
             agent=agent,
             tools=tools,
             system_prompt=system_prompt,
@@ -179,6 +186,7 @@ class JarvisSystem:
         system_prompt=None,
         operator_id=None,
         prior_messages=None,
+        timeout=None,
     ) -> Dict[str, Any]:
         return self._get_orchestrator()._run_agent(
             query,
@@ -190,6 +198,7 @@ class JarvisSystem:
             system_prompt=system_prompt,
             operator_id=operator_id,
             prior_messages=prior_messages,
+            timeout=timeout,
         )
 
     def wire_channel(self, channel_bridge: Any) -> None:
@@ -205,6 +214,20 @@ class JarvisSystem:
             A connected :class:`~openjarvis.channels._stubs.BaseChannel`
             instance whose ``on_message`` method accepts a callable.
         """
+        # ChannelBridge already owns the application routing and wraps this
+        # JarvisSystem as ``system=``.  Registering a second JarvisSystem
+        # handler on it would route and send every update twice.  Only wire
+        # direct BaseChannel implementations through this legacy closure.
+        try:
+            from openjarvis.server.channel_bridge import ChannelBridge
+
+            if isinstance(channel_bridge, ChannelBridge):
+                channel_bridge._system = self
+                self.channel_backend = channel_bridge
+                return
+        except Exception:
+            pass
+
         from openjarvis.core.types import Message
         from openjarvis.sessions.session import SessionStore
 
@@ -243,6 +266,7 @@ class JarvisSystem:
                         context=False,
                         agent=_system.agent_name,
                         prior_messages=prior_msgs,
+                        timeout=60.0,
                     )
                     reply = result.get("content", "")
                 else:
@@ -250,11 +274,15 @@ class JarvisSystem:
                         cm.content,
                         context=False,
                         prior_messages=prior_msgs,
+                        timeout=60.0,
                     )
                     reply = result.get("content", "")
             except Exception:
                 logger.exception("Channel message handler error")
-                reply = "Sorry, I encountered an error processing your message."
+                reply = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+
+            if not str(reply or "").strip():
+                reply = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
 
             try:
                 _system.session_store.save_message(

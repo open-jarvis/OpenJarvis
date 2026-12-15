@@ -298,6 +298,21 @@ class DeepResearchAgent(ToolUsingAgent):
                     id=tc["id"],
                     name=_tc_name(tc),
                     arguments=_tc_args(tc),
+                    requester_id=(
+                        context.metadata.get("requester_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    chat_id=(
+                        context.metadata.get("chat_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    correlation_id=(
+                        context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
                 )
                 for tc in tool_calls_raw
             ]
@@ -315,6 +330,21 @@ class DeepResearchAgent(ToolUsingAgent):
                     id=tc_raw["id"],
                     name=_tc_name(tc_raw),
                     arguments=_tc_args(tc_raw),
+                    requester_id=(
+                        context.metadata.get("requester_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    chat_id=(
+                        context.metadata.get("chat_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    correlation_id=(
+                        context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
                 )
 
                 # Loop guard check before execution

@@ -258,6 +258,9 @@ class MonitorOperativeAgent(ToolUsingAgent):
             gen_kwargs: dict[str, Any] = {}
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
+            request_timeout = kwargs.get("timeout")
+            if request_timeout is not None:
+                gen_kwargs["timeout"] = request_timeout
 
             result = self._generate(messages, **gen_kwargs)
             usage = result.get("usage", {})
@@ -275,6 +278,21 @@ class MonitorOperativeAgent(ToolUsingAgent):
                         id=tc.get("id", f"call_{i}"),
                         name=tc.get("name", ""),
                         arguments=tc.get("arguments", "{}"),
+                        requester_id=(
+                            context.metadata.get("requester_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        chat_id=(
+                            context.metadata.get("chat_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        correlation_id=(
+                            context.metadata.get("correlation_id", "")
+                            if context is not None
+                            else ""
+                        ),
                     )
                     for i, tc in enumerate(raw_tool_calls)
                 ]
@@ -295,6 +313,21 @@ class MonitorOperativeAgent(ToolUsingAgent):
                         id=f"text_call_{turns}",
                         name=action,
                         arguments=action_input,
+                        requester_id=(
+                            context.metadata.get("requester_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        chat_id=(
+                            context.metadata.get("chat_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        correlation_id=(
+                            context.metadata.get("correlation_id", "")
+                            if context is not None
+                            else ""
+                        ),
                     )
                     tool_result = self._executor.execute(tc)
                     all_tool_results.append(tool_result)
@@ -311,8 +344,37 @@ class MonitorOperativeAgent(ToolUsingAgent):
                     continue
 
                 # No tool calls at all -> check continuation, then final answer
-                content = self._check_continuation(result, messages)
-                break
+                content = self._check_continuation(
+                    result,
+                    messages,
+                    **gen_kwargs,
+                )
+                raw_tool_calls = result.get("tool_calls", [])
+                if not raw_tool_calls:
+                    break
+                tool_calls = [
+                    ToolCall(
+                        id=tc.get("id", f"call_{turns}_{i}"),
+                        name=tc.get("name", ""),
+                        arguments=tc.get("arguments", "{}"),
+                        requester_id=(
+                            context.metadata.get("requester_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        chat_id=(
+                            context.metadata.get("chat_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        correlation_id=(
+                            context.metadata.get("correlation_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                    )
+                    for i, tc in enumerate(raw_tool_calls)
+                ]
 
             # Execute each native tool call
             tool_calls_to_exec = tool_calls

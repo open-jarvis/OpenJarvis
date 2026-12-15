@@ -42,6 +42,21 @@ class TestGetOrCreate:
         assert len(twilio_session["conversation_history"]) == 1
         assert len(slack_session["conversation_history"]) == 0
 
+    def test_legacy_chat_history_is_not_assigned_to_a_new_sender(self, store):
+        store.get_or_create("-222", "telegram")
+        store.append_message("-222", "telegram", "user", "legacy group history")
+
+        composite = store.get_or_create(
+            "telegram:user:111:chat:-222",
+            "telegram",
+        )
+
+        assert composite["conversation_history"] == []
+        legacy = store.get_or_create("-222", "telegram")
+        assert legacy["conversation_history"][0]["content"] == (
+            "legacy group history"
+        )
+
 
 class TestAppendMessage:
     def test_appends_message(self, store):
@@ -124,12 +139,33 @@ class TestAppendMessage:
         assert session["conversation_history"][0]["content"] == "msg 5"
 
 
+class TestUpdateReceipts:
+    def test_update_id_is_claimed_once(self, store):
+        assert store.claim_update("telegram", "update-55") is True
+        assert store.claim_update("telegram", "update-55") is False
+        assert store.claim_update("telegram", "update-56") is True
+
+
 class TestNotificationPreference:
     def test_set_and_get(self, store):
         store.get_or_create("user1", "twilio")
         store.set_notification_preference("user1", "twilio", "slack")
         session = store.get_or_create("user1", "twilio")
         assert session["preferred_notification_channel"] == "slack"
+
+    def test_native_recipient_is_persisted(self, store):
+        store.get_or_create("telegram:user:111:chat:-222", "telegram")
+        store.set_notification_preference(
+            "telegram:user:111:chat:-222",
+            "telegram",
+            "telegram",
+            recipient="-222",
+        )
+        session = store.get_or_create(
+            "telegram:user:111:chat:-222",
+            "telegram",
+        )
+        assert session["notification_recipient"] == "-222"
 
 
 class TestPendingResponse:

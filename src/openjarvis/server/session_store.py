@@ -61,6 +61,7 @@ class SessionStore:
                 channel_type                 TEXT    NOT NULL,
                 conversation_history         TEXT    NOT NULL DEFAULT '[]',
                 preferred_notification_channel TEXT,
+                notification_recipient       TEXT,
                 pending_response             TEXT,
                 created_at                   TIMESTAMP DEFAULT (datetime('now')),
                 updated_at                   TIMESTAMP DEFAULT (datetime('now')),
@@ -68,8 +69,27 @@ class SessionStore:
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
                 ON channel_sessions (updated_at);
+            CREATE TABLE IF NOT EXISTS channel_update_receipts (
+                channel_type TEXT NOT NULL,
+                update_id TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT (datetime('now')),
+                PRIMARY KEY (channel_type, update_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_update_receipts_created_at
+                ON channel_update_receipts (created_at);
             """
         )
+        columns = {
+            row[1]
+            for row in self._db.execute(
+                "PRAGMA table_info(channel_sessions)"
+            ).fetchall()
+        }
+        if "notification_recipient" not in columns:
+            self._db.execute(
+                "ALTER TABLE channel_sessions "
+                "ADD COLUMN notification_recipient TEXT"
+            )
         self._db.commit()
 
     @_db_locked
@@ -82,22 +102,7 @@ class SessionStore:
         self._db.execute(
             "UPDATE channel_sessions "
             "SET preferred_notification_channel = NULL, "
-            "updated_at = datetime('now') "
-            "WHERE sender_id = ? AND channel_type = ?",
-            (sender_id, channel_type),
-        )
-        self._db.commit()
-
-    @_db_locked
-    def clear_notification_preference(
-        self,
-        sender_id: str,
-        channel_type: str,
-    ) -> None:
-        """Clear the notification destination for a channel session."""
-        self._db.execute(
-            "UPDATE channel_sessions "
-            "SET preferred_notification_channel = NULL, "
+            "notification_recipient = NULL, "
             "updated_at = datetime('now') "
             "WHERE sender_id = ? AND channel_type = ?",
             (sender_id, channel_type),
@@ -107,6 +112,25 @@ class SessionStore:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @_db_locked
+    def claim_update(self, channel_type: str, update_id: str) -> bool:
+        """Atomically claim a channel update ID for one-time processing."""
+        channel_type = str(channel_type or "").strip()
+        update_id = str(update_id or "").strip()
+        if not channel_type or not update_id:
+            return True
+        self._db.execute(
+            "DELETE FROM channel_update_receipts "
+            "WHERE created_at < datetime('now', '-7 days')"
+        )
+        cursor = self._db.execute(
+            "INSERT OR IGNORE INTO channel_update_receipts "
+            "(channel_type, update_id) VALUES (?, ?)",
+            (channel_type, update_id),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
 
     @_db_locked
     def get_or_create(self, sender_id: str, channel_type: str) -> Dict[str, Any]:
@@ -125,6 +149,7 @@ class SessionStore:
                 "channel_type": channel_type,
                 "conversation_history": [],
                 "preferred_notification_channel": None,
+                "notification_recipient": None,
                 "pending_response": None,
             }
         return {
@@ -132,6 +157,7 @@ class SessionStore:
             "channel_type": row["channel_type"],
             "conversation_history": json.loads(row["conversation_history"]),
             "preferred_notification_channel": row["preferred_notification_channel"],
+            "notification_recipient": row["notification_recipient"],
             "pending_response": row["pending_response"],
         }
 
@@ -142,6 +168,9 @@ class SessionStore:
         channel_type: str,
         role: str,
         content: str,
+        *,
+        correlation_id: str = "",
+        action_outcome: str = "",
     ) -> None:
         self._db.execute("BEGIN IMMEDIATE")
         try:
@@ -154,7 +183,15 @@ class SessionStore:
                 self._db.rollback()
                 return
             history: List[Dict[str, str]] = json.loads(row["conversation_history"])
-            history.append({"role": role, "content": content})
+            entry: Dict[str, str] = {
+                "role": role,
+                "content": content,
+            }
+            if correlation_id:
+                entry["correlation_id"] = correlation_id
+            if action_outcome:
+                entry["action_outcome"] = action_outcome
+            history.append(entry)
             if len(history) > _MAX_HISTORY_TURNS:
                 history = history[-_MAX_HISTORY_TURNS:]
             self._db.execute(
@@ -175,13 +212,15 @@ class SessionStore:
         sender_id: str,
         channel_type: str,
         preferred: str,
+        recipient: str = "",
     ) -> None:
         self._db.execute(
             "UPDATE channel_sessions "
             "SET preferred_notification_channel = ?, "
+            "notification_recipient = ?, "
             "updated_at = datetime('now') "
             "WHERE sender_id = ? AND channel_type = ?",
-            (preferred, sender_id, channel_type),
+            (preferred, recipient or None, sender_id, channel_type),
         )
         self._db.commit()
 
@@ -232,7 +271,7 @@ class SessionStore:
         """Return all senders with a notification channel."""
         rows = self._db.execute(
             "SELECT sender_id, channel_type, "
-            "preferred_notification_channel "
+            "preferred_notification_channel, notification_recipient "
             "FROM channel_sessions "
             "WHERE preferred_notification_channel IS NOT NULL"
         ).fetchall()

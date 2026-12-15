@@ -66,6 +66,9 @@ class ToolCall:
     id: str
     name: str
     arguments: str  # JSON string
+    requester_id: str = ""
+    chat_id: str = ""
+    correlation_id: str = ""
 
 
 @dataclass(slots=True)

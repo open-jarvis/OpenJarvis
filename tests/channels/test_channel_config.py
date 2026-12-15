@@ -37,6 +37,7 @@ class TestChannelConfig:
         cfg = TelegramChannelConfig()
         assert cfg.bot_token == ""
         assert cfg.allowed_chat_ids == ""
+        assert cfg.allowed_user_ids == ""
         assert cfg.parse_mode == "Markdown"
 
     def test_discord_defaults(self):
@@ -224,6 +225,14 @@ class TestBuildChannelKwargs:
         kwargs = build_channel_kwargs(cfg, "telegram")
         assert kwargs.get("bot_token") == "tok"
         assert kwargs.get("allowed_chat_ids") == "111, 222"
+
+    def test_telegram_forwards_allowed_user_ids(self):
+        from openjarvis.system._channel_kwargs import build_channel_kwargs
+
+        cfg = ChannelConfig()
+        cfg.telegram.allowed_user_ids = "111, 222"
+        kwargs = build_channel_kwargs(cfg, "telegram")
+        assert kwargs.get("allowed_user_ids") == "111, 222"
 
     def test_telegram_omits_empty_allowed_chat_ids(self):
         from openjarvis.system._channel_kwargs import build_channel_kwargs

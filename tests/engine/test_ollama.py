@@ -87,6 +87,45 @@ class TestOllamaGenerate:
                     [Message(role=Role.USER, content="Hi")], model="qwen3:8b"
                 )
 
+    def test_generate_preserves_done_reason_length(self, engine: OllamaEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:11434/api/chat").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "message": {"role": "assistant", "content": "partial"},
+                        "model": "qwen3.5:4b",
+                        "done_reason": "length",
+                        "prompt_eval_count": 10,
+                        "eval_count": 5,
+                    },
+                )
+            )
+            result = engine.generate(
+                [Message(role=Role.USER, content="Hi")],
+                model="qwen3.5:4b",
+            )
+        assert result["done_reason"] == "length"
+        assert result["finish_reason"] == "length"
+        assert result["content"] == "partial"
+
+    def test_generate_400_with_tools_does_not_retry(self, engine: OllamaEngine) -> None:
+        with respx.mock:
+            route = respx.post("http://testhost:11434/api/chat").mock(
+                return_value=httpx.Response(
+                    400,
+                    text="model does not support tools",
+                )
+            )
+            result = engine.generate(
+                [Message(role=Role.USER, content="Hi")],
+                model="qwen3.5:4b",
+                tools=[{"type": "function", "function": {"name": "shell_exec"}}],
+            )
+        assert result["finish_reason"] == "tool_error"
+        assert result["content"] == ""
+        assert route.called
+
 
 @requires_respx
 class TestOllamaListModels:
@@ -495,23 +534,14 @@ class TestOllamaStreamHttpErrorMapping:
         assert tokens == []
 
     @pytest.mark.asyncio
-    async def test_400_tools_retry_still_fires(self) -> None:
-        # REGRESSION GUARD: the tools-retry (400 WITH tools -> retry WITHOUT
-        # tools) must keep working; only OTHER non-2xx map to
-        # EngineConnectionError. A 400 carrying tools must NOT be treated as a
-        # generic connection error.
-        calls: list[bool] = []  # whether each request carried "tools"
-
+    async def test_400_tools_does_not_retry_without_tools(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
             payload = json.loads(request.content)
-            had_tools = "tools" in payload
-            calls.append(had_tools)
-            if had_tools:
-                return httpx.Response(400, text="model does not support tools")
-            body = (
-                json.dumps({"message": {"content": "recovered"}, "done": True}) + "\n"
+            assert "tools" in payload
+            return httpx.Response(
+                400,
+                text="model does not support tools",
             )
-            return httpx.Response(200, text=body)
 
         engine = OllamaEngine(host="http://localhost:11434")
         engine._async_transport = httpx.MockTransport(handler)
@@ -523,9 +553,8 @@ class TestOllamaStreamHttpErrorMapping:
                 tools=[{"type": "function", "function": {"name": "shell_exec"}}],
             )
         ]
-        # First request had tools (400), second retried without them (200).
-        assert calls == [True, False]
-        assert any(c.content == "recovered" for c in chunks)
+        assert any(c.finish_reason == "tool_error" for c in chunks)
+        assert not any(c.content == "recovered" for c in chunks)
 
 
 class TestOllamaHostNormalization:

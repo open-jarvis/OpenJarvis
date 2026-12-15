@@ -51,6 +51,7 @@ from openjarvis.tools.approval_store import (
     DECISION_ALWAYS_APPROVE,
     DECISION_ALWAYS_DENY,
     STATUS_APPROVED,
+    TIER_HIGH,
     TIER_MEDIUM,
     TIER_TRIVIAL,
     ApprovalStore,
@@ -397,6 +398,20 @@ class ProactiveAgent(ToolUsingAgent):
 
         store = self._store()
         store.expire_stale()
+        requester_id = ""
+        if context is not None:
+            requester_id = str(
+                context.metadata.get("requester_id", "")
+            ).strip()
+        if not requester_id:
+            requester_id = str(kwargs.get("requester_id", "")).strip()
+        if not requester_id:
+            return AgentResult(
+                content="Missing requester identity.",
+                tool_results=[],
+                turns=1,
+                metadata={"error": True, "security_denied": True},
+            )
 
         # --- Step 1: Collect data — only items user hasn't acted on ---
         sources = ["gmail", "imessage", "gcalendar", "slack", "google_tasks"]
@@ -412,6 +427,9 @@ class ProactiveAgent(ToolUsingAgent):
                     "seen_ids": list(seen_ids),
                 }
             ),
+            requester_id=requester_id,
+            chat_id=str(kwargs.get("chat_id", "")),
+            correlation_id=str(kwargs.get("correlation_id", "")),
         )
         collect_result = self._executor.execute(collect_call)
         if not collect_result.success or not collect_result.content.strip():
@@ -487,7 +505,10 @@ class ProactiveAgent(ToolUsingAgent):
                 continue
 
             # Check remembered permission first
-            rule = store.get_permission(permission_key)
+            rule = store.get_permission(
+                permission_key,
+                requester_id=requester_id,
+            )
             if tier != TIER_HIGH and rule and rule.decision == DECISION_ALWAYS_DENY:
                 continue
 
@@ -498,6 +519,7 @@ class ProactiveAgent(ToolUsingAgent):
                 payload=payload,
                 permission_key=permission_key,
                 tier=tier,
+                requester_id=requester_id,
             )
 
             if tier == TIER_TRIVIAL or (
@@ -505,7 +527,11 @@ class ProactiveAgent(ToolUsingAgent):
                 and rule
                 and rule.decision == DECISION_ALWAYS_APPROVE
             ):
-                if store.claim_action(action.id, STATUS_APPROVED):
+                if store.claim_action(
+                    action.id,
+                    STATUS_APPROVED,
+                    requester_id=requester_id,
+                ):
                     auto_approve_ids.append(action.id)
                 else:
                     continue
@@ -519,6 +545,9 @@ class ProactiveAgent(ToolUsingAgent):
                 id="proactive-exec-1",
                 name="execute_pending_actions",
                 arguments=json.dumps({"action_ids": auto_approve_ids}),
+                requester_id=requester_id,
+                chat_id=str(kwargs.get("chat_id", "")),
+                correlation_id=str(kwargs.get("correlation_id", "")),
             )
             exec_result = self._executor.execute(exec_call)
             if exec_result.success and exec_result.content:
@@ -531,15 +560,23 @@ class ProactiveAgent(ToolUsingAgent):
         notification = self._build_notification(executed_results, pending_actions)
 
         if notification and self._notification_destination:
+            notification_channel_type = (
+                self._notification_channel_id.partition(":")[0]
+                or "telegram"
+            )
             send_call = ToolCall(
                 id="proactive-notify-1",
                 name="channel_send",
                 arguments=json.dumps(
                     {
-                        "channel": self._notification_destination,
+                        "channel": notification_channel_type,
+                        "recipient": self._notification_destination,
                         "content": notification,
                     }
                 ),
+                requester_id=requester_id,
+                chat_id=str(kwargs.get("chat_id", "")),
+                correlation_id=str(kwargs.get("correlation_id", "")),
             )
             send_result = self._executor.execute(send_call)
             delivered = False

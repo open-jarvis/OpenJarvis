@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 from openjarvis.core.registry import ToolRegistry
@@ -35,7 +36,6 @@ from openjarvis.tools.approval_store import (
     DECISION_ALWAYS_DENY,
     STATUS_APPROVED,
     STATUS_DENIED,
-    STATUS_EXECUTED,
     TIER_HIGH,
     TIER_LOW,
     TIER_MEDIUM,
@@ -43,6 +43,26 @@ from openjarvis.tools.approval_store import (
     ApprovalStore,
     PendingAction,
 )
+
+
+def _resolved_requester_id(tool: Any) -> str:
+    """Resolve trusted request context, with legacy setter compatibility."""
+    try:
+        from openjarvis.tools.request_context import get_requester_id
+
+        context_requester_id = get_requester_id()
+    except Exception:
+        context_requester_id = ""
+    if context_requester_id:
+        return context_requester_id
+    return str(
+        getattr(
+            getattr(tool, "_requester_context", None),
+            "requester_id",
+            "",
+        )
+        or ""
+    ).strip()
 
 # ---------------------------------------------------------------------------
 # Shared store (lazily initialised, one per process)
@@ -71,6 +91,12 @@ class CheckPermissionTool(BaseTool):
 
     def __init__(self, store: Optional[ApprovalStore] = None) -> None:
         self._store = store
+        self._requester_context = threading.local()
+
+    def set_requester(self, requester_id: str) -> None:
+        self._requester_context.requester_id = str(
+            requester_id or ""
+        ).strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -99,7 +125,14 @@ class CheckPermissionTool(BaseTool):
     def execute(self, **params: Any) -> ToolResult:
         key = params.get("permission_key", "")
         store = self._store or get_store()
-        rule = store.get_permission(key)
+        requester_id = _resolved_requester_id(self)
+        if not requester_id:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="Missing requester identity.",
+            )
+        rule = store.get_permission(key, requester_id=requester_id)
         decision = rule.decision if rule else "unknown"
         return ToolResult(
             tool_name=self.spec.name,
@@ -122,6 +155,12 @@ class QueueActionTool(BaseTool):
 
     def __init__(self, store: Optional[ApprovalStore] = None) -> None:
         self._store = store
+        self._requester_context = threading.local()
+
+    def set_requester(self, requester_id: str) -> None:
+        self._requester_context.requester_id = str(
+            requester_id or ""
+        ).strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -173,6 +212,13 @@ class QueueActionTool(BaseTool):
 
     def execute(self, **params: Any) -> ToolResult:
         store = self._store or get_store()
+        requester_id = _resolved_requester_id(self)
+        if not requester_id:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="Missing requester identity.",
+            )
         if params["action_type"] == "sms_draft_reply":
             fields, error = _validated_sms_draft_fields(params.get("payload", {}))
             if fields is None:
@@ -188,6 +234,7 @@ class QueueActionTool(BaseTool):
             payload=params.get("payload", {}),
             permission_key=params["permission_key"],
             tier=params["tier"],
+            requester_id=requester_id,
         )
         return ToolResult(
             tool_name=self.spec.name,
@@ -210,6 +257,12 @@ class GetPendingActionsTool(BaseTool):
 
     def __init__(self, store: Optional[ApprovalStore] = None) -> None:
         self._store = store
+        self._requester_context = threading.local()
+
+    def set_requester(self, requester_id: str) -> None:
+        self._requester_context.requester_id = str(
+            requester_id or ""
+        ).strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -223,7 +276,16 @@ class GetPendingActionsTool(BaseTool):
     def execute(self, **params: Any) -> ToolResult:
         store = self._store or get_store()
         store.expire_stale()
-        actions = store.list_pending()
+        requester_id = _resolved_requester_id(self)
+        if not requester_id:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="Missing requester identity.",
+            )
+        actions = store.list_pending(
+            requester_id=requester_id
+        )
         data = [
             {
                 "id": a.id,
@@ -256,6 +318,12 @@ class RecordDecisionTool(BaseTool):
 
     def __init__(self, store: Optional[ApprovalStore] = None) -> None:
         self._store = store
+        self._requester_context = threading.local()
+
+    def set_requester(self, requester_id: str) -> None:
+        self._requester_context.requester_id = str(
+            requester_id or ""
+        ).strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -293,6 +361,13 @@ class RecordDecisionTool(BaseTool):
 
     def execute(self, **params: Any) -> ToolResult:
         store = self._store or get_store()
+        requester_id = _resolved_requester_id(self)
+        if not requester_id:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="Missing requester identity.",
+            )
         action_id = params["action_id"]
         approved = bool(params.get("approved", False))
         remember = bool(params.get("remember", False))
@@ -305,9 +380,19 @@ class RecordDecisionTool(BaseTool):
                 success=False,
                 content=f"Action not found: {action_id}",
             )
+        if not action.requester_id or action.requester_id != requester_id:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="Action is not authorized for this requester.",
+            )
 
         new_status = STATUS_APPROVED if approved else STATUS_DENIED
-        if not store.claim_action(action_id, new_status):
+        if not store.claim_action(
+            action_id,
+            new_status,
+            requester_id=requester_id,
+        ):
             return ToolResult(
                 tool_name=self.spec.name,
                 success=False,
@@ -322,6 +407,7 @@ class RecordDecisionTool(BaseTool):
                 decision,
                 approved=approved,
                 notes=notes,
+                requester_id=requester_id,
             )
 
         msg = f"Action {action_id} {'approved' if approved else 'denied'}."
@@ -358,6 +444,12 @@ class ExecutePendingActionsTool(BaseTool):
         self._store = store
         # executor_fn(action: PendingAction) -> (success: bool, message: str)
         self._executor_fn = executor_fn
+        self._requester_context = threading.local()
+
+    def set_requester(self, requester_id: str) -> None:
+        self._requester_context.requester_id = str(
+            requester_id or ""
+        ).strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -383,16 +475,35 @@ class ExecutePendingActionsTool(BaseTool):
 
     def execute(self, **params: Any) -> ToolResult:
         store = self._store or get_store()
+        requester_id = _resolved_requester_id(self)
+        if not requester_id:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="Missing requester identity.",
+            )
         action_ids: Optional[List[str]] = params.get("action_ids")
 
         if action_ids:
-            actions = [a for a in store.list_approved() if a.id in set(action_ids)]
+            actions = [
+                a
+                for a in store.list_approved(requester_id=requester_id)
+                if a.id in set(action_ids)
+                and a.requester_id == requester_id
+            ]
         else:
-            actions = store.list_approved()
+            actions = [
+                a
+                for a in store.list_approved(requester_id=requester_id)
+                if a.requester_id == requester_id
+            ]
 
         results: List[Dict[str, Any]] = []
         for action in actions:
-            if not store.claim_for_execution(action.id):
+            if not store.claim_for_execution(
+                action.id,
+                requester_id=requester_id,
+            ):
                 continue
             success, message = self._run_action(action)
             if success:
@@ -566,6 +677,7 @@ _APPROVAL_RE = re.compile(
 def parse_approval_response(
     text: str,
     store: Optional[ApprovalStore] = None,
+    requester_id: str = "",
 ) -> List[Dict[str, Any]]:
     """Parse a free-text message for approval tokens and update the store.
 
@@ -575,6 +687,10 @@ def parse_approval_response(
     Call this from any channel message handler before routing the message
     to the main agent, e.g. inside the iMessage daemon or Telegram bot.
     """
+    requester_id = str(requester_id or "").strip()
+    if not requester_id:
+        return []
+
     s = store or get_store()
     processed: List[Dict[str, Any]] = []
 
@@ -592,17 +708,30 @@ def parse_approval_response(
         approved = raw_decision in ("yes", "approve", "כן", "אשר", "אישור", "מאשר")
 
         if target == "all":
-            pending = s.list_pending()
+            pending = s.list_pending(requester_id=requester_id)
             for action in pending:
+                if not action.requester_id:
+                    continue
+                if action.requester_id != requester_id:
+                    continue
                 new_status = STATUS_APPROVED if approved else STATUS_DENIED
-                if not s.claim_action(action.id, new_status):
+                if not s.claim_action(
+                    action.id,
+                    new_status,
+                    requester_id=requester_id,
+                ):
                     continue
                 remembered = always and action.tier in (TIER_LOW, TIER_MEDIUM)
                 if remembered:
                     decision = (
                         DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
                     )
-                    s.set_permission(action.permission_key, decision, approved=approved)
+                    s.set_permission(
+                        action.permission_key,
+                        decision,
+                        approved=approved,
+                        requester_id=requester_id,
+                    )
                 processed.append(
                     {"id": action.id, "approved": approved, "remembered": remembered}
                 )
@@ -610,13 +739,26 @@ def parse_approval_response(
             action = s.get_action(target)
             if action is None:
                 continue
+            if not action.requester_id:
+                continue
+            if action.requester_id != requester_id:
+                continue
             new_status = STATUS_APPROVED if approved else STATUS_DENIED
-            if not s.claim_action(target, new_status):
+            if not s.claim_action(
+                target,
+                new_status,
+                requester_id=requester_id,
+            ):
                 continue
             remember = always and action.tier in (TIER_LOW, TIER_MEDIUM)
             if remember:
                 decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
-                s.set_permission(action.permission_key, decision, approved=approved)
+                s.set_permission(
+                    action.permission_key,
+                    decision,
+                    approved=approved,
+                    requester_id=requester_id,
+                )
             processed.append(
                 {"id": target, "approved": approved, "remembered": remember}
             )

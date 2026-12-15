@@ -54,6 +54,7 @@ class LoopGuard:
         self._per_tool_counts: dict[str, int] = {}
         # Track cycle keys that have already been warned (for warn-before-block)
         self._warned_cycles: set[str] = set()
+        self._triggered_cycles: set[str] = set()
 
         try:
             from openjarvis._rust_bridge import get_rust_module
@@ -98,7 +99,12 @@ class LoopGuard:
         # 1. Hash tracking — identical calls
         call_hash = hashlib.sha256(f"{tool_name}:{arguments}".encode()).hexdigest()[:16]
         self._call_counts[call_hash] = self._call_counts.get(call_hash, 0) + 1
-        if self._call_counts[call_hash] > self._config.max_identical_calls:
+        identical_threshold = (
+            self._config.max_identical_calls
+            if not self._config.warn_before_block
+            else self._config.max_identical_calls + 1
+        )
+        if self._call_counts[call_hash] >= identical_threshold:
             self._emit_triggered("identical_call", tool_name)
             verdict = LoopVerdict(
                 blocked=True,
@@ -223,6 +229,7 @@ class LoopGuard:
         self._tool_sequence.clear()
         self._per_tool_counts.clear()
         self._warned_cycles.clear()
+        self._triggered_cycles.clear()
         if self._rust_impl is not None:
             self._rust_impl.reset()
 
@@ -242,6 +249,10 @@ class LoopGuard:
     def _emit_triggered(self, reason_type: str, tool_name: str) -> None:
         """Publish a LOOP_GUARD_TRIGGERED event."""
         if self._bus:
+            cycle_key = f"{reason_type}:{tool_name}"
+            if cycle_key in self._triggered_cycles:
+                return
+            self._triggered_cycles.add(cycle_key)
             self._bus.publish(
                 EventType.LOOP_GUARD_TRIGGERED,
                 {"reason_type": reason_type, "tool": tool_name},

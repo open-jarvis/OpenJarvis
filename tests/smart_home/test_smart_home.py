@@ -38,18 +38,18 @@ from openjarvis.smart_home.policy import (
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 from openjarvis.tools.approval_store import (
     STATUS_APPROVED,
-    STATUS_DENIED,
+    STATUS_EXECUTED,
     STATUS_EXPIRED,
     STATUS_PENDING,
-    STATUS_EXECUTED,
     TIER_HIGH,
-    TIER_LOW,
     ApprovalStore,
 )
 from openjarvis.tools.proactive_tools import (
     RecordDecisionTool,
     parse_approval_response,
 )
+
+TEST_REQUESTER_ID = "test-requester"
 
 
 class _FakeHaTool(BaseTool):
@@ -67,6 +67,16 @@ class _FakeHaTool(BaseTool):
         )
 
     def execute(self, **params):
+        if self._name == "ha_call_read_tool":
+            return ToolResult(
+                tool_name=self._name,
+                success=self._success,
+                content=(
+                    '{"data":{"entity_id":"lock.front_door","state":"unlocked"}}'
+                    if self._success
+                    else "failed"
+                ),
+            )
         return ToolResult(
             tool_name=self._name,
             success=self._success,
@@ -161,6 +171,7 @@ def test_sensitive_action_is_queued_and_not_allowed(tmp_path: Path) -> None:
         {"hassCreateAutomation"},
         approval_store=store,
     )
+    policy.set_requester(TEST_REQUESTER_ID)
     result = policy(
         "hassCreateAutomation",
         {"area_id": "kitchen", "name": "night"},
@@ -181,10 +192,47 @@ def test_read_and_normal_actions_are_allowed(tmp_path: Path) -> None:
     policy = SmartHomeToolPolicy(
         {"hassGetState", "hassTurnOn"},
         approval_store=store,
+        allowed_entity_ids={"light.kitchen"},
     )
+    policy.set_requester(TEST_REQUESTER_ID)
     assert policy("hassGetState", {"entity_id": "light.kitchen"}) is True
     assert policy("hassTurnOn", {"entity_id": "light.kitchen"}) is True
     assert store.list_pending() == []
+    store.close()
+
+
+def test_execute_reversible_action_requires_verified_state(
+    tmp_path: Path,
+) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_ha_call_write_tool",
+        description="Turn on living room light",
+        payload={
+            "tool_name": "ha_call_write_tool",
+            "tool_arguments": {
+                "name": "ha_call_service",
+                "arguments": {
+                    "domain": "light",
+                    "service": "turn_on",
+                    "entity_id": "light.khnyvn_garage_light",
+                },
+            },
+        },
+        permission_key="homeassistant:ha_call_write_tool",
+        tier=TIER_HIGH,
+    )
+    store.update_status(action.id, STATUS_APPROVED)
+
+    success, message = execute_homeassistant_action(
+        action,
+        [
+            _FakeHaTool("ha_call_write_tool", success=True),
+            _FakeHaTool("ha_call_read_tool", success=True),
+        ],
+    )
+    assert success is False
+    assert "לא אומת" in message
     store.close()
 
 
@@ -199,12 +247,16 @@ def test_execute_approved_homeassistant_action(tmp_path: Path) -> None:
         },
         permission_key="homeassistant:hassUnlockDoor",
         tier=TIER_HIGH,
+        requester_id="972501234567",
     )
     store.update_status(action.id, STATUS_APPROVED)
 
     success, message = execute_homeassistant_action(
         action,
-        [_FakeHaTool("hassUnlockDoor")],
+        [
+            _FakeHaTool("hassUnlockDoor"),
+            _FakeHaTool("ha_call_read_tool"),
+        ],
     )
     assert success is True
     assert message == "ok"
@@ -223,6 +275,7 @@ def test_hebrew_approval_reply_executes_and_marks_status(tmp_path: Path) -> None
         },
         permission_key="homeassistant:hassUnlockDoor",
         tier=TIER_HIGH,
+        requester_id="972501234567",
     )
 
     executed = []
@@ -251,17 +304,59 @@ def test_hebrew_approval_reply_executes_and_marks_status(tmp_path: Path) -> None
     approval_store.close()
 
 
+def test_approval_parser_requires_matching_requester(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_hassTurnOn",
+        description="Turn on living room light",
+        payload={"tool_name": "ha_call_write_tool", "tool_arguments": {}},
+        permission_key="homeassistant:ha_call_write_tool",
+        tier=TIER_HIGH,
+        requester_id="111",
+    )
+
+    wrong = parse_approval_response(
+        f"{action.id} כן",
+        store,
+        requester_id="222",
+    )
+    assert wrong == []
+    assert store.get_action(action.id).status == STATUS_PENDING
+
+    right = parse_approval_response(
+        f"{action.id} כן",
+        store,
+        requester_id="111",
+    )
+    assert right == [
+        {"id": action.id, "approved": True, "remembered": False}
+    ]
+    store.close()
+
+
 def test_approval_parser_rejects_replay(tmp_path: Path) -> None:
     store = ApprovalStore(str(tmp_path / "approvals.db"))
     action = store.queue_action(
         action_type="homeassistant_hassUnlockDoor",
         description="Unlock front door",
-        payload={"tool_name": "hassUnlockDoor", "tool_arguments": {"entity_id": "lock.front_door"}},
+        payload={
+            "tool_name": "hassUnlockDoor",
+            "tool_arguments": {"entity_id": "lock.front_door"},
+        },
         permission_key="homeassistant:hassUnlockDoor",
         tier=TIER_HIGH,
+        requester_id=TEST_REQUESTER_ID,
     )
-    first = parse_approval_response(f"{action.id} כן", store)
-    replay = parse_approval_response(f"{action.id} כן", store)
+    first = parse_approval_response(
+        f"{action.id} כן",
+        store,
+        requester_id=TEST_REQUESTER_ID,
+    )
+    replay = parse_approval_response(
+        f"{action.id} כן",
+        store,
+        requester_id=TEST_REQUESTER_ID,
+    )
     assert first == [{"id": action.id, "approved": True, "remembered": False}]
     assert replay == []
     assert store.get_action(action.id).status == STATUS_APPROVED
@@ -277,8 +372,11 @@ def test_record_decision_rejects_expired_action(tmp_path: Path) -> None:
         permission_key="homeassistant:hassDeleteAutomation",
         tier=TIER_HIGH,
         ttl_hours=0,
+        requester_id=TEST_REQUESTER_ID,
     )
-    result = RecordDecisionTool(store=store).execute(
+    tool = RecordDecisionTool(store=store)
+    tool.set_requester(TEST_REQUESTER_ID)
+    result = tool.execute(
         action_id=action.id,
         approved=True,
         remember=True,
@@ -296,8 +394,11 @@ def test_record_decision_does_not_remember_high_tier(tmp_path: Path) -> None:
         payload={},
         permission_key="homeassistant:hassDeleteAutomation",
         tier=TIER_HIGH,
+        requester_id=TEST_REQUESTER_ID,
     )
-    result = RecordDecisionTool(store=store).execute(
+    tool = RecordDecisionTool(store=store)
+    tool.set_requester(TEST_REQUESTER_ID)
+    result = tool.execute(
         action_id=action.id,
         approved=True,
         remember=True,
@@ -315,8 +416,13 @@ def test_bulk_parser_does_not_remember_high_tier(tmp_path: Path) -> None:
         payload={},
         permission_key="homeassistant:hassDeleteAutomation",
         tier=TIER_HIGH,
+        requester_id=TEST_REQUESTER_ID,
     )
-    processed = parse_approval_response("always כן all", store)
+    processed = parse_approval_response(
+        "always כן all",
+        store,
+        requester_id=TEST_REQUESTER_ID,
+    )
     assert processed == [
         {"id": action.id, "approved": True, "remembered": False}
     ]
@@ -333,8 +439,13 @@ def test_approval_parser_rejects_expired_action(tmp_path: Path) -> None:
         permission_key="homeassistant:hassDeleteAutomation",
         tier=TIER_HIGH,
         ttl_hours=0,
+        requester_id=TEST_REQUESTER_ID,
     )
-    processed = parse_approval_response(f"{action.id} כן", store)
+    processed = parse_approval_response(
+        f"{action.id} כן",
+        store,
+        requester_id=TEST_REQUESTER_ID,
+    )
     assert processed == []
     assert store.get_action(action.id).status == STATUS_EXPIRED
     store.close()
@@ -346,14 +457,15 @@ def test_sensitive_nested_ha_target_is_in_description(tmp_path: Path) -> None:
         {"ha_call_write_tool"},
         approval_store=store,
     )
+    policy.set_requester(TEST_REQUESTER_ID)
     result = policy(
         "ha_call_write_tool",
         {
             "name": "ha_call_service",
             "arguments": {
-                "domain": "light",
-                "service": "turn_on",
-                "entity_id": "light.kitchen",
+                "domain": "lock",
+                "service": "unlock",
+                "entity_id": "lock.front_door",
             },
         },
     )
@@ -362,9 +474,9 @@ def test_sensitive_nested_ha_target_is_in_description(tmp_path: Path) -> None:
     pending = store.list_pending()
     assert len(pending) == 1
     assert "ha_call_service" in pending[0].description
-    assert "domain=light" in pending[0].description
-    assert "service=turn_on" in pending[0].description
-    assert "entity_id=light.kitchen" in pending[0].description
+    assert "domain=lock" in pending[0].description
+    assert "service=unlock" in pending[0].description
+    assert "entity_id=lock.front_door" in pending[0].description
     store.close()
 
 
@@ -374,30 +486,31 @@ def test_nested_ha_fingerprints_do_not_collide(tmp_path: Path) -> None:
         {"ha_call_write_tool"},
         approval_store=store,
     )
-    light = policy(
+    policy.set_requester(TEST_REQUESTER_ID)
+    lock_action = policy(
         "ha_call_write_tool",
         {
             "name": "ha_call_service",
             "arguments": {
-                "domain": "light",
-                "service": "turn_on",
-                "entity_id": "light.kitchen",
+                "domain": "lock",
+                "service": "unlock",
+                "entity_id": "lock.front_door",
             },
         },
     )
-    switch = policy(
+    alarm_action = policy(
         "ha_call_write_tool",
         {
             "name": "ha_call_service",
             "arguments": {
-                "domain": "switch",
-                "service": "turn_on",
-                "entity_id": "switch.kitchen",
+                "domain": "alarm_control_panel",
+                "service": "disarm",
+                "entity_id": "alarm_control_panel.home",
             },
         },
     )
-    assert isinstance(light, ToolResult)
-    assert isinstance(switch, ToolResult)
+    assert isinstance(lock_action, ToolResult)
+    assert isinstance(alarm_action, ToolResult)
     pending = store.list_pending()
     assert len(pending) == 2
     assert len({item.permission_key for item in pending}) == 2
@@ -412,8 +525,13 @@ def test_approval_parser_supports_hebrew_and_denial(tmp_path: Path) -> None:
         payload={},
         permission_key="homeassistant:hassDeleteAutomation",
         tier=TIER_HIGH,
+        requester_id=TEST_REQUESTER_ID,
     )
-    processed = parse_approval_response(f"{action.id} לא", store)
+    processed = parse_approval_response(
+        f"{action.id} לא",
+        store,
+        requester_id=TEST_REQUESTER_ID,
+    )
     assert processed == [
         {"id": action.id, "approved": False, "remembered": False}
     ]

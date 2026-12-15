@@ -6,10 +6,10 @@ import pytest
 
 from openjarvis.tools.approval_store import (
     STATUS_APPROVED,
+    STATUS_DENIED,
     STATUS_EXECUTED,
     STATUS_EXECUTING,
     STATUS_EXPIRED,
-    STATUS_DENIED,
     STATUS_PENDING,
     TIER_HIGH,
     TIER_LOW,
@@ -25,6 +25,8 @@ try:
 except ImportError:
     HAS_FASTAPI = False
 
+TEST_REQUESTER_ID = "test-user"
+
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -38,9 +40,12 @@ def approval_store(tmp_path):
 
     store = ApprovalStore(db_path=str(tmp_path / "approvals.db"))
     original = ar._store
+    original_executor = ar._executor_fn
     ar._store = store
+    ar._executor_fn = None
     yield store
     ar._store = original
+    ar._executor_fn = original_executor
     store.close()
 
 
@@ -50,8 +55,20 @@ def client(approval_store):  # noqa: ARG001 — triggers store injection as a si
     from openjarvis.server.approval_routes import router
 
     app = FastAPI()
+
+    @app.middleware("http")
+    async def authenticated_requester_middleware(request, call_next):
+        request.state.requester_id = request.headers.get(
+            "X-OpenJarvis-Requester-ID",
+            TEST_REQUESTER_ID,
+        )
+        return await call_next(request)
+
     app.include_router(router)
-    return TestClient(app)
+    return TestClient(
+        app,
+        headers={"X-OpenJarvis-Requester-ID": TEST_REQUESTER_ID},
+    )
 
 
 def _queue(store: ApprovalStore, **kwargs) -> str:
@@ -62,6 +79,7 @@ def _queue(store: ApprovalStore, **kwargs) -> str:
         payload={"path": "~/Desktop/report.txt", "size_kb": 12},
         permission_key="file_write:path:~/Desktop",
         tier=TIER_MEDIUM,
+        requester_id=TEST_REQUESTER_ID,
     )
     defaults.update(kwargs)
     action = store.queue_action(**defaults)
@@ -196,6 +214,19 @@ class TestApproveAction:
         resp = client.post(f"/v1/approvals/{action_id}/approve")
         assert resp.status_code == 200
 
+    def test_approve_rejects_wrong_requester(
+        self,
+        client,
+        approval_store,
+    ):
+        action_id = _queue(approval_store)
+        resp = client.post(
+            f"/v1/approvals/{action_id}/approve",
+            headers={"X-OpenJarvis-Requester-ID": "different-user"},
+        )
+        assert resp.status_code == 403
+        assert approval_store.get_action(action_id).status == STATUS_PENDING
+
     def test_approve_response_body(self, client, approval_store):
         action_id = _queue(approval_store)
         body = client.post(f"/v1/approvals/{action_id}/approve").json()
@@ -245,21 +276,33 @@ class TestApproveAction:
 
     def test_claim_for_execution_is_atomic(self, approval_store):
         action_id = _queue(approval_store)
-        assert approval_store.claim_action(action_id, STATUS_APPROVED) is True
-        assert approval_store.claim_for_execution(action_id) is True
-        assert approval_store.claim_for_execution(action_id) is False
+        assert approval_store.claim_action(
+            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+        ) is True
+        assert approval_store.claim_for_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
+        ) is True
+        assert approval_store.claim_for_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
+        ) is False
 
     def test_completed_execution_is_not_expired_by_ttl(self, approval_store):
         action_id = _queue(approval_store)
-        assert approval_store.claim_action(action_id, STATUS_APPROVED) is True
-        assert approval_store.claim_for_execution(action_id) is True
+        assert approval_store.claim_action(
+            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+        ) is True
+        assert approval_store.claim_for_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
+        ) is True
         _expire(approval_store, action_id)
         assert approval_store.complete_execution(action_id) is True
         assert approval_store.get_action(action_id).status == STATUS_EXECUTED
 
     def test_notification_metadata_does_not_revert_status(self, approval_store):
         action_id = _queue(approval_store)
-        assert approval_store.claim_action(action_id, STATUS_APPROVED) is True
+        assert approval_store.claim_action(
+            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+        ) is True
         approval_store.mark_notification_sent(action_id, True)
         action = approval_store.get_action(action_id)
         assert action is not None
@@ -269,9 +312,15 @@ class TestApproveAction:
     def test_expire_stale_approved_and_executing(self, approval_store):
         approved_id = _queue(approval_store)
         executing_id = _queue(approval_store)
-        assert approval_store.claim_action(approved_id, STATUS_APPROVED) is True
-        assert approval_store.claim_action(executing_id, STATUS_APPROVED) is True
-        assert approval_store.claim_for_execution(executing_id) is True
+        assert approval_store.claim_action(
+            approved_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+        ) is True
+        assert approval_store.claim_action(
+            executing_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+        ) is True
+        assert approval_store.claim_for_execution(
+            executing_id, requester_id=TEST_REQUESTER_ID
+        ) is True
         _expire(approval_store, approved_id)
         _expire(approval_store, executing_id)
         assert approval_store.expire_stale() >= 1

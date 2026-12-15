@@ -1708,7 +1708,9 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
                 answer_lines.append(f"קו {line} לכיוון מכללת אפקה:")
                 for trip in outbound[:5]:
                     origin_time = _format_gtfs_clock(trip["origin"]["departure_time"])
-                    destination_time = _format_gtfs_clock(trip["destination"]["arrival_time"])
+                    destination_time = _format_gtfs_clock(
+                        trip["destination"]["arrival_time"]
+                    )
                     answer_lines.append(
                         f"- {origin_time} -> {destination_time}"
                     )
@@ -1717,7 +1719,9 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
                 answer_lines.append(f"קו {line} לכיוון תחנת הרכבת האוניברסיטה:")
                 for trip in reverse[:5]:
                     origin_time = _format_gtfs_clock(trip["origin"]["departure_time"])
-                    destination_time = _format_gtfs_clock(trip["destination"]["arrival_time"])
+                    destination_time = _format_gtfs_clock(
+                        trip["destination"]["arrival_time"]
+                    )
                     answer_lines.append(
                         f"- {origin_time} -> {destination_time}"
                     )
@@ -1796,14 +1800,21 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
             )
             departures = route_departures.get("departures") or []
             if departures:
+                route_name = (
+                    candidate.get("route_short_name")
+                    or route_match.group(1)
+                )
                 lines = [
-                    f"יציאות מתוכננות לקו {candidate.get('route_short_name') or route_match.group(1)}"
+                    f"יציאות מתוכננות לקו {route_name}"
                     f"{(' באזור ' + location_query) if location_query else ''}"
                     f" לתאריך {service_date}:"
                 ]
                 for departure in departures:
                     stop_name = departure.get("stop_name") or "תחנה"
-                    time = departure.get("departure_time") or departure.get("arrival_time")
+                    time = (
+                        departure.get("departure_time")
+                        or departure.get("arrival_time")
+                    )
                     headsign = departure.get("trip_headsign")
                     parts = [time or "שעה לא ידועה", f"תחנה: {stop_name}"]
                     if headsign:
@@ -1930,14 +1941,40 @@ async def channel_send(request: Request):
     channel_name = body.get("channel", "")
     content = body.get("content", "")
     conversation_id = body.get("conversation_id", "")
+    recipient = (
+        body.get("recipient")
+        or body.get("chat_id")
+        or body.get("destination")
+        or ""
+    )
 
     if not channel_name or not content:
         raise HTTPException(
             status_code=400,
             detail="'channel' and 'content' are required",
         )
+    if not recipient:
+        raise HTTPException(
+            status_code=400,
+            detail="'recipient', 'chat_id', or 'destination' is required",
+        )
 
-    ok = bridge.send(channel_name, content, conversation_id=conversation_id)
+    send_to = getattr(bridge, "send_to", None)
+    if callable(send_to):
+        ok = await asyncio.to_thread(
+            send_to,
+            channel_name,
+            recipient,
+            content,
+            conversation_id=conversation_id,
+        )
+    else:
+        ok = await asyncio.to_thread(
+            bridge.send,
+            recipient,
+            content,
+            conversation_id=conversation_id,
+        )
     if not ok:
         raise HTTPException(status_code=502, detail="Failed to send message")
     return {"status": "sent", "channel": channel_name}

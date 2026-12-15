@@ -294,6 +294,27 @@ class BaseAgent(ABC):
             if key in _ALLOWED_ENGINE_OPTION_KEYS
         }
         gen_kwargs.update(extra_kwargs)
+        if getattr(self._engine, "engine_id", "") == "ollama":
+            try:
+                cfg = load_config()
+                gen_kwargs.setdefault(
+                    "top_p",
+                    getattr(cfg.intelligence, "top_p", None),
+                )
+                gen_kwargs.setdefault(
+                    "top_k",
+                    getattr(cfg.intelligence, "top_k", None),
+                )
+                gen_kwargs.setdefault(
+                    "repetition_penalty",
+                    getattr(
+                        cfg.intelligence,
+                        "repetition_penalty",
+                        None,
+                    ),
+                )
+            except Exception:
+                pass
         result = self._engine.generate(
             messages,
             model=self._model,
@@ -343,6 +364,7 @@ class BaseAgent(ABC):
         messages: list,
         *,
         max_continuations: int = 2,
+        **kwargs: Any,
     ) -> str:
         """Re-prompt on ``finish_reason == "length"`` to get complete output.
 
@@ -365,10 +387,13 @@ class BaseAgent(ABC):
                     content="Continue from where you left off.",
                 ),
             )
-            cont = self._generate(messages)
+            cont = self._generate(messages, **kwargs)
             continuation = cont.get("content", "")
             content += continuation
             finish_reason = cont.get("finish_reason", "")
+            cont_tool_calls = cont.get("tool_calls", [])
+            if cont_tool_calls:
+                result["tool_calls"] = cont_tool_calls
 
         return content
 

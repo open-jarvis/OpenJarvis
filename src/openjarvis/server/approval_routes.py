@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import logging
 import json
+import logging
 import re
 from typing import Any, Dict, Optional
 
@@ -61,6 +61,24 @@ def _executor_for_request(request: Request) -> Optional[Any]:
     if callable(bridge_executor):
         return bridge_executor
     return _executor_fn
+
+
+def _requester_id_for_request(request: Request) -> str:
+    """Require an explicit authenticated requester identity."""
+    requester_id = str(
+        getattr(
+            getattr(request, "state", None),
+            "requester_id",
+            "",
+        )
+        or ""
+    ).strip()
+    if not requester_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated requester identity is required",
+        )
+    return requester_id
 
 
 def _sanitize_payload(value: Any) -> Any:
@@ -145,19 +163,30 @@ def _serialize(action: PendingAction) -> Dict[str, Any]:
 
 @router.get("/v1/approvals/pending")
 async def list_pending_approvals(request: Request) -> Dict[str, Any]:
+    requester_id = _requester_id_for_request(request)
     store = _store_for_request(request)
     store.expire_stale()
-    actions = store.list_pending()
+    actions = store.list_pending(requester_id=requester_id)
     return {"actions": [_serialize(a) for a in actions], "count": len(actions)}
 
 
 @router.post("/v1/approvals/{action_id}/approve")
 async def approve_action(action_id: str, request: Request) -> Dict[str, Any]:
+    requester_id = _requester_id_for_request(request)
     store = _store_for_request(request)
     action = store.get_action(action_id)
     if action is None:
         raise HTTPException(status_code=404, detail="Action not found")
-    if not store.claim_action(action_id, STATUS_APPROVED):
+    if not action.requester_id or action.requester_id != requester_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Action is not authorized for this requester",
+        )
+    if not store.claim_action(
+        action_id,
+        STATUS_APPROVED,
+        requester_id=requester_id,
+    ):
         raise HTTPException(
             status_code=409,
             detail="Action is no longer pending or has expired",
@@ -166,10 +195,12 @@ async def approve_action(action_id: str, request: Request) -> Dict[str, Any]:
     if executor_fn is not None:
         from openjarvis.tools.proactive_tools import ExecutePendingActionsTool
 
-        result = ExecutePendingActionsTool(
+        tool = ExecutePendingActionsTool(
             store=store,
             executor_fn=executor_fn,
-        ).execute(action_ids=[action_id])
+        )
+        tool.set_requester(requester_id)
+        result = tool.execute(action_ids=[action_id])
         metadata = result.metadata or {}
         if metadata.get("executed") == 1:
             return {"status": "executed", "id": action_id}
@@ -187,11 +218,21 @@ async def approve_action(action_id: str, request: Request) -> Dict[str, Any]:
 
 @router.post("/v1/approvals/{action_id}/deny")
 async def deny_action(action_id: str, request: Request) -> Dict[str, Any]:
+    requester_id = _requester_id_for_request(request)
     store = _store_for_request(request)
     action = store.get_action(action_id)
     if action is None:
         raise HTTPException(status_code=404, detail="Action not found")
-    if not store.claim_action(action_id, STATUS_DENIED):
+    if not action.requester_id or action.requester_id != requester_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Action is not authorized for this requester",
+        )
+    if not store.claim_action(
+        action_id,
+        STATUS_DENIED,
+        requester_id=requester_id,
+    ):
         raise HTTPException(
             status_code=409,
             detail="Action is no longer pending or has expired",

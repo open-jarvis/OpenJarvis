@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from unittest.mock import MagicMock
@@ -68,8 +69,15 @@ class _ThinkStub(BaseTool):
 class _HAReadProxyStub(BaseTool):
     tool_id = "ha_call_read_tool"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        entity_id: str = "light.khnyvn_garage_light",
+        state: str = "off",
+    ) -> None:
         self.calls = []
+        self.entity_id = entity_id
+        self.state = state
 
     @property
     def spec(self) -> ToolSpec:
@@ -91,8 +99,16 @@ class _HAReadProxyStub(BaseTool):
         return ToolResult(
             tool_name="ha_call_read_tool",
             content=(
-                '{"data":{"entity_id":"light.khnyvn_garage_light",'
-                '"state":"off","friendly_name":"Garage Light"}}'
+                json.dumps(
+                    {
+                        "data": {
+                            "entity_id": self.entity_id,
+                            "state": self.state,
+                            "friendly_name": "Garage Light",
+                        }
+                    },
+                    ensure_ascii=False,
+                )
             ),
             success=True,
         )
@@ -233,7 +249,8 @@ class TestOrchestratorAgent:
         )
         wrapped = (
             "Previous conversation:\n"
-            "assistant: המצב הנוכחי של **switch.mtbkh_channel_1_switch** הוא **off**.\n\n"
+            "assistant: המצב הנוכחי של "
+            "**switch.mtbkh_channel_1_switch** הוא **off**.\n\n"
             "Current message: מה זה השדה הזה"
         )
 
@@ -267,13 +284,56 @@ class TestOrchestratorAgent:
         ]
         engine.generate.assert_not_called()
 
-    def test_explicit_reversible_ha_action_bypasses_engine(self):
+    def test_explicit_ha_action_without_verified_state_is_not_success(self):
         engine = _make_engine_no_tools("This stale model answer must not be used")
-        ha_tool = _HAWriteProxyStub()
+
+        class _UnverifiedWriteProxy(BaseTool):
+            tool_id = "ha_call_write_tool"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="ha_call_write_tool",
+                    description="Proxy Home Assistant write tools.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "arguments": {"type": "object"},
+                        },
+                        "required": ["name", "arguments"],
+                    },
+                )
+
+            def execute(self, **params) -> ToolResult:
+                return ToolResult(
+                    tool_name="ha_call_write_tool",
+                    content='{"success":true}',
+                    success=True,
+                )
+
         agent = OrchestratorAgent(
             engine,
             "test-model",
-            tools=[ha_tool],
+            tools=[_UnverifiedWriteProxy()],
+        )
+        result = agent.run(
+            "הדלק את light.khnyvn_garage_light",
+            context=AgentContext(),
+        )
+
+        assert "לא הצלחתי לאמת" in result.content
+        assert "הדלקתי" not in result.content
+        engine.generate.assert_not_called()
+
+    def test_explicit_reversible_ha_action_bypasses_engine(self):
+        engine = _make_engine_no_tools("This stale model answer must not be used")
+        ha_tool = _HAWriteProxyStub()
+        ha_read = _HAReadProxyStub(state="on")
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[ha_tool, ha_read],
         )
 
         result = agent.run(
@@ -291,7 +351,7 @@ class TestOrchestratorAgent:
                     "service": "turn_on",
                     "entity_id": "light.khnyvn_garage_light",
                     "wait": True,
-                    "result_fields": ["entity_id", "state", "friendly_name"],
+                    "return_response": True,
                 },
             }
         ]

@@ -7,7 +7,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from openjarvis.core.types import Message, Role, extract_current_turn
+from openjarvis.core.types import Message, Role, ToolCall, extract_current_turn
 from openjarvis.tools._stubs import BaseTool
 
 if TYPE_CHECKING:
@@ -45,6 +45,7 @@ class QueryOrchestrator:
 
     def _try_home_assistant_read(self, query: str) -> Optional[Dict[str, Any]]:
         """Resolve read-only HA state queries before model inference."""
+        s = self._system
         current_query = extract_current_turn(query)
         if not re.search(
             r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|what\s+is\s+the\s+state|status\s+of)",
@@ -62,41 +63,164 @@ class QueryOrchestrator:
 
         read_proxy = self._find_mcp_tool("ha_call_read_tool")
         if not read_proxy:
-            return None
+            return {
+                "content": "לא הצלחתי לאמת את מצב המכשיר כרגע.",
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": False,
+                        "content": "HA read tool unavailable",
+                    }
+                ],
+                "turns": 1,
+            }
 
         if not entity_id:
             search_tool = self._find_mcp_tool("ha_search")
             if not search_tool:
-                return None
-            search_result = search_tool.execute(
-                query=current_query,
-                exact_match=False,
-                limit=5,
-                result_fields=["entity_id", "friendly_name", "domain", "state"],
-            )
+                return {
+                    "content": "לא הצלחתי לאמת את מצב המכשירים כרגע.",
+                    "usage": {},
+                    "model": "home-assistant-deterministic-read",
+                    "engine": "home_assistant",
+                    "tool_results": [
+                        {
+                            "tool_name": "ha_search",
+                            "success": False,
+                            "content": "HA search tool unavailable",
+                        }
+                    ],
+                    "turns": 1,
+                }
+            tool_executor = getattr(s, "tool_executor", None)
+            if tool_executor is not None:
+                search_call = ToolCall(
+                    id="ha_search_read",
+                    name="ha_search",
+                    arguments=json.dumps(
+                        {
+                            "query": current_query,
+                            "exact_match": False,
+                            "limit": 5,
+                            "result_fields": [
+                                "entity_id",
+                                "friendly_name",
+                                "domain",
+                                "state",
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+                search_result = tool_executor.execute(search_call)
+            else:
+                search_result = search_tool.execute(
+                    query=current_query,
+                    exact_match=False,
+                    limit=5,
+                    result_fields=[
+                        "entity_id",
+                        "friendly_name",
+                        "domain",
+                        "state",
+                    ],
+                )
             if not search_result.success:
-                return None
+                return {
+                    "content": "לא הצלחתי לאמת את מצב המכשירים כרגע.",
+                    "usage": {},
+                    "model": "home-assistant-deterministic-read",
+                    "engine": "home_assistant",
+                    "tool_results": [
+                        {
+                            "tool_name": "ha_search",
+                            "success": False,
+                            "content": search_result.content,
+                        }
+                    ],
+                    "turns": 1,
+                }
             payload = self._parse_tool_payload(search_result.content)
             entities = payload.get("entities", []) if isinstance(payload, dict) else []
             if not isinstance(entities, list) or len(entities) != 1:
-                return None
+                return {
+                    "content": (
+                        "לא הצלחתי לזהות ישות יחידה במדויק. "
+                        "אפשר לציין את שם המכשיר."
+                    ),
+                    "usage": {},
+                    "model": "home-assistant-deterministic-read",
+                    "engine": "home_assistant",
+                    "tool_results": [
+                        {
+                            "tool_name": "ha_search",
+                            "success": True,
+                            "content": search_result.content,
+                        }
+                    ],
+                    "turns": 1,
+                }
             entity_id = str(entities[0].get("entity_id", "") or "")
             if not entity_id:
                 return None
 
-        state_result = read_proxy.execute(
-            name="ha_get_state",
-            arguments={"entity_id": entity_id},
-        )
+        tool_executor = getattr(s, "tool_executor", None)
+        if tool_executor is not None:
+            state_call = ToolCall(
+                id=f"ha_read_{entity_id}",
+                name="ha_call_read_tool",
+                arguments=json.dumps(
+                    {
+                        "name": "ha_get_state",
+                        "arguments": {"entity_id": entity_id},
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            state_result = tool_executor.execute(state_call)
+        else:
+            state_result = read_proxy.execute(
+                name="ha_get_state",
+                arguments={"entity_id": entity_id},
+            )
         if not state_result.success:
-            return None
+            return {
+                "content": "לא הצלחתי לאמת את מצב המכשיר כרגע.",
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": False,
+                        "content": state_result.content,
+                    }
+                ],
+                "turns": 1,
+            }
         payload = self._parse_tool_payload(state_result.content)
         data = payload.get("data", payload)
         if not isinstance(data, dict):
             return None
         state = str(data.get("state", "") or "")
         if not state:
-            return None
+            return {
+                "content": "לא התקבל מצב מאומת מהמכשיר.",
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": False,
+                        "content": state_result.content,
+                    }
+                ],
+                "turns": 1,
+            }
         friendly_name = str(
             data.get("friendly_name")
             or data.get("entity_id")
@@ -124,6 +248,10 @@ class QueryOrchestrator:
         context: bool = True,
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
+        timeout: Optional[float] = None,
+        requester_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
         agent: Optional[str] = None,
         tools: Optional[List[str]] = None,
         system_prompt: Optional[str] = None,
@@ -132,79 +260,136 @@ class QueryOrchestrator:
     ) -> Dict[str, Any]:
         """Execute a query through the system and return a result dict."""
         s = self._system
-        if temperature is None:
-            temperature = s.config.intelligence.temperature
-        if max_tokens is None:
-            max_tokens = s.config.intelligence.max_tokens
+        from openjarvis.tools.request_context import request_context
 
-        ha_read = self._try_home_assistant_read(query)
-        if ha_read is not None:
-            return ha_read
+        with request_context(
+            requester_id=requester_id,
+            chat_id=chat_id,
+            correlation_id=correlation_id,
+        ):
+            if temperature is None:
+                temperature = s.config.intelligence.temperature
+            if max_tokens is None:
+                max_tokens = s.config.intelligence.max_tokens
 
-        messages = [Message(role=Role.USER, content=query)]
+            ha_read = self._try_home_assistant_read(query)
+            if ha_read is not None:
+                return ha_read
 
-        if context and s.config.agent.context_from_memory:
-            try:
-                from openjarvis.memory import load_configured_facts
-                from openjarvis.tools.storage.context import (
-                    ContextConfig,
-                    inject_context,
-                )
+            messages = [Message(role=Role.USER, content=query)]
 
-                ctx_cfg = ContextConfig(
-                    top_k=s.config.memory.context_top_k,
-                    min_score=s.config.memory.context_min_score,
-                    max_context_tokens=s.config.memory.context_max_tokens,
-                )
-                facts = load_configured_facts(s.config)
-                messages = inject_context(
+            if context and s.config.agent.context_from_memory:
+                try:
+                    from openjarvis.memory import load_configured_facts
+                    from openjarvis.tools.storage.context import (
+                        ContextConfig,
+                        inject_context,
+                    )
+
+                    ctx_cfg = ContextConfig(
+                        top_k=s.config.memory.context_top_k,
+                        min_score=s.config.memory.context_min_score,
+                        max_context_tokens=s.config.memory.context_max_tokens,
+                    )
+                    facts = load_configured_facts(s.config)
+                    messages = inject_context(
+                        query,
+                        messages,
+                        s.memory_backend,
+                        config=ctx_cfg,
+                        facts=facts,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to inject memory context: %s", exc)
+
+            use_agent = agent or s.agent_name
+            if not agent and use_agent != "none":
+                detected = self._detect_agent_intent(query)
+                if detected:
+                    use_agent = detected
+            if use_agent and use_agent != "none":
+                return self._run_agent(
                     query,
                     messages,
-                    s.memory_backend,
-                    config=ctx_cfg,
-                    facts=facts,
+                    use_agent,
+                    tools,
+                    temperature,
+                    max_tokens,
+                    system_prompt=system_prompt,
+                    operator_id=operator_id,
+                    prior_messages=prior_messages,
+                    timeout=timeout,
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
                 )
-            except Exception as exc:
-                logger.warning("Failed to inject memory context: %s", exc)
 
-        use_agent = agent or s.agent_name
-        if not agent and use_agent != "none":
-            detected = self._detect_agent_intent(query)
-            if detected:
-                use_agent = detected
-        if use_agent and use_agent != "none":
-            return self._run_agent(
-                query,
-                messages,
-                use_agent,
-                tools,
-                temperature,
-                max_tokens,
-                system_prompt=system_prompt,
-                operator_id=operator_id,
-                prior_messages=prior_messages,
+            direct_messages = list(prior_messages or [])
+            system_messages = [
+                message for message in messages if message.role == Role.SYSTEM
+            ]
+            regular_messages = [
+                message for message in messages if message.role != Role.SYSTEM
+            ]
+            direct_messages = [
+                *system_messages,
+                *direct_messages,
+                *regular_messages,
+            ]
+            result = s.engine.generate(
+                direct_messages,
+                model=s.model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                timeout=timeout,
+                top_p=getattr(s.config.intelligence, "top_p", None),
+                top_k=getattr(s.config.intelligence, "top_k", None),
+                repetition_penalty=getattr(
+                    s.config.intelligence,
+                    "repetition_penalty",
+                    None,
+                ),
             )
-
-        direct_messages = list(prior_messages or [])
-        system_messages = [message for message in messages if message.role == Role.SYSTEM]
-        regular_messages = [message for message in messages if message.role != Role.SYSTEM]
-        direct_messages = [
-            *system_messages,
-            *direct_messages,
-            *regular_messages,
-        ]
-        result = s.engine.generate(
-            direct_messages,
-            model=s.model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        return {
-            "content": result.get("content", ""),
-            "usage": result.get("usage", {}),
-            "model": s.model,
-            "engine": s.engine_key,
-        }
+            content = str(result.get("content", "") or "")
+            finish_reason = str(result.get("finish_reason") or "").lower()
+            if finish_reason == "length":
+                continued_messages = list(direct_messages)
+                for _ in range(2):
+                    continued_messages.append(
+                        Message(role=Role.ASSISTANT, content=content)
+                    )
+                    continued_messages.append(
+                        Message(
+                            role=Role.USER,
+                            content="Continue from where you left off.",
+                        )
+                    )
+                    continuation = s.engine.generate(
+                        continued_messages,
+                        model=s.model,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout=timeout,
+                        top_p=getattr(s.config.intelligence, "top_p", None),
+                        top_k=getattr(s.config.intelligence, "top_k", None),
+                        repetition_penalty=getattr(
+                            s.config.intelligence,
+                            "repetition_penalty",
+                            None,
+                        ),
+                    )
+                    content += str(continuation.get("content", "") or "")
+                    finish_reason = str(
+                        continuation.get("finish_reason") or ""
+                    ).lower()
+                    if finish_reason != "length":
+                        break
+            return {
+                "content": content,
+                "usage": result.get("usage", {}),
+                "model": s.model,
+                "engine": s.engine_key,
+            }
 
     def _detect_agent_intent(self, query: str) -> Optional[str]:
         """Detect if a query should be routed to a specific agent."""
@@ -234,6 +419,10 @@ class QueryOrchestrator:
         system_prompt=None,
         operator_id=None,
         prior_messages=None,
+        timeout=None,
+        requester_id=None,
+        chat_id=None,
+        correlation_id=None,
     ) -> Dict[str, Any]:
         """Run through an agent."""
         from openjarvis.agents._stubs import AgentContext
@@ -252,6 +441,13 @@ class QueryOrchestrator:
             agent_tools = self._build_tools(tool_names)
 
         ctx = AgentContext()
+        ctx.metadata.update(
+            {
+                "requester_id": requester_id or "",
+                "chat_id": chat_id or "",
+                "correlation_id": correlation_id or "",
+            }
+        )
 
         if prior_messages:
             for msg in prior_messages:
@@ -381,10 +577,10 @@ class QueryOrchestrator:
                     store=s.trace_store,
                     bus=s.bus,
                 )
-                result = collector.run(query, context=ctx)
+                result = collector.run(query, context=ctx, timeout=timeout)
                 s.trace_collector = collector
             else:
-                result = ag.run(query, context=ctx)
+                result = ag.run(query, context=ctx, timeout=timeout)
         finally:
             s.bus.unsubscribe(EventType.INFERENCE_END, _on_inference_end)
 
