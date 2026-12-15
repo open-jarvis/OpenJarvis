@@ -76,6 +76,46 @@ describe('Desktop transcription', () => {
   });
 });
 
+describe('Desktop model list', () => {
+  it('falls back to the authenticated API when the native result is not a model list', async () => {
+    const invoke = vi.fn().mockResolvedValue({ detail: 'Invalid API key' });
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    localStorage.setItem(
+      SETTINGS_KEY,
+      JSON.stringify({ apiUrl: 'https://jarvis.example', apiKey: 'test-key' }),
+    );
+    fetchMock.mockResolvedValue(
+      new Response(JSON.stringify({ data: [{ id: 'qwen3:8b' }] }), { status: 200 }),
+    );
+    try {
+      const { fetchModels } = await freshApi();
+      await expect(fetchModels()).resolves.toEqual([{ id: 'qwen3:8b' }]);
+      expect(invoke).toHaveBeenCalledWith('fetch_models', { apiUrl: 'https://jarvis.example' });
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe('https://jarvis.example/v1/models');
+      expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer test-key');
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('uses the native model list when it has the expected shape', async () => {
+    const invoke = vi.fn().mockResolvedValue({ data: [{ id: 'qwen3:8b' }] });
+    vi.doMock('@tauri-apps/api/core', () => ({ invoke }));
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    try {
+      const { fetchModels } = await freshApi();
+      await expect(fetchModels()).resolves.toEqual([{ id: 'qwen3:8b' }]);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('@tauri-apps/api/core');
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe('getApiKey', () => {
   it('returns empty string when no key is configured', async () => {
     const { getApiKey } = await freshApi();

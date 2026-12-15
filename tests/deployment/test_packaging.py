@@ -55,6 +55,18 @@ def test_security_patch_python_floor_and_intel_mac_speech_wheels() -> None:
     assert constraint in extras["speech"]
 
 
+def test_desktop_and_speech_wheels_require_patched_setuptools() -> None:
+    from packaging.requirements import Requirement
+
+    extras = _pyproject()["project"]["optional-dependencies"]
+    for extra in ("desktop", "speech", "voice"):
+        requirements = {r.name: r for r in map(Requirement, extras[extra])}
+        supported = requirements["setuptools"].specifier
+        assert "80.10.2" not in supported
+        assert "84.0.0" not in supported
+        assert "84.2.1" in supported
+
+
 def test_openjarvis_rust_lives_in_uv_dependency_group() -> None:
     group = _pyproject()["dependency-groups"]["desktop-native"]
     assert any("openjarvis-rust" in dep for dep in group)

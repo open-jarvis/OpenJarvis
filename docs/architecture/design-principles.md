@@ -293,7 +293,6 @@ Optional features that require additional packages:
 | BM25 memory | `openjarvis[memory-bm25]` | `rank-bm25` |
 | API server | `openjarvis[server]` | `fastapi`, `uvicorn` |
 | Cloud inference | `openjarvis[inference-cloud]` | `openai`, `anthropic`, `google-genai` |
-| vLLM engine | `openjarvis[inference-vllm]` | `vllm` |
 | PDF ingestion | `openjarvis[memory-pdf]` | `pdfplumber` |
 | WhatsApp Baileys | `openjarvis[channel-whatsapp-baileys]` | Node.js 22+ |
 

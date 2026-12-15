@@ -64,6 +64,7 @@ class TestNextStepsOllama:
 class TestNextStepsVllm:
     def test_next_steps_vllm(self) -> None:
         text = _next_steps_text("vllm")
+        assert "separate virtual environment" in text
         assert "pip install vllm" in text
         assert "vllm serve" in text
         assert "jarvis ask" in text
