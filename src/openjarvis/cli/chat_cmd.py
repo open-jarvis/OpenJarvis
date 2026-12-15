@@ -31,11 +31,20 @@ from openjarvis.memory import publish_completed_exchange
 logger = logging.getLogger(__name__)
 
 
-def _run_agent_turn(agent: Any, pin: Any, user_input: str, context: Any) -> Any:
-    """Run one agent turn with the conversation's pinned snapshot."""
+def _run_agent_turn(
+    agent: Any, pin: Any, user_input: str, context: Any, approvals: Any = None
+) -> Any:
+    """Run one agent turn with the conversation's pinned snapshot.
+
+    ``approvals`` (a ``UserConfirmation``) scopes the turn as one request: the
+    user's first yes covers the rest of it.
+    """
+    from contextlib import nullcontext
+
     from openjarvis.snapshot.pin import conversation_turn
 
-    with conversation_turn(pin):
+    request = approvals.request() if approvals is not None else nullcontext()
+    with conversation_turn(pin), request:
         return agent.run(user_input, context=context)
 
 
@@ -289,6 +298,7 @@ def chat(
 
     # Resolve agent (optional)
     agent = None
+    approvals = None
     mcp_clients: list = []
     context = click.get_current_context()
     context.call_on_close(lambda: _close_mcp_clients(mcp_clients))
@@ -351,7 +361,14 @@ def chat(
                     kwargs["interactive"] = True
                     from openjarvis.tools.user_approval import UserConfirmation
 
-                    kwargs["confirm_callback"] = UserConfirmation(_confirm)
+                    def _preapproved(prompt: str) -> None:
+                        console.print(
+                            "[dim]Already approved for this request: "
+                            f"{_safe_rich_label(prompt)}[/dim]"
+                        )
+
+                    approvals = UserConfirmation(_confirm, on_preapproved=_preapproved)
+                    kwargs["confirm_callback"] = approvals
 
                 from openjarvis.security.runtime import agent_security_kwargs
 
@@ -623,7 +640,9 @@ def chat(
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
                 agent_started = time.monotonic()
-                response = _run_agent_turn(agent, pin, user_input, agent_context)
+                response = _run_agent_turn(
+                    agent, pin, user_input, agent_context, approvals
+                )
                 logger.info(
                     "Agent %.2fs (%s turns)",
                     time.monotonic() - agent_started,

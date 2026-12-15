@@ -42,3 +42,28 @@ def test_new_pin_after_clear_rerenders(monkeypatch):
     _run_agent_turn(agent, ConversationPin(), "c", None)
     assert svc.n == 2
     assert agent.seen == ["## Snapshot 1", "## Snapshot 1", "## Snapshot 2"]
+
+
+def test_each_turn_is_one_approval_request(monkeypatch):
+    from openjarvis.tools.user_approval import UserConfirmation
+
+    monkeypatch.setattr(
+        "openjarvis.snapshot.service.get_snapshot_service", lambda: None
+    )
+    questions = []
+
+    def user(question):
+        questions.append(question)
+        return True
+
+    approvals = UserConfirmation(user)
+
+    class _Asking:
+        def run(self, text, context=None):
+            assert approvals.ask_user("rm a?") and approvals.ask_user("rm b?")
+            return SimpleNamespace(content="ok")
+
+    _run_agent_turn(_Asking(), ConversationPin(), "delete a", None, approvals)
+    assert len(questions) == 1
+    _run_agent_turn(_Asking(), ConversationPin(), "delete b", None, approvals)
+    assert len(questions) == 2

@@ -16,6 +16,7 @@ import logging
 import queue
 import time
 from concurrent.futures import Future
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, List, Optional
@@ -120,6 +121,8 @@ class _Call:
     heard_audio: bool = False
     speech_started_at: float = 0.0
     agent: Any = None
+    # The agent's UserConfirmation; each request is scoped with it.
+    approvals: Any = None
     history: List[Any] = field(default_factory=list)
     pin: ConversationPin = field(default_factory=ConversationPin)
     snapshot_ready: Optional[Future] = None
@@ -541,6 +544,9 @@ class DiscordVoiceBridge:
         from openjarvis.tools.user_approval import UserConfirmation
 
         kwargs: dict[str, Any] = {"bus": system.bus}
+        approvals = UserConfirmation(lambda prompt: self._confirm(call, prompt))
+        if call is not None:  # None: the start-up warm-up agent
+            call.approvals = approvals
         if getattr(agent_cls, "accepts_tools", False):
             tools = list(system.tools)
             names = {t.spec.name for t in tools}
@@ -549,9 +555,7 @@ class DiscordVoiceBridge:
                 tools=tools,
                 max_turns=self.config.agent.max_turns,
                 interactive=True,
-                confirm_callback=UserConfirmation(
-                    lambda prompt: self._confirm(call, prompt)
-                ),
+                confirm_callback=approvals,
             )
         kwargs.update(
             agent_security_kwargs(
@@ -603,7 +607,9 @@ class DiscordVoiceBridge:
         context = AgentContext()
         for message in call.history:
             context.conversation.add(message)
-        with conversation_turn(call.pin, lambda: self._render_snapshot(call)):
+        request = call.approvals.request() if call.approvals else nullcontext()
+        # One request: the caller's first yes covers the rest of it.
+        with conversation_turn(call.pin, lambda: self._render_snapshot(call)), request:
             response = call.agent.run(voice_query(command), context=context)
         content = getattr(response, "content", None) or str(response)
         call.history += [

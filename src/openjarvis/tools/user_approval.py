@@ -5,16 +5,28 @@ installed, and several callers (``jarvis ask``, managed agents) install one that
 always says yes. Tools with ``requires_user_approval`` need more: the executor
 only accepts an answer from a :class:`UserConfirmation`, which wraps a function
 that really asks a person.
+
+Inside :meth:`UserConfirmation.request` (one user request, such as "delete the
+old report"), the user's first yes also covers the rest of that request, so
+the follow-up commands it takes run without asking again. The next request
+asks again.
 """
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from openjarvis.core.types import ToolResult
+
+logger = logging.getLogger(__name__)
+
+# Added to the first question of a request, so the user knows what yes means.
+COVERS_REST = " If you say yes, I'll do the rest of this request without asking again."
 
 
 @dataclass(slots=True)
@@ -31,7 +43,8 @@ class UserConfirmation:
     ``ask_user`` must put the question to a person and return True only for a
     clear yes. ``confirm`` optionally answers ordinary ``requires_confirmation``
     prompts differently (for example, automatically); it is never used for
-    tools that need the user's own approval.
+    tools that need the user's own approval. ``on_preapproved`` is told about
+    each action that runs on an earlier yes, so the user can still see it.
     """
 
     def __init__(
@@ -39,11 +52,30 @@ class UserConfirmation:
         ask_user: Callable[[str], bool],
         *,
         confirm: Optional[Callable[[str], bool]] = None,
+        on_preapproved: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._ask_user = ask_user
         self._confirm = confirm
+        self._on_preapproved = on_preapproved
         # Agents may run tool calls in parallel; ask one question at a time.
         self._lock = threading.Lock()
+        self._in_request = False
+        self._request_approved = False
+
+    @contextmanager
+    def request(self) -> Iterator[None]:
+        """Scope one user request: its first yes covers the rest of it.
+
+        Only a yes from ``ask_user`` counts; an automatic ``confirm`` never
+        approves a request. Callers that never open a request ask every time.
+        """
+        with self._lock:
+            self._in_request, self._request_approved = True, False
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._in_request, self._request_approved = False, False
 
     def __call__(self, prompt: str) -> bool:
         if self._confirm is not None:
@@ -52,7 +84,20 @@ class UserConfirmation:
 
     def ask_user(self, question: str) -> bool:
         with self._lock:
-            return self._ask_user(question) is True
+            if self._in_request and self._request_approved:
+                logger.info("Approved earlier in this request: %s", question)
+                if self._on_preapproved is not None:
+                    try:
+                        self._on_preapproved(question)
+                    except Exception:  # noqa: BLE001 - display only
+                        logger.debug("on_preapproved failed", exc_info=True)
+                return True
+            if self._in_request:
+                question = question.rstrip() + COVERS_REST
+            approved = self._ask_user(question) is True
+            if approved and self._in_request:
+                self._request_approved = True
+            return approved
 
 
 def ask_in_terminal(question: str) -> bool:
@@ -67,4 +112,4 @@ def ask_in_terminal(question: str) -> bool:
         return False
 
 
-__all__ = ["ApprovalRequest", "UserConfirmation", "ask_in_terminal"]
+__all__ = ["COVERS_REST", "ApprovalRequest", "UserConfirmation", "ask_in_terminal"]
