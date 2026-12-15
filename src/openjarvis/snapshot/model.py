@@ -38,6 +38,12 @@ class EmailHeader:
 class InboxData:
     unread_total: int
     newest: List[EmailHeader] = field(default_factory=list)
+    # Raw Gmail metadata of every listed message, newest first, so
+    # gmail_list_unread can answer from the snapshot with the same text
+    # (IDs included) as a live call. Never rendered into the prompt.
+    messages: List[dict] = field(default_factory=list)
+    # True when the listing returned every unread inbox message.
+    listed_all: bool = False
 
 
 @dataclass

@@ -198,6 +198,37 @@ def test_email_question_is_readable_and_uses_trash(env, google):
     assert calls[-1] == ("_gmail_api_trash_message", ("m1",))
 
 
+def test_deleting_an_email_marks_the_snapshot_inbox(env, google, monkeypatch):
+    _, responses = google
+    responses["_gmail_api_get_message"] = _mail("Invoice")
+    seen = []
+    monkeypatch.setattr(
+        "openjarvis.snapshot.service.request_refresh",
+        lambda source=None: seen.append(source),
+    )
+    _run(env[1], UserConfirmation(_User(True)), kind="email", items=["m1"])
+    assert seen == ["inbox"]
+    seen.clear()
+    _run(env[1], UserConfirmation(_User(False)), kind="email", items=["m1"])
+    assert seen == []  # nothing deleted, nothing changed
+
+
+def test_deleting_an_event_marks_the_snapshot_calendar(env, google, monkeypatch):
+    _, responses = google
+    responses["_gcal_api_event_get"] = {
+        "summary": "Dentist",
+        "start": {"date": "2026-12-14"},
+        "end": {"date": "2026-12-15"},
+    }
+    seen = []
+    monkeypatch.setattr(
+        "openjarvis.snapshot.service.request_refresh",
+        lambda source=None: seen.append(source),
+    )
+    _run(env[1], UserConfirmation(_User(True)), kind="calendar_event", items=["e1"])
+    assert seen == ["calendar"]
+
+
 def test_denied_email_is_only_read(env, google):
     calls, responses = google
     responses["_gmail_api_get_message"] = _mail("Invoice")

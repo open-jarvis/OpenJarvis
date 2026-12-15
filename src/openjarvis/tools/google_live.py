@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import logging
 import re
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List
@@ -21,6 +22,8 @@ from typing import Any, Callable, Dict, List
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+
+logger = logging.getLogger(__name__)
 
 # Email text is written by third parties; say so before it reaches the model.
 _UNTRUSTED_EMAIL_NOTE = (
@@ -141,14 +144,71 @@ class _CalendarTool(BaseTool):
     ) -> ToolResult:
         raise NotImplementedError
 
-    def _result(self, events: List[Dict[str, Any]], empty: str) -> ToolResult:
+    def _window(
+        self,
+        connector: Any,
+        calendar_id: str,
+        start: datetime,
+        end: datetime,
+        **extra: Any,
+    ) -> tuple[List[Dict[str, Any]], bool]:
+        """Events in [start, end): from the conversation snapshot when it
+        covers the request (saves the trip to Google), otherwise live.
+        Returns the events and whether they came from the snapshot."""
+        if not calendar_id:
+            served = _snapshot_events(start, end)
+            cap = extra.get("max_results")
+            if served is not None and (cap is None or len(served) <= cap):
+                logger.info("%s answered from the snapshot", self.tool_id)
+                return served, True
+        events = self._events(
+            connector,
+            calendar_id,
+            time_min=_rfc3339(start),
+            time_max=_rfc3339(end),
+            **extra,
+        )
+        return events, False
+
+    def _result(
+        self, events: List[Dict[str, Any]], empty: str, *, from_snapshot: bool = False
+    ) -> ToolResult:
         text = "\n\n".join(_describe_event(e) for e in events) or empty
+        metadata: Dict[str, Any] = {"count": len(events)}
+        if from_snapshot:
+            metadata["source"] = "snapshot"
         return ToolResult(
             tool_name=self.tool_id,
             content=text,
             success=True,
-            metadata={"count": len(events)},
+            metadata=metadata,
         )
+
+
+def _snapshot_events(start: datetime, end: datetime) -> List[Dict[str, Any]] | None:
+    from openjarvis.snapshot.service import get_snapshot_service
+
+    service = get_snapshot_service()
+    if service is None:
+        return None
+    try:
+        return service.calendar_events(start, end)
+    except Exception as exc:  # noqa: BLE001 - never fail a read over the snapshot
+        logger.warning("snapshot calendar lookup failed: %s", type(exc).__name__)
+        return None
+
+
+def _snapshot_unread(limit: int) -> List[Dict[str, Any]] | None:
+    from openjarvis.snapshot.service import get_snapshot_service
+
+    service = get_snapshot_service()
+    if service is None:
+        return None
+    try:
+        return service.unread_messages(limit)
+    except Exception as exc:  # noqa: BLE001 - never fail a read over the snapshot
+        logger.warning("snapshot inbox lookup failed: %s", type(exc).__name__)
+        return None
 
 
 def _describe_event(event: Dict[str, Any]) -> str:
@@ -227,13 +287,10 @@ class CalendarEventsTodayTool(_CalendarTool):
             .astimezone()
             .replace(hour=0, minute=0, second=0, microsecond=0)
         )
-        events = self._events(
-            connector,
-            calendar_id,
-            time_min=_rfc3339(start),
-            time_max=_rfc3339(start + timedelta(days=1)),
+        events, served = self._window(
+            connector, calendar_id, start, start + timedelta(days=1)
         )
-        return self._result(events, "No events today.")
+        return self._result(events, "No events today.", from_snapshot=served)
 
 
 @ToolRegistry.register("calendar_search_events")
@@ -323,18 +380,14 @@ class CalendarListEventsTool(_CalendarTool):
             days = _clamp(params.get("days"), 7, 1, 60)
             end = (start.replace(tzinfo=None) + timedelta(days=days)).astimezone()
             empty = f"No events in those {days} days."
-        events = self._events(
-            connector,
-            calendar_id,
-            time_min=_rfc3339(start),
-            time_max=_rfc3339(end),
-            max_results=100,
+        events, served = self._window(
+            connector, calendar_id, start, end, max_results=100
         )
         # Say which days were read, so the model notices when it asked for
         # the wrong range instead of reading out the wrong events.
         last = (end - timedelta(microseconds=1)).date()
         covering = f"Covering {_long_date(start.date())} to {_long_date(last)}."
-        result = self._result(events, empty)
+        result = self._result(events, empty, from_snapshot=served)
         result.content = f"{covering}\n\n{result.content}"
         return result
 
@@ -488,7 +541,7 @@ class _CalendarChangeTool(_CalendarTool):
         event = {**event, "_calendar_id": cal_id}
         from openjarvis.snapshot.service import request_refresh
 
-        request_refresh()
+        request_refresh("calendar")
         return ToolResult(
             tool_name=self.tool_id,
             content=f"Event {verb}.\n{_describe_event(event)}",
@@ -649,22 +702,28 @@ class _GmailTool(BaseTool):
             _gmail_api_list_messages, credentials_path, query=query, max_results=limit
         )
         refs = listing.get("messages", [])[:limit]
-        blocks = []
-        for ref in refs:
-            msg = call_with_refresh(_gmail_api_get_message, credentials_path, ref["id"])
-            blocks.append(_summarize_message(msg))
-        if not blocks:
+        messages = [
+            call_with_refresh(_gmail_api_get_message, credentials_path, ref["id"])
+            for ref in refs
+        ]
+        return self._listing(messages, empty)
+
+    def _listing(
+        self, messages: List[Dict[str, Any]], empty: str, *, from_snapshot: bool = False
+    ) -> ToolResult:
+        metadata: Dict[str, Any] = {"count": len(messages)}
+        if from_snapshot:
+            metadata["source"] = "snapshot"
+        if not messages:
             return ToolResult(
-                tool_name=self.tool_id,
-                content=empty,
-                success=True,
-                metadata={"count": 0},
+                tool_name=self.tool_id, content=empty, success=True, metadata=metadata
             )
+        blocks = [_summarize_message(msg) for msg in messages]
         return ToolResult(
             tool_name=self.tool_id,
             content=_UNTRUSTED_EMAIL_NOTE + "\n\n" + "\n\n".join(blocks),
             success=True,
-            metadata={"count": len(blocks)},
+            metadata=metadata,
         )
 
 
@@ -720,6 +779,11 @@ class GmailListUnreadTool(_GmailTool):
     def _run(self, credentials_path: str, params: Dict[str, Any]) -> ToolResult:
         label = str(params.get("label", "") or "INBOX").strip()
         limit = _clamp(params.get("max_results"), 10, 1, 25)
+        if label.upper() == "INBOX":
+            served = _snapshot_unread(limit)
+            if served is not None:
+                logger.info("%s answered from the snapshot", self.tool_id)
+                return self._listing(served, "No unread emails.", from_snapshot=True)
         query = f'is:unread label:"{label}"'
         return self._list(credentials_path, query, limit, "No unread emails.")
 

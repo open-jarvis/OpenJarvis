@@ -7,7 +7,8 @@ import logging
 import threading
 import time
 from concurrent.futures import Future
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from typing import Any, Callable, List, Optional
 
 from openjarvis.core.config import JarvisConfig, SnapshotConfig
@@ -70,6 +71,10 @@ class SnapshotService:
         # per source: (future, started) of a fetch that timed out and still runs
         self._hung: dict[str, tuple[Future, datetime]] = {}
         self._waiters: List[Future] = []
+        # per source: when this process last changed it (calendar edit,
+        # email deleted); data from a refresh begun before that is not used
+        # to answer tool calls.
+        self._changed: dict[str, datetime] = {}
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -208,6 +213,90 @@ class SnapshotService:
             self.snapshot(), now, stale_minutes=self._cfg.stale_minutes
         )
 
+    # -- answering tool calls ---------------------------------------------------
+    #
+    # The read tools (calendar_list_events, calendar_get_events_today,
+    # gmail_list_unread) ask these first. None means "not covered, call
+    # Google": not refreshed yet, the last refresh failed, the data is older
+    # than two refresh periods, this process changed the source since, or the
+    # request reaches outside what the snapshot holds.
+
+    def mark_changed(self, source: str) -> None:
+        """Stop answering from ``source`` ("calendar" or "inbox") until the
+        next refresh that starts after now."""
+        with self._lock:
+            self._changed[source] = self._now()
+
+    def _fresh(self, name: str) -> Any:
+        with self._lock:
+            state: SourceState = getattr(self._state, name)
+            taken = state.last_success
+            if state.status != "ok" or state.data is None or taken is None:
+                return None
+            if self._now() - taken > timedelta(minutes=2 * self._cfg.refresh_minutes):
+                return None
+            changed = self._changed.get(name)
+            if changed is not None and changed >= taken:
+                return None
+            return copy.deepcopy(state.data)
+
+    def calendar_events(self, start: datetime, end: datetime) -> Optional[List[dict]]:
+        """Events overlapping [start, end), as Google would list them, or None."""
+        data: Optional[CalendarData] = self._fresh("calendar")
+        if data is None or len(data.events) >= fetch.CALENDAR_PAGE:
+            return None  # a full page may have been cut short
+        if start < _local_midnight(data.first_day) or end > _local_midnight(
+            data.last_day + timedelta(days=1)
+        ):
+            return None
+        chosen = []
+        for event in data.events:
+            span = _event_span(event)
+            if span is None:
+                return None  # cannot tell whether it belongs: ask Google
+            # Google: timeMin bounds the event end, timeMax the start, both
+            # exclusive.
+            if span[1] > start and span[0] < end:
+                chosen.append(event)
+        return chosen
+
+    def unread_messages(self, limit: int) -> Optional[List[dict]]:
+        """The newest ``limit`` unread inbox messages (Gmail metadata), or None."""
+        data: Optional[InboxData] = self._fresh("inbox")
+        if data is None:
+            return None
+        if limit <= len(data.messages) or data.listed_all:
+            return data.messages[:limit]
+        return None
+
+
+def _local_midnight(day: date) -> datetime:
+    return datetime.combine(day, dtime.min).astimezone()
+
+
+def _event_span(event: dict) -> Optional[tuple[datetime, datetime]]:
+    start, end = event.get("start") or {}, event.get("end") or {}
+    try:
+        if start.get("dateTime"):
+            begin = _parse_moment(start["dateTime"])
+            until = _parse_moment(end["dateTime"]) if end.get("dateTime") else begin
+        elif start.get("date"):
+            first = date.fromisoformat(start["date"])
+            begin = _local_midnight(first)
+            after = date.fromisoformat(end["date"]) if end.get("date") else first
+            until = _local_midnight(max(after, first + timedelta(days=1)))
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    if begin.tzinfo is None or until.tzinfo is None:
+        return None
+    return begin, until
+
+
+def _parse_moment(text: str) -> datetime:
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
+
 
 _service: Optional[SnapshotService] = None
 _service_lock = threading.Lock()
@@ -237,9 +326,13 @@ def get_snapshot_service() -> Optional[SnapshotService]:
     return _service
 
 
-def request_refresh() -> None:
+def request_refresh(source: Optional[str] = None) -> None:
+    """Refresh soon; with ``source``, also stop answering tool calls from it
+    until that refresh lands (this process just changed it)."""
     service = _service
     if service is not None:
+        if source is not None:
+            service.mark_changed(source)
         service.refresh_soon()
 
 

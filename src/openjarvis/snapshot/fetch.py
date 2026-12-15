@@ -13,6 +13,10 @@ from openjarvis.snapshot.model import (
     NotConnected,
 )
 
+# Most events one calendar listing returns; a snapshot this full may be
+# missing events, so tool calls then go to Google.
+CALENDAR_PAGE = 250
+
 
 def calendar_window(now: datetime) -> tuple[datetime, datetime]:
     """Today 00:00 up to the Monday after next 00:00 (local wall-clock)."""
@@ -35,7 +39,7 @@ def fetch_calendar(now: datetime) -> CalendarData:
         "",
         time_min=_rfc3339(start),
         time_max=_rfc3339(end),
-        max_results=250,
+        max_results=CALENDAR_PAGE,
     )
     wall = now.replace(tzinfo=None)
     return CalendarData(
@@ -61,6 +65,7 @@ def fetch_inbox(max_unread: int) -> InboxData:
     path = connector._credentials_path
     _name, zone = resolve_timezone()
     newest = []
+    messages = []
     with gmail_retry_budget(0):  # a snapshot never waits out a rate limit
         label = call_with_refresh(_gmail_api_label, path, "INBOX")
         listing = call_with_refresh(
@@ -69,8 +74,10 @@ def fetch_inbox(max_unread: int) -> InboxData:
             query='is:unread label:"INBOX"',
             max_results=max_unread,
         )
-        for ref in (listing.get("messages") or [])[:max_unread]:
+        refs = (listing.get("messages") or [])[:max_unread]
+        for ref in refs:
             msg = call_with_refresh(_gmail_api_get_message_metadata, path, ref["id"])
+            messages.append(msg)
             headers = {
                 h.get("name", "").lower(): h.get("value", "")
                 for h in msg.get("payload", {}).get("headers", [])
@@ -89,4 +96,9 @@ def fetch_inbox(max_unread: int) -> InboxData:
                     subject=clean_text(headers.get("subject", "") or "(no subject)"),
                 )
             )
-    return InboxData(unread_total=int(label.get("messagesUnread", 0)), newest=newest)
+    return InboxData(
+        unread_total=int(label.get("messagesUnread", 0)),
+        newest=newest,
+        messages=messages,
+        listed_all=len(refs) < max_unread and not listing.get("nextPageToken"),
+    )

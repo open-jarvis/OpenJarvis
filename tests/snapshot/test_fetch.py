@@ -104,6 +104,12 @@ def test_fetch_inbox_reads_count_and_metadata_only(fake_google):
     list_kw = next(k for n, _, k in calls if n == "_gmail_api_list_messages")
     assert list_kw["query"] == 'is:unread label:"INBOX"'
     assert list_kw["max_results"] == 15
+    # Raw metadata kept in order for gmail_list_unread; 15 of 38 is partial.
+    assert [m["id"] for m in data.messages] == [f"m{i}" for i in range(15)]
+    assert data.messages[0]["payload"]["headers"][0]["value"].endswith(
+        "<anna@example.com>"
+    )
+    assert data.listed_all is False
 
 
 def test_fetch_inbox_never_backs_off(fake_google, monkeypatch):
@@ -153,3 +159,19 @@ def test_fetch_inbox_skips_message_without_received_time(fake_google):
     data = fetch_inbox(15)
     assert data.unread_total == 2 and len(data.newest) == 1
     assert data.newest[0].received.year == 2026
+    # Every listed message stays available to the tools, in order.
+    assert [m["id"] for m in data.messages] == ["a", "b"]
+    assert data.listed_all is True
+
+
+def test_fetch_inbox_more_pages_is_not_complete(fake_google):
+    _, responses = fake_google
+    responses["_gmail_api_label"] = {"messagesUnread": 2}
+    responses["_gmail_api_list_messages"] = {
+        "messages": [{"id": "a"}],
+        "nextPageToken": "p2",
+    }
+    responses["_gmail_api_get_message_metadata"] = lambda mid: _meta(
+        mid, "Anna <a@example.com>", "Hi", 1765787460000
+    )
+    assert fetch_inbox(15).listed_all is False

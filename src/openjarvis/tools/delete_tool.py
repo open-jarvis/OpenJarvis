@@ -242,10 +242,14 @@ class DeleteTool(BaseTool):
             name, address = parseaddr(headers["From"])
             subject = _clean(headers["Subject"], _MAX_LABEL) or "(no subject)"
             sender = _clean(name or address, _MAX_LABEL) or "unknown sender"
-            return _Item(
-                f'"{subject}" from {sender}',
-                lambda: self._google(_gmail_api_trash_message, credentials, msg_id),
-            )
+
+            def trash() -> None:
+                self._google(_gmail_api_trash_message, credentials, msg_id)
+                from openjarvis.snapshot.service import request_refresh
+
+                request_refresh("inbox")
+
+            return _Item(f'"{subject}" from {sender}', trash)
 
         return [item(msg_id) for msg_id in ids]
 
@@ -279,7 +283,7 @@ class DeleteTool(BaseTool):
                 self._google(_gcal_api_event_delete, credentials, calendar_id, event_id)
                 from openjarvis.snapshot.service import request_refresh
 
-                request_refresh()
+                request_refresh("calendar")
 
             return _Item(label, delete)
 

@@ -588,7 +588,8 @@ def test_calendar_write_requests_snapshot_refresh(fake_google, monkeypatch):
     responses["_gcal_api_event_insert"] = lambda cal, body: {"id": "new1", **body}
     seen = []
     monkeypatch.setattr(
-        "openjarvis.snapshot.service.request_refresh", lambda: seen.append(1)
+        "openjarvis.snapshot.service.request_refresh",
+        lambda source=None: seen.append(source),
     )
     result = CalendarCreateEventTool().execute(summary="Dentist", start="2026-12-20")
-    assert result.success and seen == [1]
+    assert result.success and seen == ["calendar"]
