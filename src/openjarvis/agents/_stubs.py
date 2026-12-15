@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import re
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -316,7 +317,12 @@ class BaseAgent(ABC):
         # ``_generate_with_room``); otherwise the agent's own cap applies.
         max_tokens = gen_kwargs.pop("max_tokens", self._max_tokens)
         reply = current_reply()
-        if reply is None:
+        if reply is not None:
+            reply.new_response()
+        sink = (
+            engine_text_sink(reply.feed) if reply is not None else nullcontext()
+        )
+        with sink:
             result = self._engine.generate(
                 messages,
                 model=self._model,
@@ -324,16 +330,6 @@ class BaseAgent(ABC):
                 max_tokens=max_tokens,
                 **gen_kwargs,
             )
-        else:
-            reply.new_response()
-            with engine_text_sink(reply.feed):
-                result = self._engine.generate(
-                    messages,
-                    model=self._model,
-                    temperature=self._temperature,
-                    max_tokens=max_tokens,
-                    **gen_kwargs,
-                )
 
         if self._bus and not getattr(self._engine, "_publishes_events", False):
             usage = result.get("usage", {})
