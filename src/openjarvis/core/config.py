@@ -473,6 +473,15 @@ class LemonadeEngineConfig:
     host: str = "http://localhost:13305"
 
 
+@dataclass(slots=True)
+class LiteLLMEngineConfig:
+    """Per-engine config for LiteLLM."""
+
+    host: str = ""
+    api_base: str = ""
+    api_key: str = ""
+
+
 @dataclass
 class EngineConfig:
     """Inference engine settings with nested per-engine configs."""
@@ -491,6 +500,7 @@ class EngineConfig:
     afm: AfmEngineConfig = field(default_factory=AfmEngineConfig)
     gemma_cpp: GemmaCppEngineConfig = field(default_factory=GemmaCppEngineConfig)
     lemonade: LemonadeEngineConfig = field(default_factory=LemonadeEngineConfig)
+    litellm: LiteLLMEngineConfig = field(default_factory=LiteLLMEngineConfig)
 
     # Backward-compat properties for old flat attribute names
     @property
@@ -600,6 +610,15 @@ class EngineConfig:
     @lemonade_host.setter
     def lemonade_host(self, value: str) -> None:
         self.lemonade.host = value
+
+    @property
+    def litellm_host(self) -> str:
+        """Deprecated: use ``engine.litellm.host``."""
+        return self.litellm.host
+
+    @litellm_host.setter
+    def litellm_host(self, value: str) -> None:
+        self.litellm.host = value
 
 
 @dataclass(slots=True)
@@ -2540,6 +2559,7 @@ __all__ = [
     "JarvisConfig",
     "LearningConfig",
     "LMStudioEngineConfig",
+    "LiteLLMEngineConfig",
     "LlamaCppEngineConfig",
     "MCPConfig",
     "MLXEngineConfig",
