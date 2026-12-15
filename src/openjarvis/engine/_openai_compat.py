@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from typing import Any, Dict, List
 
 import httpx
@@ -22,6 +22,7 @@ from openjarvis.engine._http_async import (
     AsyncHTTPEngineMixin,
 )
 from openjarvis.engine._stubs import StreamChunk
+from openjarvis.engine.streaming import current_engine_sink
 from openjarvis.intelligence.model_catalog import resolve_model_id_for_engine
 
 logger = logging.getLogger(__name__)
@@ -121,6 +122,11 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         # Default to tool_choice=auto when tools are provided
         if "tools" in payload and "tool_choice" not in payload:
             payload["tool_choice"] = "auto"
+        sink = current_engine_sink()
+        if sink is not None:
+            payload["stream"] = True
+            payload["stream_options"] = {"include_usage": True}
+            return self._generate_streaming(payload, messages, model, sink)
         try:
             url = f"{self._api_prefix}/chat/completions"
             resp = self._client.post(url, json=payload)
@@ -130,26 +136,9 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 resp = self._client.post(url, json=payload)
             resp.raise_for_status()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
-            raise EngineConnectionError(
-                f"{self.engine_id} engine not reachable at {self._host}"
-            ) from exc
+            raise self._unreachable_error() from exc
         except httpx.HTTPStatusError as exc:
-            error_detail = exc.response.text.strip()
-            if exc.response.status_code == 404:
-                detail_suffix = (
-                    f" Response body: {error_detail}" if error_detail else ""
-                )
-                raise EngineConnectionError(
-                    f"{self.engine_id} engine at {self._host} returned 404 for "
-                    f"{self._api_prefix}/chat/completions. Make sure this port "
-                    "is running an OpenAI-compatible chat server, not another "
-                    f"local web service.{detail_suffix}"
-                ) from exc
-            detail_suffix = f": {error_detail}" if error_detail else ""
-            raise EngineConnectionError(
-                f"{self.engine_id} engine at {self._host} returned HTTP "
-                f"{exc.response.status_code}{detail_suffix}"
-            ) from exc
+            raise self._status_error(exc) from exc
         data = resp.json()
         choices = data.get("choices", [])
         if not choices:
@@ -160,7 +149,43 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 "finish_reason": "error",
             }
         choice = choices[0]
-        usage = data.get("usage", {})
+        return self._build_result(
+            choice,
+            data.get("usage", {}),
+            data.get("model", model),
+            messages,
+            choice["message"].get("tool_calls", []),
+        )
+
+    def _unreachable_error(self) -> EngineConnectionError:
+        return EngineConnectionError(
+            f"{self.engine_id} engine not reachable at {self._host}"
+        )
+
+    def _status_error(self, exc: httpx.HTTPStatusError) -> EngineConnectionError:
+        error_detail = exc.response.text.strip()
+        if exc.response.status_code == 404:
+            detail_suffix = f" Response body: {error_detail}" if error_detail else ""
+            return EngineConnectionError(
+                f"{self.engine_id} engine at {self._host} returned 404 for "
+                f"{self._api_prefix}/chat/completions. Make sure this port "
+                "is running an OpenAI-compatible chat server, not another "
+                f"local web service.{detail_suffix}"
+            )
+        detail_suffix = f": {error_detail}" if error_detail else ""
+        return EngineConnectionError(
+            f"{self.engine_id} engine at {self._host} returned HTTP "
+            f"{exc.response.status_code}{detail_suffix}"
+        )
+
+    @staticmethod
+    def _build_result(
+        choice: Dict[str, Any],
+        usage: Dict[str, Any],
+        model: str,
+        messages: Sequence[Message],
+        raw_tool_calls: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
         # Ensure prompt_tokens reflects the full prompt size (including
         # system prompt and all conversation history).
         # OpenAI-compat APIs (vLLM, SGLang) report full counts — KV
@@ -177,11 +202,9 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
             },
-            "model": data.get("model", model),
+            "model": model,
             "finish_reason": choice.get("finish_reason", "stop"),
         }
-        # Extract tool calls if present
-        raw_tool_calls = choice["message"].get("tool_calls", [])
         if raw_tool_calls:
             result["tool_calls"] = [
                 {
@@ -192,6 +215,93 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                 for tc in raw_tool_calls
             ]
         return result
+
+    def _generate_streaming(
+        self,
+        payload: Dict[str, Any],
+        messages: Sequence[Message],
+        model: str,
+        sink: Callable[[str], None],
+    ) -> Dict[str, Any]:
+        """Stream the reply over HTTP, feeding content deltas to ``sink``.
+
+        Reasoning deltas are collected but never sent to the sink. Returns the
+        same dict as the non-streaming path.
+        """
+        url = f"{self._api_prefix}/chat/completions"
+        content: List[str] = []
+        reasoning: List[str] = []
+        tool_calls: Dict[int, Dict[str, Any]] = {}
+        finish_reason: Any = None
+        usage: Dict[str, Any] = {}
+        resp_model = model
+        try:
+            for attempt in range(2):
+                with self._client.stream("POST", url, json=payload) as resp:
+                    if resp.status_code == 400 and "tools" in payload and attempt == 0:
+                        resp.read()
+                        payload.pop("tools", None)
+                        payload.pop("tool_choice", None)
+                        continue
+                    if resp.is_error:
+                        resp.read()
+                        resp.raise_for_status()
+                    for line in resp.iter_lines():
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        resp_model = chunk.get("model") or resp_model
+                        if chunk.get("usage"):
+                            usage = chunk["usage"]
+                        for choice in chunk.get("choices") or []:
+                            delta = choice.get("delta") or {}
+                            if choice.get("finish_reason"):
+                                finish_reason = choice["finish_reason"]
+                            if delta.get("reasoning_content"):
+                                reasoning.append(delta["reasoning_content"])
+                            if delta.get("content"):
+                                content.append(delta["content"])
+                                sink(delta["content"])
+                            for tc in delta.get("tool_calls") or []:
+                                slot = tool_calls.setdefault(
+                                    tc.get("index", 0),
+                                    {"id": "", "name": "", "arguments": ""},
+                                )
+                                fn = tc.get("function") or {}
+                                slot["id"] = tc.get("id") or slot["id"]
+                                slot["name"] = fn.get("name") or slot["name"]
+                                slot["arguments"] += fn.get("arguments") or ""
+                    break
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise self._unreachable_error() from exc
+        except httpx.HTTPStatusError as exc:
+            raise self._status_error(exc) from exc
+        raw_tool_calls = [
+            {
+                "id": slot["id"],
+                "function": {
+                    "name": slot["name"],
+                    "arguments": slot["arguments"] or "{}",
+                },
+            }
+            for _, slot in sorted(tool_calls.items())
+        ]
+        choice = {
+            "message": {
+                "content": "".join(content),
+                "reasoning_content": "".join(reasoning),
+                "tool_calls": raw_tool_calls,
+            },
+            "finish_reason": finish_reason or "stop",
+        }
+        return self._build_result(choice, usage, resp_model, messages, raw_tool_calls)
 
     async def stream(
         self,
