@@ -8,6 +8,7 @@ import threading
 import uuid
 import weakref
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
@@ -29,6 +30,7 @@ from openjarvis.server.models import (
     StreamChoice,
     UsageInfo,
 )
+from openjarvis.snapshot.pin import WebPinStore, conversation_turn
 
 router = APIRouter()
 
@@ -646,6 +648,9 @@ def _get_agent_model_lock(agent: Any) -> threading.Lock:
         return lock
 
 
+_WEB_PINS = WebPinStore()
+
+
 def _handle_agent(
     agent,
     model: str,
@@ -685,13 +690,18 @@ def _handle_agent(
         if model:
             agent._model = model
         try:
-            if trace_store is not None:
-                from openjarvis.traces.collector import TraceCollector
+            now = datetime.now().astimezone()
+            pin = _WEB_PINS.pin_for(
+                [(m.role, m.content or "") for m in req.messages], now
+            )
+            with conversation_turn(pin):
+                if trace_store is not None:
+                    from openjarvis.traces.collector import TraceCollector
 
-                collector = TraceCollector(agent, store=trace_store, bus=bus)
-                result = collector.run(input_text, context=ctx)
-            else:
-                result = agent.run(input_text, context=ctx)
+                    collector = TraceCollector(agent, store=trace_store, bus=bus)
+                    result = collector.run(input_text, context=ctx)
+                else:
+                    result = agent.run(input_text, context=ctx)
         finally:
             agent._model = original_model
 

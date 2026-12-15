@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import logging
 import threading
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Callable, Iterator, Optional, Sequence
+
+logger = logging.getLogger("openjarvis.snapshot")
 
 REPIN_AFTER = timedelta(minutes=15)
 IDLE_BEFORE_REPIN = timedelta(minutes=5)
@@ -119,9 +122,16 @@ def conversation_turn(
             yield
             return
         render = service.render
-    text = pin.text_for_turn(render, datetime.now().astimezone())
     try:
-        with use_snapshot(text):
+        text: Optional[str] = pin.text_for_turn(render, datetime.now().astimezone())
+    except Exception as exc:
+        logger.warning("snapshot render failed: %s", type(exc).__name__)
+        text = None
+    try:
+        if text is None:
             yield
+        else:
+            with use_snapshot(text):
+                yield
     finally:
         pin.turn_finished(datetime.now().astimezone())

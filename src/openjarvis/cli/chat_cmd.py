@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import click
 from rich.console import Console
@@ -29,6 +29,14 @@ from openjarvis.core.types import Message, Role
 from openjarvis.memory import publish_completed_exchange
 
 logger = logging.getLogger(__name__)
+
+
+def _run_agent_turn(agent: Any, pin: Any, user_input: str, context: Any) -> Any:
+    """Run one agent turn with the conversation's pinned snapshot."""
+    from openjarvis.snapshot.pin import conversation_turn
+
+    with conversation_turn(pin):
+        return agent.run(user_input, context=context)
 
 
 def _safe_rich_label(value: object) -> str:
@@ -389,6 +397,9 @@ def chat(
                     from openjarvis.agents.warmup import warm_up_in_background
 
                     warm_up_in_background(agent)
+                    from openjarvis.snapshot.service import start_snapshot_service
+
+                    start_snapshot_service(config)
         except Exception as exc:
             console.print(
                 f"[yellow]Agent '{_safe_rich_label(agent_key)}' failed: "
@@ -470,6 +481,9 @@ def chat(
         )
         system_prompt = builder.build()
 
+    from openjarvis.snapshot.pin import ConversationPin
+
+    pin = ConversationPin()
     history: List[Message] = []
     if system_prompt:
         history.append(Message(role=Role.SYSTEM, content=system_prompt))
@@ -512,6 +526,7 @@ def chat(
             console.print("[dim]Goodbye![/dim]")
             break
         elif cmd == "/clear":
+            pin = ConversationPin()
             history = []
             if system_prompt:
                 history.append(Message(role=Role.SYSTEM, content=system_prompt))
@@ -600,7 +615,7 @@ def chat(
                     if msg.role != Role.SYSTEM:
                         agent_context.conversation.add(msg)
                 agent_started = time.monotonic()
-                response = agent.run(user_input, context=agent_context)
+                response = _run_agent_turn(agent, pin, user_input, agent_context)
                 logger.info(
                     "Agent %.2fs (%s turns)",
                     time.monotonic() - agent_started,

@@ -123,3 +123,17 @@ def test_conversation_turn_sets_text_and_records_end():
     assert pinned_snapshot() == ""
     assert p._last_turn_end is not None
     assert pin_mod.REPIN_AFTER == timedelta(minutes=15)
+
+
+def test_conversation_turn_survives_failing_render(caplog):
+    p = ConversationPin()
+
+    def boom():
+        raise ValueError("secret subject line")
+
+    with caplog.at_level("WARNING", logger="openjarvis.snapshot"):
+        with conversation_turn(p, boom):
+            assert pinned_snapshot() == ""
+    assert "ValueError" in caplog.text
+    assert "secret subject line" not in caplog.text
+    assert p._last_turn_end is not None

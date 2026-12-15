@@ -514,6 +514,10 @@ def serve(
                 from openjarvis.agents.warmup import warm_up_in_background
 
                 warm_up_in_background(agent)
+                if getattr(agent, "_prompt_builder", None) is not None:
+                    from openjarvis.snapshot.service import start_snapshot_service
+
+                    start_snapshot_service(config)
         except Exception as exc:
             import traceback
 
