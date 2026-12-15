@@ -218,8 +218,20 @@ class MemoryService:
             # from "nothing to extract" in the logs.
             logger.info("Memory extraction skipped: injection detected in exchange")
             return
-        facts = self._extractor.extract(user_text, assistant_text)
-        if not facts:
+        extract_updates = getattr(self._extractor, "extract_updates", None)
+        superseded: List[str] = []
+        if callable(extract_updates):
+            existing_facts = [
+                f.text for f in self._store.list() if f.trusted_for_recall
+            ]
+            facts, superseded = extract_updates(
+                user_text,
+                assistant_text,
+                existing_facts=existing_facts,
+            )
+        else:
+            facts = self._extractor.extract(user_text, assistant_text)
+        if not facts and not superseded:
             return
         # Provenance is per fact, not per exchange: a fact whose own text trips
         # the scanner is quarantined (stored for audit, filtered out of every
@@ -230,6 +242,11 @@ class MemoryService:
         for fact in facts:
             target = quarantined if self._flagged(self._scan(fact)) else clean
             target.append(fact)
+        # Only clean (non-quarantined) extractions may supersede existing facts.
+        if superseded and not quarantined:
+            removed = self._store.remove_matching(superseded)
+            if removed:
+                logger.debug("Memory service superseded %d outdated fact(s)", removed)
         stored = self._store.add_many_with_trust(clean, source="auto", trust=TRUST_AUTO)
         if quarantined:
             stored += self._store.add_many_with_trust(
