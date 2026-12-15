@@ -7,7 +7,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from openjarvis.core.types import Message, Role
+from openjarvis.core.types import Message, Role, extract_current_turn
 from openjarvis.tools._stubs import BaseTool
 
 if TYPE_CHECKING:
@@ -45,9 +45,10 @@ class QueryOrchestrator:
 
     def _try_home_assistant_read(self, query: str) -> Optional[Dict[str, Any]]:
         """Resolve read-only HA state queries before model inference."""
+        current_query = extract_current_turn(query)
         if not re.search(
-            r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|what\s+is\s+the\s+state|status\s+of|האם\s)",
-            query,
+            r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|what\s+is\s+the\s+state|status\s+of)",
+            current_query,
             re.IGNORECASE,
         ):
             return None
@@ -55,7 +56,7 @@ class QueryOrchestrator:
         entity_match = re.search(
             r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
             r"cover|fan|media_player|alarm_control_panel)\.[a-zA-Z0-9_-]+\b",
-            query,
+            current_query,
         )
         entity_id = entity_match.group(0) if entity_match else ""
 
@@ -68,7 +69,7 @@ class QueryOrchestrator:
             if not search_tool:
                 return None
             search_result = search_tool.execute(
-                query=query,
+                query=current_query,
                 exact_match=False,
                 limit=5,
                 result_fields=["entity_id", "friendly_name", "domain", "state"],
@@ -184,8 +185,16 @@ class QueryOrchestrator:
                 prior_messages=prior_messages,
             )
 
+        direct_messages = list(prior_messages or [])
+        system_messages = [message for message in messages if message.role == Role.SYSTEM]
+        regular_messages = [message for message in messages if message.role != Role.SYSTEM]
+        direct_messages = [
+            *system_messages,
+            *direct_messages,
+            *regular_messages,
+        ]
         result = s.engine.generate(
-            messages,
+            direct_messages,
             model=s.model,
             temperature=temperature,
             max_tokens=max_tokens,

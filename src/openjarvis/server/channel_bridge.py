@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import logging
 import time
+import threading
 from typing import Any, Dict, List, Optional
 
 from openjarvis.channels._stubs import BaseChannel, ChannelStatus
 from openjarvis.core.events import EventBus, EventType
+from openjarvis.core.types import Message, Role
 from openjarvis.server.session_store import SessionStore
 
 logger = logging.getLogger(__name__)
@@ -16,16 +18,25 @@ _DEFAULT_MAX_LENGTH = 4000
 _SMS_MAX_LENGTH = 1600
 
 _HELP_TEXT = """\
-Available commands:
-/agents — list running agents
-/agent <id> status — agent state and current task
-/agent <id> <message> — send a message to an agent
-/agent <id> pause — pause an agent
-/agent <id> resume — resume an agent
-/notify <channel> — set where to receive notifications
-/sessions — list your active sessions
-/more — get the rest of a truncated response
-/help — show this message\
+Jarvis — פקודות בית חכם:
+/start — הפעלה והסבר קצר
+/help — רשימת פקודות
+/status — סיכום מצב הבית החכם
+/lights — מצב נורות ותאורה
+/climate — מצב מזגנים וטמפרטורות
+/security — מצב אזעקה, דלתות וחיישנים
+/pending — פעולות רגישות ממתינות לאישור
+/unsubscribe — ביטול התראות לערוץ זה
+/approve <id> — אישור פעולה רגישת
+/deny <id> — דחיית פעולה רגישת
+
+אפשר גם לכתוב בעברית חופשית, למשל:
+"מה מצב האור בסלון?"
+"הדלק את פס האור במטבח"
+"מה הטמפרטורה בממד?"
+
+פעולות רגישות יופיעו עם מסלול אישור בטרם ביצוע.
+/more — המשך תשובה ארוכה\
 """
 
 # Events the bridge subscribes to for notifications
@@ -71,6 +82,8 @@ class ChannelBridge:
         self._approval_executor = approval_executor
         self._handlers: List[Any] = []
         self._notification_timestamps: Dict[str, float] = {}
+        self._notification_lock = threading.Lock()
+        self._notifications_subscribed = False
         self._subscribe_notifications()
 
         for channel in self._channels.values():
@@ -87,12 +100,19 @@ class ChannelBridge:
     # --------------------------------------------------------------
 
     def connect(self) -> None:
+        self._subscribe_notifications()
         for ch in self._channels.values():
             ch.connect()
 
     def disconnect(self) -> None:
-        for ch in self._channels.values():
-            ch.disconnect()
+        try:
+            for ch in self._channels.values():
+                try:
+                    ch.disconnect()
+                except Exception:
+                    logger.exception("Channel adapter disconnect failed")
+        finally:
+            self._unsubscribe_notifications()
 
     def list_channels(self) -> List[str]:
         result: List[str] = []
@@ -158,8 +178,17 @@ class ChannelBridge:
 
     def _on_channel_message(self, msg: Any) -> Optional[str]:
         """Route an adapter ChannelMessage through the same chat bridge."""
-        sender_id = msg.sender or msg.conversation_id
-        if not self._sender_allowed(sender_id, msg.channel):
+        sender_id = (
+            msg.conversation_id
+            if msg.channel == "telegram"
+            else msg.sender or msg.conversation_id
+        )
+        authorization_id = (
+            msg.conversation_id
+            if msg.channel == "telegram"
+            else sender_id
+        )
+        if not self._sender_allowed(authorization_id, msg.channel):
             return None
 
         response = self.handle_incoming(
@@ -167,6 +196,11 @@ class ChannelBridge:
             msg.content,
             msg.channel,
             max_length=_DEFAULT_MAX_LENGTH,
+            authorization_id=(
+                msg.conversation_id
+                if msg.channel == "telegram"
+                else None
+            ),
         )
         if not response:
             return None
@@ -188,6 +222,20 @@ class ChannelBridge:
         """Apply a channel-specific sender allowlist, when configured."""
         from openjarvis.smart_home.auth import is_sender_allowed
 
+        if channel_type == "telegram":
+            allowed = {
+                str(value).strip()
+                for value in str(
+                    self._allowed_senders.get(channel_type, "")
+                ).split(",")
+                if str(value).strip()
+            }
+            if self._require_authorized_senders.get(channel_type, False) and not allowed:
+                return False
+            if not allowed:
+                return True
+            return str(sender_id).strip() in allowed
+
         return is_sender_allowed(
             sender_id,
             self._allowed_senders.get(channel_type, ""),
@@ -203,8 +251,12 @@ class ChannelBridge:
         channel_type: str,
         metadata: Optional[Dict[str, Any]] = None,
         max_length: int = _DEFAULT_MAX_LENGTH,
+        authorization_id: str = "",
     ) -> str:
-        if not self._sender_allowed(sender_id, channel_type):
+        if not self._sender_allowed(
+            authorization_id or sender_id,
+            channel_type,
+        ):
             return ""
 
         self._session_store.get_or_create(sender_id, channel_type)
@@ -226,7 +278,10 @@ class ChannelBridge:
     def _handle_approval_reply(self, content: str) -> Optional[str]:
         """Process WhatsApp approval tokens before normal agent routing."""
         try:
-            from openjarvis.tools.approval_store import STATUS_EXECUTED
+            from openjarvis.tools.approval_store import (
+                STATUS_APPROVED,
+                STATUS_EXECUTED,
+            )
             from openjarvis.tools.proactive_tools import (
                 get_store,
                 parse_approval_response,
@@ -255,6 +310,11 @@ class ChannelBridge:
 
             if self._approval_executor is not None:
                 try:
+                    if not store.claim_for_execution(action_id):
+                        lines.append(
+                            f"⚠️ הפעולה {action_id} כבר בביצוע או אינה מאושרת."
+                        )
+                        continue
                     success, message = self._approval_executor(action)
                 except Exception as exc:
                     success, message = False, str(exc)
@@ -262,7 +322,7 @@ class ChannelBridge:
                 success, message = False, "אין משגר פעולות מאושר"
 
             if success:
-                store.update_status(action_id, STATUS_EXECUTED)
+                store.complete_execution(action_id)
                 lines.append(
                     f"✅ הפעולה {action_id} בוצעה: {action.description}"
                 )
@@ -270,6 +330,7 @@ class ChannelBridge:
                 lines.append(
                     f"⚠️ הפעולה {action_id} אושרה אך הביצוע נכשל: {message}"
                 )
+                store.fail_execution(action_id)
 
         return "\n".join(lines) if lines else None
 
@@ -284,20 +345,77 @@ class ChannelBridge:
         channel_type: str,
     ) -> Optional[str]:
         parts = content.split(None, 2)
-        cmd = parts[0].lower()
+        cmd = parts[0].lower().split("@", 1)[0]
 
-        if cmd == "/help":
+        if cmd in {"/start", "/help"}:
             return _HELP_TEXT
 
         if cmd == "/more":
             return self._handle_more(sender_id, channel_type)
 
+        if cmd == "/status":
+            return self._handle_chat(
+                sender_id,
+                "תן סיכום קצר בעברית של מצב הבית החכם: תאורה, מזגנים, אזעקה וחיישנים חשובים. בדוק מצב אמיתי דרך הכלים ואל תציג פעולה כבוצעה.",
+                channel_type,
+                _DEFAULT_MAX_LENGTH,
+            )
+
+        if cmd == "/lights":
+            return self._handle_chat(
+                sender_id,
+                "בדוק ודווח בעברית קצרה מהם מצבי הנורות והמפסקים הדומיננטיים בבית. אל תשנה שום מצב.",
+                channel_type,
+                _DEFAULT_MAX_LENGTH,
+            )
+
+        if cmd == "/climate":
+            return self._handle_chat(
+                sender_id,
+                "בדוק ודווח בעברית קצרה את מצבי המזגנים והטמפרטורות הזמינות בבית. אל תשנה שום ערך.",
+                channel_type,
+                _DEFAULT_MAX_LENGTH,
+            )
+
+        if cmd == "/security":
+            return self._handle_chat(
+                sender_id,
+                "בדוק ודווח בעברית קצרה את מצב אזעקת הבית, מנעולים אם קיימים, דלתות וחיישני תנועה/מים/עשן. אל תבצע שינוי.",
+                channel_type,
+                _DEFAULT_MAX_LENGTH,
+            )
+
+        if cmd == "/pending":
+            return self._handle_pending_actions()
+
+        if cmd in {"/approve", "/deny"} and len(parts) >= 2:
+            action_id = parts[1].strip().lower()
+            if action_id:
+                decision = "כן" if cmd == "/approve" else "לא"
+                return self._handle_approval_reply(f"{action_id} {decision}") or (
+                    f"לא נמצאה פעולה ממתינה עם מזהה {action_id}. "
+                    "השתמש ב-/pending לרשימת הפעולות."
+                )
+
         if cmd == "/notify" and len(parts) >= 2:
             pref = parts[1]
+            if pref.lower() in {"none", "off", "clear", "unsubscribe"}:
+                self._session_store.clear_notification_preference(
+                    sender_id,
+                    channel_type,
+                )
+                return "Notification preferences cleared for this chat."
             self._session_store.set_notification_preference(
                 sender_id, channel_type, pref
             )
             return f"Notifications will be sent to {pref}."
+
+        if cmd == "/unsubscribe":
+            self._session_store.clear_notification_preference(
+                sender_id,
+                channel_type,
+            )
+            return "Notification preferences cleared for this chat."
 
         if cmd == "/sessions":
             return self._handle_sessions(sender_id)
@@ -320,6 +438,26 @@ class ChannelBridge:
             self._session_store.clear_pending_response(sender_id, channel_type)
             return pending
         return "No pending response."
+
+    def _handle_pending_actions(self) -> str:
+        try:
+            from openjarvis.tools.proactive_tools import get_store
+
+            store = self._approval_store or get_store()
+            pending = store.list_pending()
+        except Exception:
+            logger.exception("Failed to list pending actions")
+            return "לא הצלחתי לקרוא את רשימת הפעולות הממתינות."
+        if not pending:
+            return "אין פעולות רגישות ממתינות לאישור."
+
+        lines = ["פעולות ממתינות:"]
+        for action in pending:
+            lines.append(
+                f"- {action.id}: {action.description}"
+            )
+        lines.append("אשר/דחה עם: /approve <id> או /deny <id>")
+        return "\n".join(lines)
 
     def _handle_agents_list(self) -> str:
         if not self._agent_manager:
@@ -372,6 +510,73 @@ class ChannelBridge:
             )
         return "Your sessions:\n" + "\n".join(lines)
 
+    def _resolve_smart_home_alias_query(self, content: str) -> str:
+        text = " ".join(str(content or "").lower().strip().split())
+        if not text:
+            return ""
+        if any(marker in text for marker in ("?", "לא ", "בלי ", "האם ", "אפשר ", "אל ")):
+            return ""
+
+        turn_on = any(
+            word in text
+            for word in ("הדלק", "תדליק", "הפעל", "תפעיל", "דלק")
+        )
+        turn_off = any(
+            word in text
+            for word in ("כבה", "תכבה", "כבי", "תכבי")
+        )
+        if not (turn_on or turn_off):
+            return ""
+
+        entity_id = ""
+        domain = "switch"
+        service = "turn_on" if turn_on else "turn_off"
+        data = ""
+
+        door_alias = any(
+            phrase in text
+            for phrase in ("מעל הדלת", "ליד הדלת", "אור בדלת")
+        )
+        kitchen_led = "פס" in text and "מטבח" in text
+        island_led = "אי" in text and ("מעל" in text or "תאורה" in text)
+        living_led = "פס" in text and "סלון" in text
+        zon = "מזנון" in text and "פס" in text
+        garage = "מוסך" in text
+
+        if door_alias:
+            entity_id = "switch.mtbkh_channel_1_switch"
+        elif kitchen_led:
+            entity_id = "switch.mtbkh_channel_3_switch"
+        elif island_led:
+            entity_id = "switch.mtbkh_channel_2_switch"
+        elif living_led:
+            entity_id = "switch.slvn_channel_1_switch"
+        elif zon:
+            entity_id = "switch.smart_plug_socket"
+        elif garage:
+            entity_id = "light.khnyvn_garage_light"
+            domain = "light"
+
+        if not entity_id:
+            return ""
+
+        if data:
+            data_line = f" data={data}"
+        else:
+            data_line = ""
+        return (
+            "בצע פעולה בית חכמה שניתנה בעברית ללא שאלות clarification. "
+            f"השתמש בכלי ha_call_service עם domain={domain}, "
+            f"service={service}, entity_id={entity_id}{data_line}, "
+            "return_response=true ו-wait=true. "
+            "אל תשאל או תציע חלופות. לאחר תוצאת הכלי אמת את המצב אם אפשר "
+            "וחזור תשובה עברית טבעית וקצרה בלבד. "
+            "הדלקה: אמור \"הדלקתי את <שם המכשיר בעברית>\" בלבד בלי entity_id או שמות כלי. "
+            "כיבוי: אמור \"כיביתי את <שם המכשיר בעברית>\" בלבד. "
+            "כישלון: אמור \"לא הצלחתי לבצע את הפעולה כרגע\". "
+            "אל תשתמש ב-Markdown, JSON או שמות טכניים."
+        )
+
     def _handle_chat(
         self,
         sender_id: str,
@@ -381,19 +586,62 @@ class ChannelBridge:
     ) -> str:
         self._session_store.append_message(sender_id, channel_type, "user", content)
 
-        # Build context from conversation history
         session = self._session_store.get_or_create(sender_id, channel_type)
         history = session.get("conversation_history", [])
-        context_lines = []
-        for msg in history[:-1]:  # exclude the message we just appended
-            context_lines.append(f"{msg['role']}: {msg['content']}")
-        context_str = "\n".join(context_lines)
-
-        query = content
-        if context_str:
-            query = (
-                f"Previous conversation:\n{context_str}\n\nCurrent message: {content}"
+        prior_messages: List[Message] = []
+        for item in history[:-1]:  # exclude the message we just appended
+            try:
+                role = Role(item.get("role", "user"))
+            except (TypeError, ValueError):
+                role = Role.USER
+            prior_messages.append(
+                Message(role=role, content=str(item.get("content", "")))
             )
+
+        alias_query = self._resolve_smart_home_alias_query(content)
+        if alias_query:
+            try:
+                result = (
+                    self._system.ask(
+                        alias_query,
+                        prior_messages=prior_messages,
+                    )
+                    if self._system is not None
+                    else None
+                )
+                response_text = (
+                    result.get("content", str(result))
+                    if isinstance(result, dict)
+                    else str(result or "")
+                )
+            except Exception:
+                logger.exception("Smart-home alias routing failed")
+                error_msg = "Sorry, I couldn't process that smart-home command right now."
+                self._session_store.append_message(
+                    sender_id, channel_type, "assistant", error_msg
+                )
+                return error_msg
+
+            if not response_text:
+                response_text = "לא התקבלה תשובה מכלי הבית החכם."
+            if len(response_text) > max_length:
+                self._session_store.set_pending_response(
+                    sender_id,
+                    channel_type,
+                    response_text,
+                )
+                response_text = (
+                    response_text[:max_length].rsplit("\n", 1)[0]
+                    + "\n... "
+                    + "Send /more for the rest."
+                )
+            self._session_store.append_message(
+                sender_id,
+                channel_type,
+                "assistant",
+                response_text,
+            )
+            return response_text
 
         # Try DeepResearchAgent first
         if self._deep_research_agent is not None:
@@ -405,7 +653,10 @@ class ChannelBridge:
                 response_text = f"Research error: {exc}"
         elif self._system is not None:
             try:
-                result = self._system.ask(query)
+                result = self._system.ask(
+                    content,
+                    prior_messages=prior_messages,
+                )
                 response_text = result.get("content", str(result))
             except Exception:
                 logger.exception("Error in JarvisSystem.ask()")
@@ -455,18 +706,29 @@ class ChannelBridge:
     # --------------------------------------------------------------
 
     def _subscribe_notifications(self) -> None:
+        if self._notifications_subscribed:
+            return
         for event_type in _NOTIFICATION_EVENTS:
             self._bus.subscribe(event_type, self._on_notification_event)
+        self._notifications_subscribed = True
+
+    def _unsubscribe_notifications(self) -> None:
+        if not self._notifications_subscribed:
+            return
+        for event_type in _NOTIFICATION_EVENTS:
+            self._bus.unsubscribe(event_type, self._on_notification_event)
+        self._notifications_subscribed = False
 
     def _on_notification_event(self, event) -> None:  # noqa: ANN001
         event_key = str(event.event_type)
         now = time.time()
 
         # Rate limit: max 1 per event type per 5 minutes
-        last = self._notification_timestamps.get(event_key, 0)
-        if now - last < 300:
-            return
-        self._notification_timestamps[event_key] = now
+        with self._notification_lock:
+            last = self._notification_timestamps.get(event_key, 0)
+            if now - last < 300:
+                return
+            self._notification_timestamps[event_key] = now
 
         message = self._format_notification(event)
         if not message:
@@ -507,6 +769,12 @@ class ChannelBridge:
         message: str,
     ) -> None:
         try:
-            self.send_to(channel_type, sender_id, message)
+            delivered = self.send_to(channel_type, sender_id, message)
+            if not delivered:
+                logger.warning(
+                    "Failed to deliver notification to channel=%s recipient=%s",
+                    channel_type,
+                    sender_id,
+                )
         except Exception:
             logger.exception("Failed to send notification to %s", channel_type)

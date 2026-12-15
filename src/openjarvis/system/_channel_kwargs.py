@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Callable, Dict, Optional
 
 
@@ -9,12 +10,16 @@ def _telegram(c: Any) -> Dict[str, Any]:
     kw: Dict[str, Any] = {}
     if c.bot_token:
         kw["bot_token"] = c.bot_token
-    if c.parse_mode:
+    if hasattr(c, "parse_mode"):
         kw["parse_mode"] = c.parse_mode
     # Forward the configured DM allowlist; without this the
     # allowed_chat_ids setting was silently ignored.
-    if getattr(c, "allowed_chat_ids", ""):
-        kw["allowed_chat_ids"] = c.allowed_chat_ids
+    allowed_chat_ids = getattr(c, "allowed_chat_ids", "") or os.environ.get(
+        "TELEGRAM_ALLOWED_CHAT_IDS",
+        "",
+    )
+    if allowed_chat_ids:
+        kw["allowed_chat_ids"] = allowed_chat_ids
     return kw
 
 

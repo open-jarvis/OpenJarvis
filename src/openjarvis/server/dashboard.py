@@ -38,6 +38,12 @@ DASHBOARD_HTML = """\
     margin-left: auto; display: flex; align-items: center; gap: 8px;
     font-size: 13px; color: var(--muted);
   }
+  .chat-link {
+    color: var(--accent); text-decoration: none; font-size: 13px;
+    border: 1px solid var(--border); border-radius: 999px;
+    padding: 6px 10px;
+  }
+  .chat-link:hover { border-color: var(--accent); }
   .header .dot {
     width: 8px; height: 8px; border-radius: 50%;
     background: var(--green); animation: pulse 2s infinite;
@@ -147,6 +153,7 @@ DASHBOARD_HTML = """\
 
 <div class="header">
   <h1><span>OpenJarvis</span> Savings Dashboard</h1>
+  <a class="chat-link" href="/">פתח צ׳אט</a>
   <div class="status">
     <div class="dot"></div>
     <span id="status-text">Live — refreshing every 5s</span>
@@ -337,8 +344,24 @@ function fmtCO2(grams) {
 
 async function refresh() {
   try {
-    const resp = await fetch('/v1/savings');
-    if (!resp.ok) return;
+    const key = localStorage.getItem('jarvis-api-key') || '';
+    if (!key) {
+      document.getElementById('status-text').textContent =
+        'API key required — open chat to configure';
+      return;
+    }
+    const headers = key ? {Authorization: 'Bearer ' + key} : {};
+    const resp = await fetch('/v1/savings', {headers});
+    if (resp.status === 401) {
+      document.getElementById('status-text').textContent =
+        'Invalid or missing API key — open chat';
+      return;
+    }
+    if (!resp.ok) {
+      document.getElementById('status-text').textContent =
+        'Dashboard unavailable — retrying';
+      return;
+    }
     const d = await resp.json();
 
     document.getElementById('total-calls').textContent = fmtNum(d.total_calls);
@@ -419,7 +442,7 @@ async function refresh() {
 }
 
 refresh();
-setInterval(refresh, 5000);
+setInterval(refresh, 30000);
 </script>
 </body>
 </html>

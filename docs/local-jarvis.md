@@ -37,6 +37,11 @@ Ollama recognizes the Intel Iris Xe through Vulkan, but CPU inference was faster
 and consumed less load latency in the benchmark. Vulkan acceleration is therefore
 not enabled permanently.
 
+The optimized local runtime now disables Thinking for normal chat, uses an
+8192-token context and a 256-token output cap, and keeps `qwen3.5:4b` resident
+for 30 minutes after use. A warm post-optimization check averaged `12.52`
+evaluation tokens/s with a measured model load time of `0.001s`.
+
 ## Home Assistant
 
 The Home Assistant MCP server is discovered at startup and provides read/write
@@ -60,6 +65,30 @@ The SQLite memory backend includes a native-Fallback implementation and works
 without the optional Rust extension. Sessions use `~/.openjarvis/sessions.db`
 and have a 168-hour retention setting in the active config.
 
+## Telegram
+
+The Telegram adapter is based on the native OpenJarvis channel implementation
+and `python-telegram-bot`. The channel is not enabled until a valid bot token
+and an allowed chat ID are configured.
+
+Telegram secrets are kept outside the source tree:
+
+- Secret file: `~/.openjarvis/telegram.env`, mode `600`
+- Allowed chat ID: `[channel.telegram].allowed_chat_ids`
+- Setup: `~/.openjarvis/bin/telegram_setup.py`
+
+The setup command never writes the bot token into `config.toml` or command
+history. It validates the bot, discovers or validates the chat ID, writes the
+protected environment file and can restart the local service:
+
+```bash
+~/.openjarvis/bin/telegram_setup.py --restart
+```
+
+Until the setup command has been run successfully, Telegram remains disabled
+and no Telegram messages are accepted. The setup is limited to private chats
+for the initial integration; group and channel IDs are rejected.
+
 ## WhatsApp
 
 The OpenJarvis WhatsApp channel is intentionally disabled until the user selects
@@ -78,9 +107,12 @@ The existing Home Assistant `pingwa` integration remains unchanged.
 
 - Tailscale is active.
 - Tailscale Serve exposes Home Assistant only within the tailnet.
-- Ollama and Jarvis remain bound to `127.0.0.1`.
+- Ollama remains bound to `127.0.0.1`.
+- Jarvis remains bound to `127.0.0.1:8000` until HTTPS/Tailscale is available.
 - SSH remains available.
 - No Funnel or public Internet route is configured for Ollama or Jarvis.
+- The HTTP listener serves plain HTTP on loopback. Prefer Tailscale HTTPS for
+  API-key transport and do not use this URL on an untrusted network.
 
 ## API authentication
 
@@ -92,6 +124,21 @@ and API documentation require `Authorization: Bearer <key>` while a key exists.
 Any Home Assistant `rest_command` that calls Jarvis must add the same
 authorization secret and use `qwen3.5:4b` for normal chat calls. Restoring a
 pre-API-key `rest_command` configuration will return HTTP 401 from Jarvis.
+
+## Browser chat interface
+
+Open the local chat interface in a browser:
+
+- `http://127.0.0.1:8000/`
+- `http://127.0.0.1:8000/chat`
+
+The first `/health` page is not the chat UI. Paste the `server.auth.api_key`
+value from `~/.openjarvis/config.toml` into the **Jarvis API key** field in the
+chat page and save it. The browser stores the key only in its own localStorage.
+
+The savings dashboard is at `http://127.0.0.1:8000/dashboard`. It links back
+to the chat page and uses the saved API key for authenticated `/v1/savings`
+requests.
 
 ## Recovery
 

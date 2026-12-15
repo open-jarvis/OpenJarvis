@@ -119,6 +119,8 @@ def create_webhook_router(
     homeassistant_webhook_secret: str = "",
     homeassistant_whatsapp_recipient: str = "",
     homeassistant_whatsapp_channel: str = "",
+    homeassistant_telegram_recipient: str = "",
+    homeassistant_telegram_channel: str = "",
     homeassistant_allowed_events: str = "",
     sendblue_channel: Any = None,
 ) -> APIRouter:
@@ -134,6 +136,8 @@ def create_webhook_router(
         homeassistant_webhook_secret: Shared secret for proactive HA events.
         homeassistant_whatsapp_recipient: WhatsApp recipient for HA alerts.
         homeassistant_whatsapp_channel: Channel type used to deliver HA alerts.
+        homeassistant_telegram_recipient: Telegram chat ID for HA alerts.
+        homeassistant_telegram_channel: Telegram channel type used for HA alerts.
         homeassistant_allowed_events: Optional comma-separated HA event allowlist.
         sendblue_channel: SendBlueChannel instance for reply-back.
     """
@@ -483,6 +487,7 @@ def create_webhook_router(
 
         from openjarvis.smart_home.events import (
             format_homeassistant_event,
+            merge_event_payload,
             normalize_homeassistant_event,
         )
 
@@ -495,13 +500,12 @@ def create_webhook_router(
             if item.strip()
         }
         if allowed_events:
+            merged_payload = merge_event_payload(payload)
             candidates = {
-                str(payload.get("event_type", "")).strip().lower(),
-                str(payload.get("type", "")).strip().lower(),
-                str(payload.get("title", "")).strip().lower(),
-                str(payload["entity_id"]).strip().lower()
-                if event["entity_id"]
-                else "",
+                str(merged_payload.get("event_type", "")).strip().lower(),
+                str(merged_payload.get("type", "")).strip().lower(),
+                str(event["title"]).strip().lower(),
+                str(event["entity_id"]).strip().lower(),
             }
             if not any(candidate in allowed_events for candidate in candidates):
                 return Response(
@@ -534,23 +538,57 @@ def create_webhook_router(
                 )
             rate_state[rate_key] = now
 
-        recipient = homeassistant_whatsapp_recipient
-        if not recipient:
-            for candidate in whatsapp_allowed_senders.split(","):
-                candidate = candidate.strip()
-                if candidate:
-                    recipient = candidate
-                    break
-
         active_bridge = bridge or getattr(
             request.app.state,
             "channel_bridge",
             None,
         )
-        channel_type = homeassistant_whatsapp_channel
+        recipient = ""
+        channel_type = ""
+
+        if (
+            homeassistant_telegram_channel == "telegram"
+            or homeassistant_telegram_recipient
+        ):
+            channel_type = "telegram"
+            recipient = homeassistant_telegram_recipient
+
+        if channel_type == "telegram" and not recipient:
+            channel_type = ""
+
+        if channel_type == "telegram" and active_bridge is not None:
+            available = (
+                active_bridge.list_channels()
+                if hasattr(active_bridge, "list_channels")
+                else []
+            )
+            if "telegram" not in available:
+                channel_type = ""
+                recipient = ""
+
+        if not recipient and not channel_type:
+            recipient = homeassistant_whatsapp_recipient
+            channel_type = homeassistant_whatsapp_channel
+            if not recipient:
+                for candidate in whatsapp_allowed_senders.split(","):
+                    candidate = candidate.strip()
+                    if candidate:
+                        from openjarvis.smart_home.auth import normalize_whatsapp_sender
+
+                        recipient = normalize_whatsapp_sender(candidate)
+                        if recipient:
+                            break
+
         if not channel_type and active_bridge is not None:
-            available = active_bridge.list_channels()
-            if "whatsapp" in available:
+            available = (
+                active_bridge.list_channels()
+                if hasattr(active_bridge, "list_channels")
+                else []
+            )
+            if "telegram" in available and homeassistant_telegram_recipient:
+                channel_type = "telegram"
+                recipient = homeassistant_telegram_recipient
+            elif "whatsapp" in available:
                 channel_type = "whatsapp"
             elif "whatsapp_baileys" in available:
                 channel_type = "whatsapp_baileys"
@@ -571,6 +609,8 @@ def create_webhook_router(
                 message,
             )
         elif hasattr(active_bridge, "send"):
+            delivered = active_bridge.send(recipient, message)
+        if not delivered and hasattr(active_bridge, "send"):
             delivered = active_bridge.send(recipient, message)
 
         return Response(

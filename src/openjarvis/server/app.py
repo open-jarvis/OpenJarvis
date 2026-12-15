@@ -20,6 +20,7 @@ from openjarvis.server.analytics_routes import (
     router as analytics_router,
 )
 from openjarvis.server.api_routes import include_all_routes
+from openjarvis.server.chat_ui import chat_ui_router
 from openjarvis.server.comparison import comparison_router
 from openjarvis.server.connectors_router import create_connectors_router
 from openjarvis.server.dashboard import dashboard_router
@@ -475,6 +476,7 @@ def create_app(
                     pass
 
     app.include_router(router)
+    app.include_router(chat_ui_router)
     app.include_router(dashboard_router)
     app.include_router(comparison_router)
     app.include_router(create_connectors_router())
@@ -550,6 +552,14 @@ def create_app(
                 ),
                 homeassistant_whatsapp_channel=webhook_config.get(
                     "homeassistant_whatsapp_channel",
+                    "",
+                ),
+                homeassistant_telegram_recipient=webhook_config.get(
+                    "homeassistant_telegram_recipient",
+                    "",
+                ),
+                homeassistant_telegram_channel=webhook_config.get(
+                    "homeassistant_telegram_channel",
                     "",
                 ),
                 homeassistant_allowed_events=webhook_config.get(

@@ -48,7 +48,10 @@ class TelegramChannel(BaseChannel):
         bus: Optional[EventBus] = None,
     ) -> None:
         self._token = bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-        self._allowed_chat_ids = allowed_chat_ids
+        self._allowed_chat_ids = (
+            allowed_chat_ids
+            or os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+        )
         self._parse_mode = parse_mode
         self._bus = bus
         self._handlers: List[ChannelHandler] = []
@@ -205,7 +208,22 @@ class TelegramChannel(BaseChannel):
                     # identifiers, etc.) with a 400 naming the cause in the
                     # response body. Retry once as plain text instead of
                     # dropping the message outright (#783).
-                    if self._parse_mode and "can't parse entities" in resp.text.lower():
+                    parse_error = resp.status_code == 400 and any(
+                        marker in resp.text.lower()
+                        for marker in (
+                            "can't parse entities",
+                            "cannot parse",
+                            "parse entities",
+                            "unsupported start tag",
+                            "unsupported end tag",
+                            "can't find end tag",
+                            "find end-tag",
+                            "corresponding",
+                            "malformed",
+                            "markdown",
+                        )
+                    )
+                    if self._parse_mode and parse_error:
                         logger.warning(
                             "Telegram rejected Markdown formatting, "
                             "retrying as plain text: %s",
@@ -335,6 +353,30 @@ class TelegramChannel(BaseChannel):
                 app.initialize(), async_stop_event
             ):
                 return
+            bot = getattr(app, "bot", None)
+            set_my_commands = getattr(bot, "set_my_commands", None)
+            if callable(set_my_commands):
+                try:
+                    from telegram import BotCommand
+
+                    await set_my_commands(
+                        [
+                            BotCommand("start", "הפעל את Jarvis"),
+                            BotCommand("help", "רשימת פקודות"),
+                            BotCommand("status", "סיכום מצב הבית החכם"),
+                            BotCommand("lights", "מצב נורות ותאורה"),
+                            BotCommand("climate", "מצב מזגנים וטמפרטורות"),
+                            BotCommand("security", "מצב אזעקה וחיישנים"),
+                            BotCommand("pending", "פעולות ממתינות לאישור"),
+                            BotCommand("approve", "אשר פעולה לפי מזהה"),
+                            BotCommand("deny", "דחה פעולה לפי מזהה"),
+                        ]
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to register Telegram bot commands",
+                        exc_info=True,
+                    )
             if getattr(app, "post_init", None) is not None:
                 if not await self._run_stage_until_stopped(
                     app.post_init(app), async_stop_event

@@ -307,9 +307,15 @@ class RecordDecisionTool(BaseTool):
             )
 
         new_status = STATUS_APPROVED if approved else STATUS_DENIED
-        store.update_status(action_id, new_status)
+        if not store.claim_action(action_id, new_status):
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=f"Action is no longer pending or has expired: {action_id}",
+            )
 
-        if remember:
+        remembered = remember and action.tier in (TIER_LOW, TIER_MEDIUM)
+        if remembered:
             decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
             store.set_permission(
                 action.permission_key,
@@ -319,7 +325,7 @@ class RecordDecisionTool(BaseTool):
             )
 
         msg = f"Action {action_id} {'approved' if approved else 'denied'}."
-        if remember:
+        if remembered:
             msg += f" Permission '{action.permission_key}' saved as {decision}."
         return ToolResult(
             tool_name=self.spec.name,
@@ -328,7 +334,7 @@ class RecordDecisionTool(BaseTool):
             metadata={
                 "action_id": action_id,
                 "approved": approved,
-                "remembered": remember,
+                "remembered": remembered,
             },
         )
 
@@ -386,9 +392,13 @@ class ExecutePendingActionsTool(BaseTool):
 
         results: List[Dict[str, Any]] = []
         for action in actions:
+            if not store.claim_for_execution(action.id):
+                continue
             success, message = self._run_action(action)
             if success:
-                store.update_status(action.id, STATUS_EXECUTED)
+                store.complete_execution(action.id)
+            else:
+                store.fail_execution(action.id)
             results.append(
                 {
                     "id": action.id,
@@ -585,21 +595,24 @@ def parse_approval_response(
             pending = s.list_pending()
             for action in pending:
                 new_status = STATUS_APPROVED if approved else STATUS_DENIED
-                s.update_status(action.id, new_status)
-                if always and action.tier in (TIER_LOW, TIER_MEDIUM):
+                if not s.claim_action(action.id, new_status):
+                    continue
+                remembered = always and action.tier in (TIER_LOW, TIER_MEDIUM)
+                if remembered:
                     decision = (
                         DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
                     )
                     s.set_permission(action.permission_key, decision, approved=approved)
                 processed.append(
-                    {"id": action.id, "approved": approved, "remembered": always}
+                    {"id": action.id, "approved": approved, "remembered": remembered}
                 )
         else:
             action = s.get_action(target)
             if action is None:
                 continue
             new_status = STATUS_APPROVED if approved else STATUS_DENIED
-            s.update_status(target, new_status)
+            if not s.claim_action(target, new_status):
+                continue
             remember = always and action.tier in (TIER_LOW, TIER_MEDIUM)
             if remember:
                 decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY

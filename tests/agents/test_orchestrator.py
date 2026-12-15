@@ -223,6 +223,26 @@ class TestOrchestratorAgent:
         agent = OrchestratorAgent(engine, "test-model")
         assert agent.agent_id == "orchestrator"
 
+    def test_context_wrapper_does_not_retrigger_previous_entity_read(self):
+        engine = _make_engine_no_tools("Answer to the current question.")
+        ha_tool = _HAReadProxyStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[ha_tool],
+        )
+        wrapped = (
+            "Previous conversation:\n"
+            "assistant: המצב הנוכחי של **switch.mtbkh_channel_1_switch** הוא **off**.\n\n"
+            "Current message: מה זה השדה הזה"
+        )
+
+        result = agent.run(wrapped, context=AgentContext())
+
+        assert result.content == "Answer to the current question."
+        assert ha_tool.calls == []
+        engine.generate.assert_called_once()
+
     def test_explicit_ha_state_read_bypasses_engine(self):
         engine = _make_engine_no_tools("This stale model answer must not be used")
         ha_tool = _HAReadProxyStub()

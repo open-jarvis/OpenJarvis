@@ -13,15 +13,24 @@ def _first(payload: Dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def merge_event_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively merge common HA event/data envelope containers."""
+    if not isinstance(payload, dict):
+        return {}
+    merged = dict(payload)
+    for key in ("data", "event"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            merged.update(merge_event_payload(nested))
+    return merged
+
+
 def normalize_homeassistant_event(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Return a stable subset of an incoming Home Assistant event."""
     if not isinstance(payload, dict):
         payload = {}
 
-    nested = payload.get("event")
-    nested_payload = nested if isinstance(nested, dict) else {}
-    merged = dict(payload)
-    merged.update(nested_payload)
+    merged = merge_event_payload(payload)
 
     status_raw = _first(merged, "status", "confirmation", "confidence")
     confirmed = merged.get("confirmed")

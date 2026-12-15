@@ -39,6 +39,14 @@ def _get_channel(
         tc = config.channel.telegram
         if tc.bot_token:
             kwargs["bot_token"] = tc.bot_token
+        allowed_chat_ids = (
+            getattr(tc, "allowed_chat_ids", "")
+            or os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+        )
+        if allowed_chat_ids:
+            kwargs["allowed_chat_ids"] = allowed_chat_ids
+        if hasattr(tc, "parse_mode"):
+            kwargs["parse_mode"] = tc.parse_mode
     elif key == "discord":
         dc = config.channel.discord
         if dc.bot_token:

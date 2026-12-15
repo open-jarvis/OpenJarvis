@@ -21,7 +21,13 @@ from typing import Any, Callable, List, Optional
 from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
 from openjarvis.core.events import EventBus
 from openjarvis.core.registry import AgentRegistry
-from openjarvis.core.types import Message, Role, ToolCall, ToolResult
+from openjarvis.core.types import (
+    Message,
+    Role,
+    ToolCall,
+    ToolResult,
+    extract_current_turn,
+)
 from openjarvis.engine._stubs import InferenceEngine
 from openjarvis.tools._stubs import BaseTool
 
@@ -416,6 +422,7 @@ class OrchestratorAgent(ToolUsingAgent):
 
     def _try_home_assistant_action(self, input_text: str) -> Optional[AgentResult]:
         """Handle unambiguous reversible light/switch commands outside the LLM."""
+        input_text = extract_current_turn(input_text)
         lowered = input_text.lower()
         if any(
             marker in lowered
@@ -531,9 +538,10 @@ class OrchestratorAgent(ToolUsingAgent):
 
     def _try_home_assistant_read(self, input_text: str) -> Optional[AgentResult]:
         """Handle explicit Home Assistant state reads outside the LLM loop."""
+        input_text = extract_current_turn(input_text)
         if not re.search(
             r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|"
-            r"what\s+is\s+the\s+state|status\s+of|האם\s)",
+            r"what\s+is\s+the\s+state|status\s+of)",
             input_text,
             re.IGNORECASE,
         ):

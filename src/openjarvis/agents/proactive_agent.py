@@ -463,8 +463,22 @@ class ProactiveAgent(ToolUsingAgent):
         pending_actions = []
 
         for item in proposed:
+            if not isinstance(item, dict):
+                continue
             action_type = item.get("action_type", "")
             tier = item.get("tier", TIER_MEDIUM)
+            mutating_action_types = (
+                "sms_send",
+                "sms_draft_reply",
+                "email_send",
+                "email_delete",
+                "email_archive",
+                "calendar_create",
+                "calendar_decline",
+                "calendar_accept",
+            )
+            if action_type.startswith("homeassistant_") or action_type in mutating_action_types:
+                tier = TIER_HIGH
             permission_key = item.get("permission_key", f"{action_type}:default")
             description = item.get("description", "")
             payload = item.get("payload", {})
@@ -474,7 +488,7 @@ class ProactiveAgent(ToolUsingAgent):
 
             # Check remembered permission first
             rule = store.get_permission(permission_key)
-            if rule and rule.decision == DECISION_ALWAYS_DENY:
+            if tier != TIER_HIGH and rule and rule.decision == DECISION_ALWAYS_DENY:
                 continue
 
             # Queue the action
@@ -487,10 +501,14 @@ class ProactiveAgent(ToolUsingAgent):
             )
 
             if tier == TIER_TRIVIAL or (
-                rule and rule.decision == DECISION_ALWAYS_APPROVE
+                tier != TIER_HIGH
+                and rule
+                and rule.decision == DECISION_ALWAYS_APPROVE
             ):
-                store.update_status(action.id, STATUS_APPROVED)
-                auto_approve_ids.append(action.id)
+                if store.claim_action(action.id, STATUS_APPROVED):
+                    auto_approve_ids.append(action.id)
+                else:
+                    continue
             else:
                 pending_actions.append(action)
 
@@ -523,9 +541,15 @@ class ProactiveAgent(ToolUsingAgent):
                     }
                 ),
             )
-            self._executor.execute(send_call)
-            for action in pending_actions:
-                store.update_status(action.id, action.status, notification_sent=True)
+            send_result = self._executor.execute(send_call)
+            delivered = False
+            if hasattr(send_result, "success"):
+                delivered = bool(send_result.success)
+            elif isinstance(send_result, dict):
+                delivered = bool(send_result.get("success", False))
+            if delivered:
+                for action in pending_actions:
+                    store.mark_notification_sent(action.id, True)
 
         self._emit_turn_end(turns=1)
         return AgentResult(

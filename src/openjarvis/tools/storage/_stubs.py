@@ -10,27 +10,20 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-#: Actionable message surfaced whenever a Rust-backed memory backend cannot be
-#: constructed because the mandatory ``openjarvis_rust`` extension is missing
-#: from the *current* venv. Kept as a single constant so the server routes, the
-#: SDK and the regression tests all surface exactly the same wording.
+#: Informational hint for backends that prefer the native Rust implementation
+#: but provide a supported Python/SQLite fallback.
 RUST_MISSING_HINT = (
-    "Memory backend unavailable: the native `openjarvis_rust` extension is not "
-    "installed in this environment. Build it into the venv that runs the server "
-    "with `uv run maturin develop -m rust/crates/openjarvis-python/Cargo.toml` "
-    "(needs rustc >= 1.88), then restart. Verify with "
-    '`python -c "from openjarvis._rust_bridge import RUST_AVAILABLE; '
-    'print(RUST_AVAILABLE)"`.'
+    "Native `openjarvis_rust` memory acceleration is unavailable; "
+    "the SQLite fallback remains available."
 )
 
 
 class MemoryBackendUnavailable(RuntimeError):
-    """Raised when a memory backend cannot be built because the mandatory
-    ``openjarvis_rust`` extension is missing from the current environment.
+    """Raised when no usable memory backend can be constructed.
 
-    This is deliberately distinct from "memory is intentionally disabled": a
-    missing native extension is an environment/install error that must be
-    surfaced loudly and actionably, never swallowed into a silent no-op.
+    The missing Rust extension alone is not a backend failure: SQLite memory
+    provides the supported fallback. This exception is for a genuinely broken
+    or unavailable backend configuration.
     """
 
     def __init__(self, message: str = RUST_MISSING_HINT) -> None:

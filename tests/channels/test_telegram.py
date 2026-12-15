@@ -101,6 +101,14 @@ class TestInit:
         assert ch._parse_mode == "Markdown"
         assert ch._status == ChannelStatus.DISCONNECTED
 
+    def test_env_allowed_chat_ids_fallback(self):
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_ALLOWED_CHAT_IDS": "111,222"},
+        ):
+            ch = TelegramChannel(bot_token="test-token")
+        assert ch._allowed_chat_ids == "111,222"
+
     def test_constructor_token(self):
         ch = TelegramChannel(bot_token="my-token")
         assert ch._token == "my-token"
@@ -136,6 +144,20 @@ class TestSend:
             assert payload["chat_id"] == "12345678"
             assert payload["text"] == "Hello!"
             assert payload["parse_mode"] == "Markdown"
+
+    def test_send_plain_text_when_parse_mode_is_empty(self):
+        ch = TelegramChannel(bot_token="123:ABC", parse_mode="")
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+
+        with patch("httpx.post", return_value=mock_response) as mock_post:
+            result = ch.send("12345678", "שלום")
+            assert result is True
+            payload = mock_post.call_args[1]["json"]
+            assert payload["chat_id"] == "12345678"
+            assert payload["text"] == "שלום"
+            assert "parse_mode" not in payload
 
     def test_send_failure(self):
         ch = TelegramChannel(bot_token="123:ABC")

@@ -72,6 +72,38 @@ class SessionStore:
         )
         self._db.commit()
 
+    @_db_locked
+    def clear_notification_preference(
+        self,
+        sender_id: str,
+        channel_type: str,
+    ) -> None:
+        """Clear the notification destination for a channel session."""
+        self._db.execute(
+            "UPDATE channel_sessions "
+            "SET preferred_notification_channel = NULL, "
+            "updated_at = datetime('now') "
+            "WHERE sender_id = ? AND channel_type = ?",
+            (sender_id, channel_type),
+        )
+        self._db.commit()
+
+    @_db_locked
+    def clear_notification_preference(
+        self,
+        sender_id: str,
+        channel_type: str,
+    ) -> None:
+        """Clear the notification destination for a channel session."""
+        self._db.execute(
+            "UPDATE channel_sessions "
+            "SET preferred_notification_channel = NULL, "
+            "updated_at = datetime('now') "
+            "WHERE sender_id = ? AND channel_type = ?",
+            (sender_id, channel_type),
+        )
+        self._db.commit()
+
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------

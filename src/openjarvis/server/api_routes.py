@@ -207,11 +207,10 @@ memory_router = APIRouter(prefix="/v1/memory", tags=["memory"])
 def _get_memory_backend(request: Request):
     """Return the app-level memory backend, falling back to a fresh SQLiteMemory.
 
-    Raises ``HTTPException(503)`` with an actionable message when the backend
-    cannot be built because the mandatory ``openjarvis_rust`` extension is not
-    installed in the serving venv. This is deliberately distinct from a benign
-    "memory not configured" case (which returns ``None``): a missing native
-    extension must fail loudly, never silently degrade (#502).
+    Missing ``openjarvis_rust`` is handled by SQLiteMemory and is not itself a
+    backend failure. ``MemoryBackendUnavailable`` or another construction
+    failure raises ``HTTPException(503)``; intentionally unconfigured memory
+    remains a benign ``None`` result.
     """
     backend = getattr(request.app.state, "memory_backend", None)
     if backend is None:
@@ -288,10 +287,9 @@ def memory_stats(request: Request):
 async def memory_config(request: Request):
     """Return current memory configuration.
 
-    Reports memory as *unavailable* (rather than falsely claiming
-    ``backend_type: sqlite``) when the native ``openjarvis_rust`` extension is
-    missing, so the UI can show the real cause instead of a healthy-looking
-    config that backs a silent no-op (#502).
+    Reports whether the resolved backend is usable. A missing native Rust
+    extension uses the supported SQLite fallback and is not reported as
+    unavailable.
     """
     try:
         config = getattr(request.app.state, "config", None)

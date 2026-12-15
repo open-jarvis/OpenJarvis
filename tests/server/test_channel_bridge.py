@@ -19,6 +19,7 @@ from openjarvis.channels._stubs import (
 from openjarvis.core.events import EventBus
 from openjarvis.server.channel_bridge import ChannelBridge
 from openjarvis.server.session_store import SessionStore
+from openjarvis.tools.approval_store import ApprovalStore, TIER_HIGH
 
 
 class FakeChannel(BaseChannel):
@@ -120,8 +121,46 @@ class TestBackwardCompatible:
 class TestCommandParsing:
     def test_help_command(self, bridge):
         reply = bridge.handle_incoming("user1", "/help", "fake")
-        assert "agents" in reply.lower()
-        assert "notify" in reply.lower()
+        assert "/status" in reply
+        assert "/security" in reply
+        assert "/pending" in reply
+
+    def test_start_command(self, bridge):
+        reply = bridge.handle_incoming("user1", "/start", "fake")
+        assert "/status" in reply
+        assert "/security" in reply
+
+    def test_pending_command(self, bridge):
+        reply = bridge.handle_incoming("user1", "/pending", "fake")
+        assert "אין פעולות רגישות" in reply
+
+    def test_pending_command_uses_injected_approval_store(
+        self,
+        tmp_path,
+        bus,
+        mock_system,
+    ):
+        session_store = SessionStore(str(tmp_path / "sessions.db"))
+        approval_store = ApprovalStore(str(tmp_path / "approvals.db"))
+        action = approval_store.queue_action(
+            action_type="homeassistant_hassUnlockDoor",
+            description="Unlock front door",
+            payload={"entity_id": "lock.front_door"},
+            permission_key="homeassistant:hassUnlockDoor",
+            tier=TIER_HIGH,
+        )
+        bridge = ChannelBridge(
+            channels={"fake": MagicMock()},
+            session_store=session_store,
+            bus=bus,
+            system=mock_system,
+            approval_store=approval_store,
+        )
+        reply = bridge.handle_incoming("user1", "/pending", "telegram")
+        assert action.id in reply
+        assert "Unlock front door" in reply
+        approval_store.close()
+        session_store.close()
 
     def test_notify_command(self, bridge, store):
         reply = bridge.handle_incoming("user1", "/notify slack", "fake")
@@ -155,6 +194,24 @@ class TestChatRouting:
         assert "2+2" in str(call_kwargs)
         assert reply == "Hello from Jarvis!"
 
+    def test_passes_history_as_prior_messages_without_wrapping_query(
+        self,
+        bridge,
+        mock_system,
+    ):
+        bridge.handle_incoming("user1", "שלום", "fake")
+        bridge.handle_incoming("user1", "מה השעה?", "fake")
+
+        assert mock_system.ask.call_count == 2
+        second_call = mock_system.ask.call_args_list[1]
+        assert second_call.args[0] == "מה השעה?"
+        assert "Previous conversation" not in str(second_call.args[0])
+        prior_messages = second_call.kwargs["prior_messages"]
+        assert len(prior_messages) == 2
+        assert prior_messages[0].role.value == "user"
+        assert prior_messages[0].content == "שלום"
+        assert prior_messages[1].role.value == "assistant"
+
     def test_stores_conversation_history(self, bridge, store, mock_system):
         bridge.handle_incoming("user1", "hello", "fake")
         session = store.get_or_create("user1", "fake")
@@ -167,6 +224,66 @@ class TestChatRouting:
         mock_system.ask.side_effect = RuntimeError("engine down")
         reply = bridge.handle_incoming("user1", "hello", "fake")
         assert "sorry" in reply.lower() or "couldn't" in reply.lower()
+
+    def test_smart_home_status_commands_route_to_agent(
+        self,
+        bridge,
+        mock_system,
+    ):
+        reply = bridge.handle_incoming("user1", "/status", "telegram")
+        mock_system.ask.assert_called_once()
+        assert "מצב הבית" in str(mock_system.ask.call_args.args[0])
+        assert reply == "Hello from Jarvis!"
+
+    def test_known_door_light_alias_executes_without_clarification(
+        self,
+        bridge,
+        mock_system,
+    ):
+        reply = bridge.handle_incoming(
+            "user1",
+            "הדלק את האור מעל הדלת",
+            "telegram",
+        )
+        mock_system.ask.assert_called_once()
+        prompt = str(mock_system.ask.call_args.args[0])
+        assert "ha_call_service" in prompt
+        assert "domain=switch" in prompt
+        assert "service=turn_on" in prompt
+        assert "switch.mtbkh_channel_1_switch" in prompt
+        assert reply == "Hello from Jarvis!"
+
+    def test_negated_door_light_alias_is_not_executed(
+        self,
+        bridge,
+        mock_system,
+    ):
+        assert (
+            bridge._resolve_smart_home_alias_query(
+                "אל תדליק את האור מעל הדלת"
+            )
+            == ""
+        )
+
+    def test_telegram_allowlist_rejects_unlisted_sender(
+        self,
+        store,
+        bus,
+        mock_system,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"fake": fake},
+            session_store=store,
+            bus=bus,
+            system=mock_system,
+            allowed_senders={"telegram": "111"},
+            require_authorized_senders={"telegram": True},
+        )
+
+        assert bridge.handle_incoming("222", "hello", "telegram") == ""
+        mock_system.ask.assert_not_called()
+        assert bridge.handle_incoming("111", "hello", "telegram") == "Hello from Jarvis!"
 
 
 class TestResponseFormatting:

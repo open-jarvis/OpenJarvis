@@ -21,6 +21,16 @@ class Role(str, Enum):
     TOOL = "tool"
 
 
+def extract_current_turn(text: str) -> str:
+    """Extract the current user turn from ChannelBridge context wrappers."""
+    if not isinstance(text, str):
+        return ""
+    marker = "\n\nCurrent message:"
+    if text.startswith("Previous conversation:\n") and marker in text:
+        return text.rsplit(marker, 1)[1].strip()
+    return text.strip()
+
+
 class Quantization(str, Enum):
     """Model quantization formats."""
 

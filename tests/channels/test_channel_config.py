@@ -232,6 +232,22 @@ class TestBuildChannelKwargs:
         kwargs = build_channel_kwargs(cfg, "telegram")
         assert "allowed_chat_ids" not in kwargs
 
+    def test_telegram_env_fallback_for_allowed_chat_ids(self, monkeypatch):
+        from openjarvis.system._channel_kwargs import build_channel_kwargs
+
+        monkeypatch.setenv("TELEGRAM_ALLOWED_CHAT_IDS", "526897676")
+        cfg = ChannelConfig()
+        kwargs = build_channel_kwargs(cfg, "telegram")
+        assert kwargs.get("allowed_chat_ids") == "526897676"
+
+    def test_telegram_forwards_explicit_empty_parse_mode(self):
+        from openjarvis.system._channel_kwargs import build_channel_kwargs
+
+        cfg = ChannelConfig()
+        cfg.telegram.parse_mode = ""
+        kwargs = build_channel_kwargs(cfg, "telegram")
+        assert kwargs.get("parse_mode") == ""
+
     def test_whatsapp_forwards_authorization_fields(self):
         from openjarvis.system._channel_kwargs import build_channel_kwargs
 

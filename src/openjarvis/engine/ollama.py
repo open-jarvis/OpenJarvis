@@ -84,6 +84,18 @@ def _default_num_ctx() -> int:
         return 16384
 
 
+def _default_keep_alive() -> str:
+    """Keep a recently used model resident long enough to avoid reload thrash."""
+    return os.environ.get("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
+
+
+def _ollama_keep_alive(kwargs: Dict[str, Any]) -> str:
+    value = kwargs.get("keep_alive")
+    if value is not None:
+        return str(value)
+    return _default_keep_alive()
+
+
 def _ollama_request_options(
     *,
     temperature: float,
@@ -162,6 +174,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             "model": model,
             "messages": msg_dicts,
             "stream": False,
+            "keep_alive": _ollama_keep_alive(kwargs),
             "options": _ollama_request_options(
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -284,6 +297,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             "model": model,
             "messages": messages_to_dicts(messages),
             "stream": True,
+            "keep_alive": _ollama_keep_alive(kwargs),
             "options": _ollama_request_options(
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -383,6 +397,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             "model": model,
             "messages": msg_dicts,
             "stream": True,
+            "keep_alive": _ollama_keep_alive(kwargs),
             "options": _ollama_request_options(
                 temperature=temperature,
                 max_tokens=max_tokens,

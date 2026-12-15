@@ -57,6 +57,26 @@ class TestOllamaGenerate:
         assert result["usage"]["completion_tokens"] == 5
         assert result["usage"]["total_tokens"] == 15
 
+    def test_generate_sends_keep_alive(self, engine: OllamaEngine) -> None:
+        with respx.mock:
+            route = respx.post("http://testhost:11434/api/chat").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "message": {"role": "assistant", "content": "Hello!"},
+                        "model": "qwen3.5:4b",
+                        "prompt_eval_count": 10,
+                        "eval_count": 5,
+                    },
+                )
+            )
+            engine.generate(
+                [Message(role=Role.USER, content="Hi")],
+                model="qwen3.5:4b",
+            )
+        request_payload = json.loads(route.calls.last.request.content)
+        assert request_payload["keep_alive"] == "30m"
+
     def test_generate_connection_error(self, engine: OllamaEngine) -> None:
         with respx.mock:
             respx.post("http://testhost:11434/api/chat").mock(

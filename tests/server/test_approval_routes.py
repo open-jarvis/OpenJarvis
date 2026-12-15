@@ -6,6 +6,9 @@ import pytest
 
 from openjarvis.tools.approval_store import (
     STATUS_APPROVED,
+    STATUS_EXECUTED,
+    STATUS_EXECUTING,
+    STATUS_EXPIRED,
     STATUS_DENIED,
     STATUS_PENDING,
     TIER_HIGH,
@@ -227,6 +230,54 @@ class TestApproveAction:
         assert body["count"] == 1
         assert body["actions"][0]["id"] == id_b
 
+    def test_approve_replay_returns_conflict(self, client, approval_store):
+        action_id = _queue(approval_store)
+        first = client.post(f"/v1/approvals/{action_id}/approve")
+        replay = client.post(f"/v1/approvals/{action_id}/approve")
+        assert first.status_code == 200
+        assert replay.status_code == 409
+
+    def test_approve_expired_returns_conflict(self, client, approval_store):
+        action_id = _queue(approval_store)
+        _expire(approval_store, action_id)
+        resp = client.post(f"/v1/approvals/{action_id}/approve")
+        assert resp.status_code == 409
+
+    def test_claim_for_execution_is_atomic(self, approval_store):
+        action_id = _queue(approval_store)
+        assert approval_store.claim_action(action_id, STATUS_APPROVED) is True
+        assert approval_store.claim_for_execution(action_id) is True
+        assert approval_store.claim_for_execution(action_id) is False
+
+    def test_completed_execution_is_not_expired_by_ttl(self, approval_store):
+        action_id = _queue(approval_store)
+        assert approval_store.claim_action(action_id, STATUS_APPROVED) is True
+        assert approval_store.claim_for_execution(action_id) is True
+        _expire(approval_store, action_id)
+        assert approval_store.complete_execution(action_id) is True
+        assert approval_store.get_action(action_id).status == STATUS_EXECUTED
+
+    def test_notification_metadata_does_not_revert_status(self, approval_store):
+        action_id = _queue(approval_store)
+        assert approval_store.claim_action(action_id, STATUS_APPROVED) is True
+        approval_store.mark_notification_sent(action_id, True)
+        action = approval_store.get_action(action_id)
+        assert action is not None
+        assert action.status == STATUS_APPROVED
+        assert action.notification_sent is True
+
+    def test_expire_stale_approved_and_executing(self, approval_store):
+        approved_id = _queue(approval_store)
+        executing_id = _queue(approval_store)
+        assert approval_store.claim_action(approved_id, STATUS_APPROVED) is True
+        assert approval_store.claim_action(executing_id, STATUS_APPROVED) is True
+        assert approval_store.claim_for_execution(executing_id) is True
+        _expire(approval_store, approved_id)
+        _expire(approval_store, executing_id)
+        assert approval_store.expire_stale() >= 1
+        assert approval_store.get_action(approved_id).status == STATUS_EXPIRED
+        assert approval_store.get_action(executing_id).status == STATUS_EXECUTING
+
 
 @pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
 class TestDenyAction:
@@ -258,6 +309,19 @@ class TestDenyAction:
     def test_deny_nonexistent_returns_404(self, client):
         resp = client.post("/v1/approvals/doesnotexist/deny")
         assert resp.status_code == 404
+
+    def test_deny_replay_returns_conflict(self, client, approval_store):
+        action_id = _queue(approval_store)
+        first = client.post(f"/v1/approvals/{action_id}/deny")
+        replay = client.post(f"/v1/approvals/{action_id}/deny")
+        assert first.status_code == 200
+        assert replay.status_code == 409
+
+    def test_deny_expired_returns_conflict(self, client, approval_store):
+        action_id = _queue(approval_store)
+        _expire(approval_store, action_id)
+        resp = client.post(f"/v1/approvals/{action_id}/deny")
+        assert resp.status_code == 409
 
     def test_deny_only_removes_target(self, client, approval_store):
         id_a = _queue(approval_store, description="Action A")

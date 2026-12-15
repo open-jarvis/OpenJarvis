@@ -564,7 +564,16 @@ def serve(
         approval_store = get_store()
 
         def _approval_executor(action):
-            return execute_homeassistant_action(action, homeassistant_tools)
+            if str(action.action_type).startswith("homeassistant_"):
+                return execute_homeassistant_action(action, homeassistant_tools)
+            from openjarvis.tools.proactive_tools import ExecutePendingActionsTool
+
+            tool = ExecutePendingActionsTool(store=approval_store)
+            return tool._run_action(action)
+
+        from openjarvis.server.approval_routes import set_approval_executor
+
+        set_approval_executor(_approval_executor)
 
         _channel_tools: list = []
         if channel_agent:
@@ -811,6 +820,25 @@ def serve(
             in ("whatsapp", "whatsapp_baileys")
             else ""
         ),
+        "homeassistant_telegram_recipient": (
+            _os.environ.get("HOMEASSISTANT_TELEGRAM_RECIPIENT", "")
+            or (
+                config.channel.telegram.allowed_chat_ids.split(",")[0].strip()
+                if config.channel.default_channel == "telegram"
+                and getattr(config.channel.telegram, "allowed_chat_ids", "")
+                else ""
+            )
+            or (
+                _os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "").split(",")[0].strip()
+                if config.channel.default_channel == "telegram"
+                else ""
+            )
+        ),
+        "homeassistant_telegram_channel": (
+            "telegram"
+            if config.channel.default_channel == "telegram"
+            else _os.environ.get("HOMEASSISTANT_TELEGRAM_CHANNEL", "")
+        ),
         "homeassistant_allowed_events": _os.environ.get(
             "HOMEASSISTANT_ALLOWED_EVENTS",
             "",
@@ -833,7 +861,20 @@ def serve(
 
             allowed_senders: dict[str, str] = {}
             require_authorized_senders: dict[str, bool] = {}
-            if config.channel.default_channel == "whatsapp":
+            if config.channel.default_channel == "telegram":
+                telegram_allowed_chat_ids = (
+                    getattr(config.channel.telegram, "allowed_chat_ids", "")
+                    or _os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+                )
+                allowed_senders["telegram"] = getattr(
+                    config.channel.telegram,
+                    "allowed_chat_ids",
+                    "",
+                )
+                if telegram_allowed_chat_ids:
+                    allowed_senders["telegram"] = telegram_allowed_chat_ids
+                require_authorized_senders["telegram"] = True
+            elif config.channel.default_channel == "whatsapp":
                 allowed_senders["whatsapp"] = getattr(
                     config.channel.whatsapp,
                     "allowed_senders",

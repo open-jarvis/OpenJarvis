@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -126,4 +127,37 @@ def test_invalid_sms_draft_is_rejected_before_queueing(tmp_path, payload) -> Non
     assert result.metadata == {"status": "rejected"}
     assert store.list_pending() == []
     assert store.list_approved() == []
+    store.close()
+
+
+def test_concurrent_execute_claim_is_one_time(tmp_path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="sms_draft_reply",
+        description="Reply to the message",
+        payload={
+            "contact": "+15550001234",
+            "body": "One-time concurrent reply",
+        },
+        permission_key="sms_draft_reply:contact:+15550001234",
+        tier=TIER_LOW,
+    )
+    store.update_status(action.id, STATUS_APPROVED)
+
+    executor_calls = []
+
+    def executor(pending_action):
+        executor_calls.append(pending_action.id)
+        return True, "executed"
+
+    tools = [
+        ExecutePendingActionsTool(store=store, executor_fn=executor),
+        ExecutePendingActionsTool(store=store, executor_fn=executor),
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda tool: tool.execute(), tools))
+
+    assert sum(entry.metadata["attempted"] for entry in results) == 1
+    assert len(executor_calls) == 1
+    assert store.get_action(action.id).status == STATUS_EXECUTED
     store.close()

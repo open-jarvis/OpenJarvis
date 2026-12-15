@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import hashlib
 from typing import Any, Iterable, Optional, Tuple
 
 from openjarvis.core.types import ToolResult
@@ -109,28 +110,171 @@ def classify_homeassistant_tool(tool_name: str) -> str:
     return "sensitive"
 
 
+_SENSITIVE_VALUE_KEYS = (
+    "token",
+    "secret",
+    "password",
+    "authorization",
+    "api_key",
+    "apikey",
+    "credential",
+    "private_key",
+    "passphrase",
+    "pin",
+    "auth",
+    "code",
+    "otp",
+    "cookie",
+    "session",
+    "jwt",
+    "bearer",
+    "accesstoken",
+    "refreshtoken",
+)
+
+
+def _sanitize_sensitive_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key).lower()
+            normalized_key = re.sub(r"[^a-z0-9]", "", key_text)
+            if any(
+                marker in key_text or marker in normalized_key
+                for marker in _SENSITIVE_VALUE_KEYS
+            ):
+                sanitized[str(key)] = "[redacted]"
+            else:
+                sanitized[str(key)] = _sanitize_sensitive_value(item)
+        return sanitized
+    if isinstance(value, list):
+        return [_sanitize_sensitive_value(item) for item in value]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                return value
+            return _sanitize_sensitive_value(parsed)
+        redacted = re.sub(
+            r"(?i)\b(authorization|bearer|api[-_]?key|access[-_]?token|"
+            r"refresh[-_]?token|password|secret|cookie|session|pin|jwt)\b"
+            r"(\s*[:=]\s*)[^,\s;&]+",
+            r"\1\2[redacted]",
+            value,
+        )
+        redacted = re.sub(
+            r"(?i)([?&](?:token|api[-_]?key|access[-_]?token|secret)=)[^&#\s]+",
+            r"\1[redacted]",
+            redacted,
+        )
+        redacted = re.sub(
+            r"(?i)\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+            "[redacted]",
+            redacted,
+        )
+        return redacted
+    return value
+
+
+def _unwrap_nested_arguments(arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    inner_name = ""
+    inner_args = arguments
+    if not isinstance(arguments, dict):
+        return inner_name, {}
+    nested = arguments.get("arguments")
+    if nested is None:
+        nested = arguments.get("tool_arguments")
+    if isinstance(nested, str):
+        stripped = nested.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                nested = parsed
+    if isinstance(nested, dict):
+        inner_args = nested
+        inner_name = str(
+            arguments.get("name")
+            or arguments.get("tool_name")
+            or ""
+        ).strip()
+    return inner_name, inner_args
+
+
 def _action_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
-    parts = [tool_name]
-    for key in ("entity_id", "area_id", "device_id", "service", "action"):
-        value = arguments.get(key)
+    inner_name, inner_args = _unwrap_nested_arguments(arguments)
+    parts = [inner_name or tool_name]
+    for key in (
+        "entity_id",
+        "area_id",
+        "device_id",
+        "domain",
+        "room",
+        "location",
+        "service",
+        "action",
+    ):
+        value = inner_args.get(key)
         if value not in (None, ""):
             parts.append(f"{key}:{value}")
-    if len(parts) == 1:
-        compact = json.dumps(arguments, sort_keys=True, ensure_ascii=False)
-        compact = re.sub(r"[^a-zA-Z0-9:_-]", "", compact)[:80]
-        if compact:
-            parts.append(compact)
+    compact = json.dumps(
+        _sanitize_sensitive_value(inner_args),
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    if compact:
+        parts.append(
+            "payload_sha256:"
+            + hashlib.sha256(compact.encode("utf-8")).hexdigest()[:16]
+        )
     return ":".join(parts)
 
 
 def _safe_description(tool_name: str, arguments: dict[str, Any]) -> str:
+    inner_name, inner_args = _unwrap_nested_arguments(arguments)
+
+    display_name = inner_name or tool_name
     targets = []
-    for key in ("entity_id", "area_id", "room", "location", "device_id"):
-        value = arguments.get(key)
+    for key in (
+        "entity_id",
+        "area_id",
+        "room",
+        "location",
+        "device_id",
+        "domain",
+        "service",
+        "action",
+    ):
+        value = inner_args.get(key)
         if value not in (None, ""):
-            targets.append(f"{key}={value}")
-    suffix = f" ({', '.join(targets)})" if targets else ""
-    return f"פעולת בית חכם רגישה: {tool_name}{suffix}"
+            sanitized_value = _sanitize_sensitive_value(value)
+            if isinstance(sanitized_value, (dict, list)):
+                sanitized_value = json.dumps(
+                    sanitized_value,
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+            if sanitized_value not in (None, "", "[redacted]"):
+                targets.append(f"{key}={sanitized_value}")
+    payload_text = ""
+    if inner_args:
+        payload_text = json.dumps(
+            _sanitize_sensitive_value(inner_args),
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        payload_text = re.sub(r"[^a-zA-Z0-9:_\\-{},.[\\] ]", "", payload_text)
+        payload_text = payload_text[:200]
+    suffix_parts = targets
+    if payload_text:
+        suffix_parts.append(f"payload={payload_text}")
+    suffix = f" ({', '.join(suffix_parts)})" if suffix_parts else ""
+    return f"פעולת בית חכם רגישה: {display_name}{suffix}"
 
 
 class SmartHomeToolPolicy:

@@ -93,6 +93,37 @@ class TestHomeAssistantReadRouting:
         assert result["engine"] == "home_assistant"
         assert result["tool_results"][0]["success"] is True
 
+    def test_context_wrapper_does_not_retrigger_previous_entity_read(self):
+        engine = _FakeEngine({"content": "answer to the current question"})
+        calls: Dict[str, Any] = {}
+
+        class _FakeReadProxy:
+            spec = SimpleNamespace(name="ha_call_read_tool")
+
+            def execute(self, **params):
+                calls.update(params)
+                return ToolResult(
+                    tool_name="ha_call_read_tool",
+                    success=True,
+                    content='{"data":{"state":"off"}}',
+                )
+
+        system = _FakeSystem(
+            engine=engine,
+            agent_name="none",
+            tools=[_FakeReadProxy()],
+        )
+        wrapped = (
+            "Previous conversation:\n"
+            "assistant: המצב הנוכחי של **switch.mtbkh_channel_1_switch** הוא **off**.\n\n"
+            "Current message: מה זה השדה הזה"
+        )
+        result = QueryOrchestrator(system).ask(wrapped, context=False)
+
+        assert calls == {}
+        assert len(engine.calls) == 1
+        assert result["content"] == "answer to the current question"
+
 
 class TestAskDirectEngineMode:
     def test_direct_engine_returns_content(self):
@@ -106,6 +137,33 @@ class TestAskDirectEngineMode:
         assert result["usage"] == {"tokens": 4}
         assert result["model"] == "fake-model"
         assert result["engine"] == "fake"
+
+    def test_direct_engine_receives_prior_messages(self):
+        engine = _FakeEngine({"content": "follow-up answer"})
+        system = _FakeSystem(engine=engine)
+        orchestrator = QueryOrchestrator(system)
+
+        result = orchestrator.ask(
+            "follow-up question",
+            context=False,
+            prior_messages=[
+                Message(role=Role.USER, content="first question"),
+                Message(role=Role.ASSISTANT, content="first answer"),
+            ],
+        )
+
+        assert result["content"] == "follow-up answer"
+        messages = engine.calls[0]["messages"]
+        assert [message.role for message in messages] == [
+            Role.USER,
+            Role.ASSISTANT,
+            Role.USER,
+        ]
+        assert [message.content for message in messages] == [
+            "first question",
+            "first answer",
+            "follow-up question",
+        ]
 
     def test_forwards_temperature_and_max_tokens(self):
         engine = _FakeEngine({"content": ""})

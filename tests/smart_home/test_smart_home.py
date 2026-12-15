@@ -38,11 +38,18 @@ from openjarvis.smart_home.policy import (
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 from openjarvis.tools.approval_store import (
     STATUS_APPROVED,
+    STATUS_DENIED,
+    STATUS_EXPIRED,
+    STATUS_PENDING,
     STATUS_EXECUTED,
     TIER_HIGH,
+    TIER_LOW,
     ApprovalStore,
 )
-from openjarvis.tools.proactive_tools import parse_approval_response
+from openjarvis.tools.proactive_tools import (
+    RecordDecisionTool,
+    parse_approval_response,
+)
 
 
 class _FakeHaTool(BaseTool):
@@ -244,6 +251,159 @@ def test_hebrew_approval_reply_executes_and_marks_status(tmp_path: Path) -> None
     approval_store.close()
 
 
+def test_approval_parser_rejects_replay(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_hassUnlockDoor",
+        description="Unlock front door",
+        payload={"tool_name": "hassUnlockDoor", "tool_arguments": {"entity_id": "lock.front_door"}},
+        permission_key="homeassistant:hassUnlockDoor",
+        tier=TIER_HIGH,
+    )
+    first = parse_approval_response(f"{action.id} כן", store)
+    replay = parse_approval_response(f"{action.id} כן", store)
+    assert first == [{"id": action.id, "approved": True, "remembered": False}]
+    assert replay == []
+    assert store.get_action(action.id).status == STATUS_APPROVED
+    store.close()
+
+
+def test_record_decision_rejects_expired_action(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_hassDeleteAutomation",
+        description="Delete automation",
+        payload={},
+        permission_key="homeassistant:hassDeleteAutomation",
+        tier=TIER_HIGH,
+        ttl_hours=0,
+    )
+    result = RecordDecisionTool(store=store).execute(
+        action_id=action.id,
+        approved=True,
+        remember=True,
+    )
+    assert result.success is False
+    assert store.get_action(action.id).status == STATUS_EXPIRED
+    store.close()
+
+
+def test_record_decision_does_not_remember_high_tier(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_hassDeleteAutomation",
+        description="Delete automation",
+        payload={},
+        permission_key="homeassistant:hassDeleteAutomation",
+        tier=TIER_HIGH,
+    )
+    result = RecordDecisionTool(store=store).execute(
+        action_id=action.id,
+        approved=True,
+        remember=True,
+    )
+    assert result.success is True
+    assert store.get_permission(action.permission_key) is None
+    store.close()
+
+
+def test_bulk_parser_does_not_remember_high_tier(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_hassDeleteAutomation",
+        description="Delete automation",
+        payload={},
+        permission_key="homeassistant:hassDeleteAutomation",
+        tier=TIER_HIGH,
+    )
+    processed = parse_approval_response("always כן all", store)
+    assert processed == [
+        {"id": action.id, "approved": True, "remembered": False}
+    ]
+    assert store.get_permission(action.permission_key) is None
+    store.close()
+
+
+def test_approval_parser_rejects_expired_action(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_hassDeleteAutomation",
+        description="Delete automation",
+        payload={},
+        permission_key="homeassistant:hassDeleteAutomation",
+        tier=TIER_HIGH,
+        ttl_hours=0,
+    )
+    processed = parse_approval_response(f"{action.id} כן", store)
+    assert processed == []
+    assert store.get_action(action.id).status == STATUS_EXPIRED
+    store.close()
+
+
+def test_sensitive_nested_ha_target_is_in_description(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    policy = SmartHomeToolPolicy(
+        {"ha_call_write_tool"},
+        approval_store=store,
+    )
+    result = policy(
+        "ha_call_write_tool",
+        {
+            "name": "ha_call_service",
+            "arguments": {
+                "domain": "light",
+                "service": "turn_on",
+                "entity_id": "light.kitchen",
+            },
+        },
+    )
+    assert isinstance(result, ToolResult)
+    assert result.success is False
+    pending = store.list_pending()
+    assert len(pending) == 1
+    assert "ha_call_service" in pending[0].description
+    assert "domain=light" in pending[0].description
+    assert "service=turn_on" in pending[0].description
+    assert "entity_id=light.kitchen" in pending[0].description
+    store.close()
+
+
+def test_nested_ha_fingerprints_do_not_collide(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    policy = SmartHomeToolPolicy(
+        {"ha_call_write_tool"},
+        approval_store=store,
+    )
+    light = policy(
+        "ha_call_write_tool",
+        {
+            "name": "ha_call_service",
+            "arguments": {
+                "domain": "light",
+                "service": "turn_on",
+                "entity_id": "light.kitchen",
+            },
+        },
+    )
+    switch = policy(
+        "ha_call_write_tool",
+        {
+            "name": "ha_call_service",
+            "arguments": {
+                "domain": "switch",
+                "service": "turn_on",
+                "entity_id": "switch.kitchen",
+            },
+        },
+    )
+    assert isinstance(light, ToolResult)
+    assert isinstance(switch, ToolResult)
+    pending = store.list_pending()
+    assert len(pending) == 2
+    assert len({item.permission_key for item in pending}) == 2
+    store.close()
+
+
 def test_approval_parser_supports_hebrew_and_denial(tmp_path: Path) -> None:
     store = ApprovalStore(str(tmp_path / "approvals.db"))
     action = store.queue_action(
@@ -345,6 +505,115 @@ def test_homeassistant_webhook_delivers_signed_event() -> None:
     channel_type, recipient, message = bridge.send_to.call_args[0]
     assert channel_type == "whatsapp"
     assert recipient == "972501234567"
+    assert "Smoke detected" in message
+
+
+def test_homeassistant_webhook_nested_data_passes_allowlist() -> None:
+    app = FastAPI()
+    bridge = MagicMock()
+    bridge.send_to.return_value = True
+    bridge.list_channels.return_value = ["telegram"]
+    router = create_webhook_router(
+        bridge=bridge,
+        homeassistant_webhook_secret="ha-secret",
+        homeassistant_telegram_recipient="526897676",
+        homeassistant_telegram_channel="telegram",
+        homeassistant_allowed_events="smoke_detected",
+    )
+    app.include_router(router)
+    client = TestClient(app)
+
+    payload = {
+        "data": {
+            "event_type": "smoke_detected",
+            "entity_id": "binary_sensor.smoke",
+            "title": "Smoke detected",
+            "confirmed": True,
+            "area": "Kitchen",
+        }
+    }
+    response = client.post(
+        "/webhooks/homeassistant",
+        content=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-OpenJarvis-HomeAssistant-Secret": "ha-secret",
+        },
+    )
+    assert response.status_code == 200
+    bridge.send_to.assert_called_once()
+
+
+def test_homeassistant_webhook_nested_event_passes_allowlist() -> None:
+    app = FastAPI()
+    bridge = MagicMock()
+    bridge.send_to.return_value = True
+    bridge.list_channels.return_value = ["telegram"]
+    router = create_webhook_router(
+        bridge=bridge,
+        homeassistant_webhook_secret="ha-secret",
+        homeassistant_telegram_recipient="526897676",
+        homeassistant_telegram_channel="telegram",
+        homeassistant_allowed_events="smoke_detected",
+    )
+    app.include_router(router)
+    client = TestClient(app)
+
+    payload = {
+        "event": {
+            "event_type": "smoke_detected",
+            "entity_id": "binary_sensor.smoke",
+            "title": "Smoke detected",
+            "confirmed": True,
+            "area": "Kitchen",
+        }
+    }
+    response = client.post(
+        "/webhooks/homeassistant",
+        content=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-OpenJarvis-HomeAssistant-Secret": "ha-secret",
+        },
+    )
+    assert response.status_code == 200
+    bridge.send_to.assert_called_once()
+
+
+def test_homeassistant_webhook_delivers_signed_event_to_telegram() -> None:
+    app = FastAPI()
+    bridge = MagicMock()
+    bridge.send_to.return_value = True
+    bridge.list_channels.return_value = ["telegram"]
+    router = create_webhook_router(
+        bridge=bridge,
+        homeassistant_webhook_secret="ha-secret",
+        homeassistant_telegram_recipient="526897676",
+        homeassistant_telegram_channel="telegram",
+    )
+    app.include_router(router)
+    client = TestClient(app)
+
+    payload = {
+        "event_type": "smoke_detected",
+        "title": "Smoke detected",
+        "confirmed": True,
+        "area": "Kitchen",
+    }
+
+    accepted = client.post(
+        "/webhooks/homeassistant",
+        content=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "X-OpenJarvis-HomeAssistant-Secret": "ha-secret",
+        },
+    )
+    assert accepted.status_code == 200
+    bridge.send_to.assert_called_once()
+    channel_type, recipient, message = bridge.send_to.call_args.args
+    assert channel_type == "telegram"
+    assert recipient == "526897676"
     assert "Smoke detected" in message
 
 
