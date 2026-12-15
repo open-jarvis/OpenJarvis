@@ -71,7 +71,6 @@ def test_date_labels_on_sunday():
 def test_ok_snapshot_lists_events_and_mail():
     snap = Snapshot(_cal([DENTIST, BIRTHDAY]), _mail([_header()], total=38))
     text = render_snapshot(snap, NOW, stale_minutes=3)
-    print(text)
     assert text.startswith("## Snapshot (as of Tuesday 15 December 2026, 10:42)")
     assert (
         "Calendar, today through Sunday 27 December (complete for that range):" in text
@@ -192,3 +191,29 @@ def test_render_is_deterministic():
     assert render_snapshot(s, NOW, stale_minutes=3) == render_snapshot(
         s, NOW, stale_minutes=3
     )
+
+
+def test_event_with_unparseable_time_gets_a_fallback():
+    odd = {"summary": "Odd", "start": {"date": "2026-12-16"}, "end": {}}
+    none = {"summary": "Nowhere"}
+    text = render_snapshot(Snapshot(_cal([odd, none]), _mail([])), NOW, stale_minutes=3)
+    assert "- 2026-12-16: Odd" in text
+    assert "- time unknown: Nowhere" in text
+    assert "- :" not in text
+
+
+def test_unread_count_without_headers_is_not_called_empty():
+    text = render_snapshot(Snapshot(_cal([]), _mail([], total=3)), NOW, stale_minutes=3)
+    assert "Unread inbox: 3 unread." in text
+    assert "No unread emails." not in text
+
+
+def test_stale_data_kept_at_exactly_the_stale_window():
+    def render(minutes):
+        cal = _cal([DENTIST])
+        cal.status, cal.error = "failed", "timed out"
+        cal.failing_since = NOW - timedelta(minutes=minutes)
+        return render_snapshot(Snapshot(cal, _mail([])), NOW, stale_minutes=3)
+
+    assert "Dentist" in render(3)
+    assert "Dentist" not in render(3.01)

@@ -135,3 +135,21 @@ def test_fetch_raises_not_connected(monkeypatch):
         fetch_calendar(NOW)
     with pytest.raises(NotConnected):
         fetch_inbox(15)
+
+
+def test_fetch_inbox_skips_message_without_received_time(fake_google):
+    _, responses = fake_google
+    responses["_gmail_api_label"] = {"messagesUnread": 2}
+    responses["_gmail_api_list_messages"] = {"messages": [{"id": "a"}, {"id": "b"}]}
+    ms = int(datetime(2026, 12, 15, 8, 31, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def meta(mid):
+        msg = _meta(mid, "Anna <a@example.com>", "Hi", ms)
+        if mid == "a":
+            del msg["internalDate"]
+        return msg
+
+    responses["_gmail_api_get_message_metadata"] = meta
+    data = fetch_inbox(15)
+    assert data.unread_total == 2 and len(data.newest) == 1
+    assert data.newest[0].received.year == 2026

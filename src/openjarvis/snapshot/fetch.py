@@ -75,8 +75,12 @@ def fetch_inbox(max_unread: int) -> InboxData:
                 h.get("name", "").lower(): h.get("value", "")
                 for h in msg.get("payload", {}).get("headers", [])
             }
+            try:
+                millis = int(msg["internalDate"])
+            except (KeyError, TypeError, ValueError):
+                continue  # no usable received time: skip rather than show 1970
             received = datetime.fromtimestamp(
-                int(msg.get("internalDate", 0)) / 1000, tz=timezone.utc
+                millis / 1000, tz=timezone.utc
             ).astimezone(zone)
             newest.append(
                 EmailHeader(

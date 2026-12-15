@@ -74,7 +74,7 @@ def _usable(state: SourceState, now: datetime, stale_minutes: float) -> bool:
     if state.status == "ok":
         return True
     if state.status == "failed" and state.failing_since is not None:
-        return now - state.failing_since < timedelta(minutes=stale_minutes)
+        return now - state.failing_since <= timedelta(minutes=stale_minutes)
     return False
 
 
@@ -84,6 +84,16 @@ def _stale_note(state: SourceState, now: datetime) -> List[str]:
     since = _hm(state.failing_since, now) if state.failing_since else "?"
     came = _hm(state.last_success, now) if state.last_success else "?"
     return [f"(from {came}; refresh failing since {since})"]
+
+
+def _when(event: dict) -> str:
+    """The spoken time, or the raw start, or "time unknown" (never blank)."""
+    spoken = _spoken_when(event)
+    if spoken:
+        return spoken
+    start = event.get("start") or {}
+    raw = start.get("dateTime") or start.get("date") if isinstance(start, dict) else ""
+    return clean_text(str(raw)) if raw else "time unknown"
 
 
 def _calendar_lines(state: SourceState, now: datetime, stale: float) -> List[str]:
@@ -99,7 +109,7 @@ def _calendar_lines(state: SourceState, now: datetime, stale: float) -> List[str
     lines += _stale_note(state, now)
     for event in data.events:
         title = clean_text(str(event.get("summary") or "(no title)"))
-        line = f"- {_spoken_when(event)}: {title}"
+        line = f"- {_when(event)}: {title}"
         if event.get("location"):
             line += f" ({clean_text(str(event['location']))})"
         lines.append(line)
@@ -114,15 +124,15 @@ def _inbox_lines(state: SourceState, now: datetime, stale: float) -> List[str]:
     if not _usable(state, now, stale):
         return ["Inbox: unavailable; use the Gmail tools."]
     data = state.data
-    if not data.newest:
-        head = "Unread inbox:"
-        body = ["No unread emails."]
+    if data.unread_total <= 0 and not data.newest:
+        head, body = "Unread inbox:", ["No unread emails."]
     else:
         shown = len(data.newest)
+        total = max(data.unread_total, shown)
         count = (
-            f"{data.unread_total} unread."
-            if shown >= data.unread_total
-            else f"{data.unread_total} unread, newest {shown} shown."
+            f"{total} unread."
+            if shown == 0 or shown >= total
+            else f"{total} unread, newest {shown} shown."
         )
         head = f"Unread inbox: {count}"
         body = [
