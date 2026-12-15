@@ -81,11 +81,20 @@ class SystemPromptBuilder:
         time_section = self.current_time_section(clock=clock)
         if time_section:
             parts.append(f"\n\n{time_section}" if self._frozen_prefix else time_section)
+        snapshot = self._snapshot_text()
+        if snapshot:
+            parts.append(f"\n\n{snapshot}")
         if self._session_context:
             parts.append(f"\n\n## Session Context\n\n{self._session_context}")
         if self._previous_state:
             parts.append(f"\n\n## Previous State\n\n{self._previous_state}")
         return "".join(parts)
+
+    @staticmethod
+    def _snapshot_text() -> str:
+        from openjarvis.snapshot.pin import pinned_snapshot
+
+        return pinned_snapshot()
 
     def current_time_section(self, *, clock: bool = True) -> str:
         """The user's time zone and local time, or "" when turned off.
@@ -116,6 +125,16 @@ class SystemPromptBuilder:
                     name="current_time",
                     content=time_section,
                     source="time_context",
+                    cache_segment="dynamic_suffix",
+                )
+            )
+        snapshot = self._snapshot_text()
+        if snapshot:
+            sections.append(
+                PromptSection(
+                    name="snapshot",
+                    content=snapshot,
+                    source="snapshot",
                     cache_segment="dynamic_suffix",
                 )
             )

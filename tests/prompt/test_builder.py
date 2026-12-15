@@ -222,3 +222,16 @@ def test_missing_files_handled(tmp_path: Path):
     )
     prompt = builder.build()
     assert "Jarvis" in prompt
+
+
+def test_snapshot_goes_after_time_section():
+    from openjarvis.prompt.builder import SystemPromptBuilder
+    from openjarvis.snapshot.pin import use_snapshot
+
+    b = SystemPromptBuilder(agent_template="T")
+    with use_snapshot("## Snapshot X"):
+        out = b.build(clock=False)
+        names = [s.name for s in b.sections()]
+    assert out.index("## Current Time") < out.index("## Snapshot X")
+    assert names.index("current_time") + 1 == names.index("snapshot")
+    assert "## Snapshot" not in b.build(clock=False)
