@@ -78,6 +78,8 @@ class SnapshotService:
 
     def start(self) -> None:
         with self._lock:
+            if self._stop.is_set() and self._thread is not None:
+                return  # stopped for good
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
@@ -87,7 +89,8 @@ class SnapshotService:
             self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
         self._wake.set()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -96,13 +99,14 @@ class SnapshotService:
     def _loop(self) -> None:
         interval = max(1.0, self._cfg.refresh_minutes * 60)
         while not self._stop.is_set():
+            # Clear first: a refresh_soon() after the swap keeps its wake.
+            self._wake.clear()
             with self._lock:
                 waiters, self._waiters = self._waiters, []
-            self._wake.clear()
             try:
                 self.refresh()
-            except Exception:  # noqa: BLE001 - keep the loop alive
-                logger.warning("snapshot refresh crashed", exc_info=False)
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                logger.warning("snapshot refresh crashed: %s", type(exc).__name__)
             for future in waiters:
                 if not future.done():
                     future.set_result(None)
@@ -113,13 +117,16 @@ class SnapshotService:
             waiters, self._waiters = self._waiters, []
         for future in waiters:
             if not future.done():
-                future.cancel()
+                future.set_result(None)
 
     # -- refreshing -------------------------------------------------------------
 
     def refresh_soon(self) -> Future:
         future: Future = Future()
         with self._lock:
+            if self._stop.is_set():
+                future.set_result(None)
+                return future
             self._waiters.append(future)
         self.start()
         self._wake.set()
@@ -207,11 +214,15 @@ def start_snapshot_service(config: JarvisConfig) -> Optional[SnapshotService]:
         return None
     with _service_lock:
         if _service is None:
+            from openjarvis.prompt.time_context import resolve_timezone
+
+            tz = config.system_prompt.timezone
             _service = SnapshotService(
                 config.snapshot,
                 fetch_calendar=lambda now: fetch.fetch_calendar(now),
                 fetch_inbox=lambda n: fetch.fetch_inbox(n),
-                timezone=config.system_prompt.timezone,
+                now=lambda: datetime.now(resolve_timezone(tz)[1]),
+                timezone=tz,
             )
             _service.start()
         return _service

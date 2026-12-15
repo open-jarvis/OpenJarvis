@@ -36,7 +36,8 @@ def test_refresh_success_sets_ok():
     assert snap.calendar.status == "ok" and snap.calendar.data == CAL
     assert snap.inbox.status == "ok" and snap.inbox.last_success == NOW
     assert snap.inbox.error == "" and snap.inbox.failing_since is None
-    assert "Calendar" in s.render(NOW) or s.render(NOW)
+    text = s.render(NOW)
+    assert text and "not connected" not in text.lower()
 
 
 def test_refresh_runs_sources_in_parallel():
@@ -209,8 +210,60 @@ def test_start_is_once_per_process_and_disabled_returns_none(monkeypatch):
     assert first is not None
     assert svc.start_snapshot_service(on) is first
     assert svc.get_snapshot_service() is first
+    first.refresh_soon().result(timeout=2)
+    first.stop()
 
 
 def test_request_refresh_without_service_is_noop():
     assert svc.get_snapshot_service() is None
     svc.request_refresh()
+
+
+def test_refresh_soon_during_loop_swap_is_not_lost():
+    s = make()
+    holder = {}
+
+    class RacyEvent(threading.Event):
+        calls = 0
+
+        def clear(self):
+            RacyEvent.calls += 1
+            if RacyEvent.calls == 2:  # a request lands as the loop starts a pass
+                holder["f"] = s.refresh_soon()
+            super().clear()
+
+    s._wake = RacyEvent()
+    s.start()
+    s.refresh_soon().result(timeout=2)
+    holder["f"].result(timeout=2)
+    s.stop()
+
+
+def test_no_restart_after_stop():
+    s = make()
+    s.start()
+    s.stop()
+    thread = s._thread
+    future = s.refresh_soon()
+    assert future.done() and future.result() is None
+    assert s._thread is thread and not thread.is_alive()
+    s.start()
+    assert not s._thread.is_alive()
+
+
+def test_start_snapshot_service_uses_configured_timezone(monkeypatch):
+    monkeypatch.setattr(svc.fetch, "fetch_calendar", lambda now: CAL)
+    monkeypatch.setattr(svc.fetch, "fetch_inbox", lambda n: INBOX)
+    seen = []
+    monkeypatch.setattr(
+        svc, "render_snapshot", lambda snap, now, stale_minutes: seen.append(now) or ""
+    )
+    cfg = JarvisConfig()
+    cfg.system_prompt.timezone = "Asia/Tokyo"
+    s = svc.start_snapshot_service(cfg)
+    s.refresh_soon().result(timeout=2)
+    s.render()
+    s.stop()
+    assert s._timezone == "Asia/Tokyo"
+    assert seen[0].tzinfo.key == "Asia/Tokyo"
+    assert s._now().tzinfo.key == "Asia/Tokyo"
