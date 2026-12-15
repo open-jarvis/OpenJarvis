@@ -7,6 +7,7 @@ import queue
 import re
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from typing import Any, Optional
 
 from rich.markup import escape
@@ -482,57 +483,121 @@ def speak(
     With a ``wake_word``, only speech starting with it interrupts; anything
     else is ignored and the reply resumes from the paused sentence.
     """
+    return speak_stream(
+        _split_for_speech(text),
+        console,
+        session,
+        interruptible=interruptible,
+        wake_word=wake_word,
+    )
+
+
+def speak_stream(
+    chunks: Iterable[str],
+    console: Any,
+    session: VoiceSession | None = None,
+    *,
+    interruptible: bool = False,
+    wake_word: Optional[str] = None,
+    idle: Optional[threading.Event] = None,
+    started_at: Optional[float] = None,
+) -> Optional[str]:
+    """Speak pieces of a reply as they arrive, e.g. while it is being written.
+
+    ``chunks`` may block until the next piece is written; each piece is
+    synthesized only once it has arrived, while the previous one plays. Works
+    like :func:`speak` otherwise: the first piece decides whether the backend
+    works, and an interruption returns what the user said.
+
+    An empty piece is a sync point: once everything before it has played, the
+    barge-in monitor is closed and ``idle`` is set, so whoever sent it may use
+    the speakers and the microphone until more text arrives. ``idle`` is also
+    set when speaking ends. The monitor is likewise closed whenever the
+    speaker runs out of text, and opened again for the next piece.
+
+    ``started_at`` (``time.monotonic()``) is when the turn began, for the
+    first-audio timing log; it defaults to now.
+    """
     from openjarvis.speech.voice_io import play_wav
 
+    started_at = time.monotonic() if started_at is None else started_at
     active_session = session or VoiceSession()
-
-    # Resolved before the loop: a bad config value must surface as a config
-    # error, not be swallowed by the per-backend fallback handler below.
+    pieces = iter(chunks)
     try:
-        active_session.get_voice_preferences()
-    except Exception as exc:
-        console.print(f"[red]Invalid speech config: {_terminal_safe_text(exc)}[/red]")
-        return None
-
-    chunks = _split_for_speech(text)
-    while (backend := active_session.get_tts_backend()) is not None:
+        # Resolved before the loop: a bad config value must surface as a
+        # config error, not be swallowed by the per-backend fallback below.
         try:
-            synth_kwargs = active_session.synth_kwargs_for(backend, console)
-            # Only the first chunk decides whether this backend works; once it
-            # is playing, falling back would restart the reply from the top.
-            started = time.monotonic()
-            first = active_session._synthesize(backend, chunks[0], synth_kwargs)
-            logger.info("TTS first chunk %.2fs", time.monotonic() - started)
+            active_session.get_voice_preferences()
         except Exception as exc:
             console.print(
-                f"[dim yellow]Voice backend "
-                f"{getattr(backend, 'backend_id', '?')!r} failed: "
-                f"{_terminal_safe_text(exc)}[/dim yellow]"
+                f"[red]Invalid speech config: {_terminal_safe_text(exc)}[/red]"
             )
-            active_session.discard_tts_backend()
-            continue
-        monitor = _start_barge_in(active_session) if interruptible else None
-        try:
+            return None
+
+        # Load the backend while the reply is still being written.
+        backend = active_session.get_tts_backend()
+        first_text = ""
+        if backend is not None:
+            first_text = _next_speech(pieces, idle) or ""
+            if not first_text:
+                return None  # nothing to say
+        while backend is not None:
+            try:
+                synth_kwargs = active_session.synth_kwargs_for(backend, console)
+                # Only the first chunk decides whether this backend works; once
+                # it is playing, falling back would restart the reply.
+                started = time.monotonic()
+                first = active_session._synthesize(backend, first_text, synth_kwargs)
+                logger.info("TTS first chunk %.2fs", time.monotonic() - started)
+            except Exception as exc:
+                console.print(
+                    f"[dim yellow]Voice backend "
+                    f"{getattr(backend, 'backend_id', '?')!r} failed: "
+                    f"{_terminal_safe_text(exc)}[/dim yellow]"
+                )
+                active_session.discard_tts_backend()
+                backend = active_session.get_tts_backend()
+                continue
+            logger.info(
+                "Speech first audio %.2fs after the turn started",
+                time.monotonic() - started_at,
+            )
             return _play_pipelined(
                 backend,
                 first,
-                chunks[1:],
+                pieces,
                 synth_kwargs,
                 console,
                 play_wav,
                 active_session,
-                monitor=monitor,
-                spoken_text=text,
+                first_text=first_text,
+                interruptible=interruptible,
                 wake_word=wake_word,
+                idle=idle,
             )
-        finally:
-            if monitor is not None:
-                monitor.close()
 
-    console.print(
-        "[dim yellow]No TTS backend available — install kokoro: "
-        "pip install kokoro[/dim yellow]"
-    )
+        console.print(
+            "[dim yellow]No TTS backend available — install kokoro: "
+            "pip install kokoro[/dim yellow]"
+        )
+        return None
+    finally:
+        if idle is not None:
+            idle.set()
+
+
+def _next_speech(
+    pieces: Iterator[str], idle: Optional[threading.Event]
+) -> Optional[str]:
+    """Next non-empty piece, honouring sync points; None at the end."""
+    for piece in pieces:
+        text = piece.strip()
+        if text:
+            if idle is not None:
+                idle.clear()
+            return text
+        if idle is not None:
+            idle.set()  # nothing is playing yet, so a sync point is reached
     return None
 
 
@@ -653,34 +718,57 @@ def _split_for_speech(text: str) -> list[str]:
     return chunks or [text]
 
 
+# Marks a sync point (an empty piece) in the synthesized-audio queue.
+_SYNC = object()
+
+
 def _play_pipelined(
     backend: Any,
     first: Any,
-    rest: list[str],
+    rest: Iterator[str],
     synth_kwargs: dict[str, Any],
     console: Any,
     play_wav: Any,
     session: VoiceSession,
     *,
-    monitor: Any = None,
-    spoken_text: str = "",
+    first_text: str = "",
+    interruptible: bool = False,
     wake_word: Optional[str] = None,
+    idle: Optional[threading.Event] = None,
 ) -> Optional[str]:
     """Play ``first`` while prefetching at most one subsequent chunk.
 
-    Cancellation prevents further synthesis. An already-running synchronous
-    backend call may finish, so joining it on interruption is time-bounded.
-    With a barge-in ``monitor``, returns what the user said when they spoke
-    over the reply; a false trigger replays the interrupted sentence.
+    ``rest`` may block while the reply is still being written; playback ends
+    once it is exhausted and everything synthesized has played. Cancellation
+    prevents further synthesis. An already-running synchronous backend call
+    may finish, so joining it on interruption is time-bounded. With
+    ``interruptible``, the barge-in monitor is open while a chunk plays (closed
+    while waiting for text) and what the user said over the reply is
+    returned; a false trigger replays the interrupted sentence.
     """
-    results: queue.Queue[Any] = queue.Queue(maxsize=1)
+    results: queue.Queue[Any] = queue.Queue()
     stop = threading.Event()
     finished = threading.Event()
     slots = threading.Semaphore(1)
+    # True while the producer waits for the next piece of text.
+    waiting_for_text = threading.Event()
 
     def synthesize_rest() -> None:
         try:
-            for chunk in rest:
+            while not stop.is_set():
+                waiting_for_text.set()
+                try:
+                    piece = next(rest)
+                except StopIteration:
+                    return
+                finally:
+                    waiting_for_text.clear()
+                if stop.is_set():
+                    return
+                text = piece.strip()
+                if not text:
+                    results.put(_SYNC)
+                    continue
                 while not stop.is_set():
                     if slots.acquire(timeout=0.05):
                         break
@@ -688,65 +776,83 @@ def _play_pipelined(
                     return
                 if stop.is_set():
                     return
-                try:
-                    result = session._synthesize(
-                        backend, chunk, synth_kwargs, cancel_event=stop
-                    )
-                except Exception as exc:
-                    if not stop.is_set():
-                        results.put(exc)
-                    return
+                result = session._synthesize(
+                    backend, text, synth_kwargs, cancel_event=stop
+                )
                 if stop.is_set():
                     return
                 # A slot is released only when the player consumes a result.
-                results.put(result)
+                results.put((text, result))
+        except Exception as exc:
+            if not stop.is_set():
+                results.put(exc)
         finally:
             finished.set()
 
     false_triggers = [0]
-    producer = None
-    if rest:
-        producer = threading.Thread(
-            target=synthesize_rest, name="voice-tts", daemon=True
-        )
-        producer.start()
+    monitor: Any = None
+    spoken: list[str] = []
+
+    def close_monitor() -> None:
+        nonlocal monitor
+        if monitor is not None:
+            monitor.close()
+            monitor = None
+
+    producer = threading.Thread(target=synthesize_rest, name="voice-tts", daemon=True)
+    producer.start()
 
     try:
-        result = first
-        for remaining in range(len(rest), -1, -1):
-            if isinstance(result, Exception):
+        item: Any = (first_text, first)
+        while True:
+            if item is _SYNC:
+                close_monitor()
+                if idle is not None:
+                    idle.set()
+            elif isinstance(item, Exception):
                 console.print(
                     f"[dim yellow]Voice playback stopped: "
-                    f"{_terminal_safe_text(result)}[/dim yellow]"
+                    f"{_terminal_safe_text(item)}[/dim yellow]"
                 )
-                return
-            if result.audio:
-                if monitor is None:
-                    play_wav(result.audio, sample_rate=result.sample_rate)
-                else:
-                    heard = _play_interruptible(
-                        result,
-                        monitor,
-                        console,
-                        session,
-                        spoken_text,
-                        false_triggers,
-                        wake_word=wake_word,
-                    )
-                    if heard is not None:
-                        return heard
-            if remaining:
-                while True:
-                    try:
-                        result = results.get(timeout=0.05)
-                    except queue.Empty:
-                        if finished.is_set() and results.empty():
-                            raise RuntimeError(
-                                "Speech synthesis ended before the next audio chunk"
-                            ) from None
+                return None
+            else:
+                text, result = item
+                spoken.append(text)
+                if idle is not None:
+                    idle.clear()
+                if result.audio:
+                    if (
+                        interruptible
+                        and monitor is None
+                        and false_triggers[0] < _MAX_FALSE_BARGE_INS
+                    ):
+                        monitor = _start_barge_in(session)
+                    if monitor is None:
+                        play_wav(result.audio, sample_rate=result.sample_rate)
                     else:
+                        heard = _play_interruptible(
+                            result,
+                            monitor,
+                            console,
+                            session,
+                            " ".join(spoken),
+                            false_triggers,
+                            wake_word=wake_word,
+                        )
+                        if heard is not None:
+                            return heard
+            while True:
+                try:
+                    item = results.get(timeout=0.05)
+                except queue.Empty:
+                    if finished.is_set() and results.empty():
+                        return None
+                    if waiting_for_text.is_set():
+                        close_monitor()  # no mic while the reply is unwritten
+                else:
+                    if item is not _SYNC and not isinstance(item, Exception):
                         slots.release()
-                        break
+                    break
     except Exception as exc:
         console.print(
             "[dim yellow]Voice playback failed: "
@@ -755,7 +861,9 @@ def _play_pipelined(
     finally:
         stop.set()
         slots.release()
-        if producer is not None:
+        close_monitor()
+        # A producer blocked on unwritten text holds no synthesis to wait for.
+        if not waiting_for_text.is_set():
             producer.join(timeout=0.25)
     return None
 
@@ -831,4 +939,5 @@ __all__ = [
     "read_voice_input",
     "record_voice",
     "speak",
+    "speak_stream",
 ]
