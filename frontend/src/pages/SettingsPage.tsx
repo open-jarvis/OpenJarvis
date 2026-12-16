@@ -652,6 +652,7 @@ export function SettingsPage() {
                 <CloudProviderStatus label="Google" keyName="GEMINI_API_KEY" />
                 <CloudProviderStatus label="OpenRouter" keyName="OPENROUTER_API_KEY" />
                 <CloudProviderStatus label="Atlas Cloud" keyName="ATLASCLOUD_API_KEY" />
+                <CloudProviderStatus label="Fluence" keyName="FLUENCE_API_KEY" />
               </div>
             </SettingRow>
           </Section>
@@ -672,6 +673,9 @@ export function SettingsPage() {
             </SettingRow>
             <SettingRow label="Atlas Cloud" description="Models routed through Atlas Cloud">
               <ApiKeyInput keyName="ATLASCLOUD_API_KEY" placeholder="Atlas Cloud API key" />
+            </SettingRow>
+            <SettingRow label="Fluence" description="Models served through Fluence">
+              <ApiKeyInput keyName="FLUENCE_API_KEY" placeholder="Fluence API key" />
             </SettingRow>
           </Section>
 
