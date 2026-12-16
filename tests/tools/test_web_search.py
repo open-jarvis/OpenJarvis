@@ -1695,6 +1695,85 @@ class TestFallbackVisibility:
         assert result.metadata["engine"] == "duckduckgo"
         assert "degraded" not in result.metadata
 
+    @staticmethod
+    def _mock_ddgs(monkeypatch, *outcomes):
+        """Make successive ``DDGS().text`` calls return or raise ``outcomes``."""
+        client = MagicMock()
+        client.text.side_effect = outcomes
+        module = MagicMock()
+        module.DDGS.return_value = client
+        monkeypatch.setitem(sys.modules, "ddgs", module)
+        return client
+
+    def test_ddgs_result_without_a_usable_link_keeps_its_text(self, monkeypatch):
+        """Brave returns relative redirects; those must not be cited as sources."""
+        self._mock_ddgs(
+            monkeypatch,
+            [
+                {"title": "Hidden", "href": "/go/v1/abc", "body": "hidden body"},
+                {"title": "Open", "href": "https://example.com/a", "body": "b"},
+            ],
+        )
+
+        result = WebSearchTool(engine="duckduckgo").execute(query="q")
+
+        assert "/go/v1/" not in result.content
+        assert "### Hidden\nSource: unavailable\nSummary: hidden body" in result.content
+        assert "Source: https://example.com/a" in result.content
+
+    def test_ddgs_does_not_retry_when_the_first_attempt_answers(self, monkeypatch):
+        """A search that works must not be sent twice."""
+        hit = {"title": "Hit", "href": "https://example.com", "body": "b"}
+        client = self._mock_ddgs(monkeypatch, [hit])
+
+        result = WebSearchTool(engine="duckduckgo").execute(query="q")
+
+        assert "Hit" in result.content
+        client.text.assert_called_once_with("q", max_results=5)
+
+    @pytest.mark.parametrize(
+        "first",
+        [Exception("No results found."), Exception("rate limited"), []],
+        ids=["raises-empty", "raises-error", "returns-empty"],
+    )
+    def test_ddgs_retries_an_empty_or_failed_attempt(self, monkeypatch, first):
+        hit = {"title": "Hit", "href": "https://example.com", "body": "b"}
+        client = self._mock_ddgs(monkeypatch, first, [hit])
+
+        result = WebSearchTool(engine="duckduckgo").execute(query="q")
+
+        assert result.success is True
+        assert "Hit" in result.content
+        assert client.text.call_count == 2
+
+    @pytest.mark.parametrize(
+        "outcomes",
+        [
+            (Exception("No results found."), Exception("No results found.")),
+            (Exception("No results found."), Exception("timed out")),
+            (Exception("timed out"), Exception("No results found.")),
+        ],
+        ids=["both-empty", "empty-then-error", "error-then-empty"],
+    )
+    def test_ddgs_empty_result_is_not_a_search_error(self, monkeypatch, outcomes):
+        """ddgs raises on zero hits; that is an answer, not a failure."""
+        self._mock_ddgs(monkeypatch, *outcomes)
+
+        result = WebSearchTool(engine="duckduckgo").execute(query="q")
+
+        assert result.success is True
+        assert result.content == "No results found."
+
+    def test_ddgs_reports_an_error_when_every_attempt_fails(self, monkeypatch):
+        self._mock_ddgs(
+            monkeypatch, Exception("first failure"), Exception("second failure")
+        )
+
+        result = WebSearchTool(engine="duckduckgo").execute(query="q")
+
+        assert result.success is False
+        assert result.content == "Search error: second failure"
+
     def test_missing_ddgs_reports_only_ddgs(self, monkeypatch):
         """The old message named tavily-python even when Tavily was not in
         play; the remaining hard requirement is ddgs."""
