@@ -1076,6 +1076,97 @@ BUILTIN_MODELS: List[ModelSpec] = [
         },
     ),
     # -----------------------------------------------------------------------
+    # Cloud models - Fluence (OpenAI-compatible inference API)
+    #
+    # IDs carry the "fluence/" routing prefix. Context lengths and prices come
+    # from GET https://api.fluence.cloud/v1/models (2026-12-16); prices are
+    # rounded up and float with supply.
+    # -----------------------------------------------------------------------
+    ModelSpec(
+        model_id="fluence/openai/gpt-oss-120b",
+        name="gpt-oss 120B (Fluence)",
+        parameter_count_b=117.0,
+        context_length=131_072,
+        supported_engines=("cloud",),
+        provider="fluence",
+        requires_api_key=True,
+        metadata={
+            "pricing_input": 0.042,
+            "pricing_output": 0.19,
+            "url": "https://inference.fluence.cloud/models",
+        },
+    ),
+    ModelSpec(
+        model_id="fluence/openai/gpt-oss-20b",
+        name="gpt-oss 20B (Fluence)",
+        parameter_count_b=21.0,
+        context_length=131_072,
+        supported_engines=("cloud",),
+        provider="fluence",
+        requires_api_key=True,
+        metadata={
+            "pricing_input": 0.022,
+            "pricing_output": 0.082,
+            "url": "https://inference.fluence.cloud/models",
+        },
+    ),
+    ModelSpec(
+        model_id="fluence/deepseek/deepseek-v4-flash",
+        name="DeepSeek V4 Flash (Fluence)",
+        parameter_count_b=0.0,
+        context_length=1_048_576,
+        supported_engines=("cloud",),
+        provider="fluence",
+        requires_api_key=True,
+        metadata={
+            "pricing_input": 0.043,
+            "pricing_output": 0.086,
+            "url": "https://inference.fluence.cloud/models",
+        },
+    ),
+    ModelSpec(
+        model_id="fluence/deepseek/deepseek-v4-pro",
+        name="DeepSeek V4 Pro (Fluence)",
+        parameter_count_b=0.0,
+        context_length=1_048_576,
+        supported_engines=("cloud",),
+        provider="fluence",
+        requires_api_key=True,
+        metadata={
+            "pricing_input": 0.39,
+            "pricing_output": 0.77,
+            "url": "https://inference.fluence.cloud/models",
+        },
+    ),
+    ModelSpec(
+        model_id="fluence/qwen/qwen3.8-27b",
+        name="Qwen3.8 27B (Fluence)",
+        parameter_count_b=27.0,
+        context_length=1_024_000,
+        supported_engines=("cloud",),
+        provider="fluence",
+        requires_api_key=True,
+        metadata={
+            "pricing_input": 0.23,
+            "pricing_output": 0.42,
+            "url": "https://inference.fluence.cloud/models",
+        },
+    ),
+    ModelSpec(
+        model_id="fluence/minimax/minimax-m3.1-flash",
+        name="MiniMax M3.1 Flash (Fluence)",
+        parameter_count_b=0.0,
+        context_length=1_048_576,
+        supported_engines=("cloud",),
+        provider="fluence",
+        requires_api_key=True,
+        metadata={
+            "pricing_input": 0.042,
+            "pricing_output": 0.17,
+            "url": "https://inference.fluence.cloud/models",
+        },
+    ),
+    # -----------------------------------------------------------------------
     # Cloud models — Google
     # -----------------------------------------------------------------------
     ModelSpec(
