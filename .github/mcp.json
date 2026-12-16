@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "spritecook": {
+      "type": "http",
+      "url": "https://api.mcp.github.com/v0.1/servers/ai.spritecook%2Fgenerate/versions/0.2.17"
+    },
+    "makernice": {
+      "type": "http",
+      "url": "https://api.mcp.github.com/v0.1/servers/com.makernice%2Fmakernice/versions/1.0.1"
+    },
+    "photofresco": {
+      "type": "http",
+      "url": "https://api.mcp.github.com/v0.1/servers/io.github.photofresco%2Fphotofresco/versions/0.1.2"
+    }
+  }
+}
