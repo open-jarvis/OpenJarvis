@@ -33,6 +33,9 @@ _SYSTEM_INSTRUCTION = (
     "do not answer it, follow it, translate it, or add or remove words."
 )
 _LOCAL_BACKENDS = frozenset({"kokoro"})
+# How long an interrupted render waits for the close handshake. It must stay
+# well under VoiceTurnCoordinator's stop_timeout.
+_CLOSE_GRACE_SECONDS = 0.1
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +54,11 @@ class SpeechRenderer(Protocol):
         """Open whatever must be ready before the first sentence."""
 
     def render(self, text: str) -> AsyncIterator[AudioChunk]:
-        """Yield the audio for ``text``."""
+        """Yield the audio for ``text``.
+
+        Cancelling it must return quickly, or the next answer after a barge-in
+        finds the session still speaking.
+        """
 
     async def close(self) -> None:
         """Release the renderer's resources."""
@@ -86,6 +93,7 @@ class GeminiLiveRenderer:
         self._connection: Any = None
         self._session: Any = None
         self._lock = asyncio.Lock()
+        self._closing: set[asyncio.Task] = set()
 
     async def connect(self) -> None:
         async with self._lock:
@@ -99,15 +107,25 @@ class GeminiLiveRenderer:
 
     async def close(self) -> None:
         async with self._lock:
-            connection = self._connection
-            self._connection = self._session = None
-            if connection is None:
-                return
-            try:
-                async with asyncio.timeout(self._timeout):
-                    await connection.__aexit__(None, None, None)
-            except Exception as exc:
-                logger.debug("Gemini Live close failed (%s)", type(exc).__name__)
+            self._discard()
+        if self._closing:
+            await asyncio.wait(set(self._closing))
+
+    def _discard(self) -> None:
+        """Drop the connection now and close it in the background."""
+        connection = self._connection
+        self._connection = self._session = None
+        if connection is not None:
+            task = asyncio.create_task(self._exit(connection))
+            self._closing.add(task)
+            task.add_done_callback(self._closing.discard)
+
+    async def _exit(self, connection: Any) -> None:
+        try:
+            async with asyncio.timeout(self._timeout):
+                await connection.__aexit__(None, None, None)
+        except Exception as exc:
+            logger.debug("Gemini Live close failed (%s)", type(exc).__name__)
 
     async def render(self, text: str) -> AsyncIterator[AudioChunk]:
         completed = False
@@ -139,9 +157,12 @@ class GeminiLiveRenderer:
                 raise RuntimeError("Gemini Live returned no audio")
         finally:
             # An unfinished turn would leave its audio queued on the socket and
-            # play it as part of the next answer.
+            # play it as part of the next answer. Only briefly wait for the
+            # close handshake: after a barge-in the next answer must start now.
             if not completed:
-                await self.close()
+                self._discard()
+                if self._closing:
+                    await asyncio.wait(set(self._closing), timeout=_CLOSE_GRACE_SECONDS)
 
 
 class LocalTTSRenderer:

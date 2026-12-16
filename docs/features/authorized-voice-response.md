@@ -114,7 +114,8 @@ await session.close()
 - After the first audio byte, a failure emits `AUDIO_UNAVAILABLE` once and the
   rest of the answer stays text only. The next answer tries Gemini again.
 - Closing or cancelling `speak()` mid-sentence drops the connection, so queued
-  audio cannot leak into the next answer.
+  audio cannot leak into the next answer. A slow close handshake finishes in the
+  background.
 
 Known limits:
 
@@ -124,6 +125,51 @@ Known limits:
 - The end of a sentence is Gemini's `turn_complete`. Live models that report it
   while still generating (extended thinking) are not supported.
 - Text for the next sentence is delivered after the previous sentence's audio.
+
+## Barge-in and action outcomes
+
+`openjarvis.speech.barge_in` covers issue
+[#668](https://github.com/open-jarvis/OpenJarvis/issues/668). Keep one
+`VoiceTurnCoordinator` per Voice Session and begin an epoch for every user turn:
+
+```python
+epoch = await coordinator.begin()  # on new user speech
+request = VoiceTurnRequest(turn_id, epoch)  # carry the epoch in the payload
+async for event in coordinator.guard(epoch, preparer.prepare(request)):
+    ...
+async for item in coordinator.guard(epoch, session.speak(streamer.stream(ready))):
+    ...
+epoch.run_if_current(save_answer)  # raises StaleVoiceTurnError after barge-in
+```
+
+- `begin()` invalidates the previous epoch at once, cancels the pending read and
+  closes that turn's pipeline, which stops the renderer. It works also while the
+  transport is still playing the last chunk it received; discarding audio that is
+  already buffered for playback is the transport's job.
+- Work that ignores cancellation keeps running, but its events are dropped and
+  `epoch.run_if_current` refuses to let it persist or start anything. `begin()`
+  waits for it at most `stop_timeout` seconds.
+- A renderer failure after the first audio byte is handled by
+  `VoiceRenderSession`: no voice switch or replay, text stays visible and
+  `AUDIO_UNAVAILABLE` is the recoverable status.
+- Start user-approved actions with `start_approved_action(epoch, store,
+  action_id, call)`. The `ApprovalStore` row moves from `approved` to `started`
+  before the provider is called, then to `executed` or `failed` when the provider
+  confirms. Cancelling the turn does not cancel the call. If the call raises or
+  the process stops, the row stays `started`.
+- Later turns speak `action_outcome_message(action.status)`, a fixed sentence
+  per stored status. No sentence says that an interruption cancelled anything.
+- A `started`, `executed` or `failed` action cannot be approved or denied again
+  (the approval routes answer 409). `ExecutePendingActionsTool` claims each
+  action before running it, so it never runs one a voice turn has started. A
+  failed run there returns to `approved` for a retry, as before, even if the
+  provider may have acted; its message is "not confirmed as done".
+
+Known limits:
+
+- The epoch guard protects only what goes through it. An authority adapter that
+  acts without `run_if_current` is not stopped.
+- A cancelled DeepSeek or Kokoro call leaves its worker thread to finish.
 
 ## Current integration boundary
 
@@ -135,8 +181,8 @@ desktop TTS starts after the response finishes.
 
 For that reason this change supplies the reusable domain and service boundary
 without claiming Gemini Live, browser VAD, barge-in, or durable approval
-integration. Those transports can adopt the contract without changing its
-authority invariants; their lifecycle work remains tracked by #668.
+integration. Barge-in and durable outcomes are covered above at the service
+level; a transport can adopt them without changing the authority invariants.
 
 ## Integration requirements
 
