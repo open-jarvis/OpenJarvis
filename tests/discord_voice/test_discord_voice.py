@@ -486,6 +486,7 @@ def test_converse_takes_only_answers_begun_after_the_question(monkeypatch):
     async def run():
         call.awaiting_confirmation = True
         call.confirm_asked_at = 100.0
+        call.reply_speaking = True  # the reply waits at its sync point
         call.speech_started_at = 50.0
         call.hear(b"wav")  # began before the question: dropped
         call.speech_started_at = 150.0
@@ -674,6 +675,65 @@ def test_cut_answer_opens_no_follow_up(speaking_bridge, monkeypatch):
     assert speaker.played == ["It is sunny today in Athens."]
     now = mod.time.monotonic()
     assert call.conversation.decide("and tomorrow?", now).kind == IGNORE
+
+
+def _converse_while_thinking(speaking_bridge, monkeypatch, second):
+    """Ask, then say ``second`` while the agent is still working on it."""
+    import threading
+
+    b, call, speaker = speaking_bridge
+    b.dv.idle_minutes, b.dv.max_call_minutes = 3, 30
+    heard = iter(["Jarvis, what's the weather", second])
+    monkeypatch.setattr(b, "_transcribe", lambda wav: next(heard), raising=False)
+    release = threading.Event()
+
+    def run_agent(call, command):
+        assert release.wait(5)
+        return "It is sunny today in Athens."
+
+    monkeypatch.setattr(b, "_run_agent", run_agent, raising=False)
+    speaker.on_play = lambda text: (
+        release.set() if text != "It is sunny today in Athens." else None
+    )
+    answer = b._answer
+
+    async def run():
+        answered = asyncio.Event()
+
+        async def answer_and_note(*args, **kwargs):
+            try:
+                await answer(*args, **kwargs)
+            finally:
+                answered.set()
+
+        monkeypatch.setattr(b, "_answer", answer_and_note, raising=False)
+        call.hear(b"wav")
+        call.hear(b"wav")
+        task = asyncio.create_task(b._converse(call))
+        await asyncio.wait_for(answered.wait(), 5)
+        follow_up = call.conversation.decide("and tomorrow?", mod.time.monotonic())
+        call.ended.set()
+        await asyncio.wait_for(task, 5)
+        return follow_up.kind
+
+    return asyncio.run(run()), speaker.played
+
+
+def test_busy_command_before_the_answer_keeps_the_answer(speaking_bridge, monkeypatch):
+    """ "One moment" while the agent thinks is no barge-in on the answer."""
+    follow_up, played = _converse_while_thinking(
+        speaking_bridge, monkeypatch, "Jarvis, what time is it"
+    )
+    assert played == [
+        "One moment, I'm still on the last request.",
+        "It is sunny today in Athens.",
+    ]
+    assert follow_up == COMMAND
+
+
+def test_wake_word_before_the_answer_keeps_the_answer(speaking_bridge, monkeypatch):
+    _, played = _converse_while_thinking(speaking_bridge, monkeypatch, "Jarvis")
+    assert played == ["Yes?", "It is sunny today in Athens."]
 
 
 def test_answer_history_gets_the_final_content(speaking_bridge, monkeypatch):

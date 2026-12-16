@@ -223,9 +223,11 @@ class _Call:
     confirm_asked_at: float = 0.0
     busy: bool = False
     cut: bool = False
-    # Counts barge-ins: a streamed reply stops for good once this changes,
-    # even though the next ``_say`` resets ``cut``.
+    # Counts barge-ins on a streamed reply: it stops for good once this
+    # changes, even though the next ``_say`` resets ``cut``.
     cuts: int = 0
+    # A streamed reply has started playing and has not finished.
+    reply_speaking: bool = False
     # The answer being spoken while the agent writes it.
     reply: Optional[_StreamedReply] = None
     paused_for_user: bool = False
@@ -263,10 +265,12 @@ class _Call:
         self.paused_for_user = False
 
     def stop_speaking(self, *, reply: bool = True) -> None:
-        """Stop the audio now. ``reply=False`` stops only what is playing (an
-        approval question), not the rest of a streamed reply."""
+        """Stop the audio now, and the rest of a streamed reply that has
+        started speaking. ``reply=False`` stops only what is playing (an
+        approval question). A reply not yet started is no barge-in: it is
+        still spoken after, say, "Yes?" or "One moment"."""
         self.cut = True
-        if reply:
+        if reply and self.reply_speaking:
             self.cuts += 1
         self.paused_for_user = False
         if self.vc is not None and (self.vc.is_playing() or self.vc.is_paused()):
@@ -650,7 +654,8 @@ class DiscordVoiceBridge:
         A :class:`threading.Event` in the queue is a sync point: it is set
         once everything before it has played. Stops for good on a barge-in
         (``call.cuts`` changes) or when the call ends; what is left is
-        dropped. Returns when (monotonic) the first audio started.
+        dropped. A barge-in counts only once the reply has started playing.
+        Returns when (monotonic) the first audio started.
         """
         cuts = call.cuts
         first_audio: Optional[float] = None
@@ -688,11 +693,13 @@ class DiscordVoiceBridge:
                         break
                     if first_audio is None:
                         first_audio = time.monotonic()
+                        call.reply_speaking = True
                     progress()
                     await self._play(call, pcm)
                     progress()
         finally:
             ahead.cancel()
+            call.reply_speaking = False
         return first_audio
 
     async def _play(self, call: _Call, pcm: bytes) -> None:
