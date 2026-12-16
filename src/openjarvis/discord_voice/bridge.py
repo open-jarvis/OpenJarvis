@@ -14,12 +14,13 @@ import asyncio
 import io
 import logging
 import queue
+import threading
 import time
 from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional
 
 from openjarvis.cli._voice_chat import (
     VoiceSession,
@@ -46,6 +47,11 @@ from openjarvis.discord_voice.conversation import (
     voice_query,
 )
 from openjarvis.discord_voice.segmenter import UtteranceSegmenter
+from openjarvis.engine.streaming import (
+    ReplyStream,
+    SentenceChunker,
+    stream_reply_to,
+)
 from openjarvis.snapshot.pin import ConversationPin, conversation_turn
 from openjarvis.snapshot.service import get_snapshot_service, start_snapshot_service
 
@@ -55,6 +61,11 @@ logger = logging.getLogger(__name__)
 # one-minute poll rings at most a minute later and halves the Google calls.
 _CALENDAR_POLL_SECONDS = 60
 _CONFIRM_ANSWER_SECONDS = 30
+# An approval waits for the reply spoken so far; it gives up (and denies) only
+# when the speaker made no progress for this long.
+_CONFIRM_STALL_SECONDS = 30
+_WAIT_POLL_SECONDS = 0.1
+_clock = time.monotonic  # patched in tests
 _SEGMENT_POLL_SECONDS = 0.05  # end-of-speech check; adds half of this on average
 
 
@@ -97,6 +108,94 @@ class CallEngine:
         return self._inner.stream_full(messages, **self._merge(kwargs))
 
 
+class _StreamedReply:
+    """One call answer on its way from the agent thread to the speaker.
+
+    The agent thread feeds :attr:`stream`; sentence pieces reach
+    :attr:`pieces` on the event loop, where ``_say_stream`` speaks them.
+    ``None`` ends the reply; a :class:`threading.Event` in the queue is a
+    sync point the speaker sets once everything queued before it has played.
+    """
+
+    def __init__(
+        self, loop: asyncio.AbstractEventLoop, pieces: "asyncio.Queue[Any]"
+    ) -> None:
+        self._loop = loop
+        self.pieces = pieces
+        self._chunker = SentenceChunker(self._put)
+        self.stream = ReplyStream(self._chunker.feed)
+        self._lock = threading.Lock()
+        self._sync_points: set[threading.Event] = set()
+        self._speaker_done = False
+        self._stalled = False
+        self._last_progress = _clock()
+
+    def _put(self, item: Any) -> None:
+        # Runs under ReplyStream's lock on the agent thread: must not block.
+        try:
+            self._loop.call_soon_threadsafe(self.pieces.put_nowait, item)
+        except RuntimeError:  # the loop closed: the bot is shutting down
+            pass
+
+    def finish(self, content: Optional[str]) -> None:
+        """Agent thread: the agent is done; queue what was not streamed, then
+        the end. ``content`` is None when the agent failed."""
+        try:
+            if content is not None:
+                self._chunker.flush()
+                rest = speakable(self.stream.remainder(content))
+                if rest:
+                    for part in _split_for_speech(rest):
+                        self._put(part)
+                elif not speakable(self.stream.text):
+                    self._put("Done.")
+        finally:
+            self._put(None)
+
+    def mark_progress(self) -> None:
+        """Event loop: a piece started or finished playing."""
+        self._last_progress = _clock()
+
+    def speaker_done(self) -> None:
+        """Event loop: the speaker stopped; nothing more of this reply plays,
+        so sync points it will never reach are released."""
+        with self._lock:
+            self._speaker_done = True
+            points, self._sync_points = self._sync_points, set()
+        for point in points:
+            point.set()
+
+    def wait_until_spoken(self) -> bool:
+        """Agent thread: let everything said so far play before a question.
+
+        Called from the approval callback, so no more text is written
+        meanwhile. A sync point is queued after the text so far (a half
+        sentence is flushed first) and the speaker sets it once that text has
+        played. Long speech is waited out while pieces keep playing. Returns
+        False when the speaker made no progress for ``_CONFIRM_STALL_SECONDS``;
+        the reply then counts as stuck for the rest of the turn.
+        """
+        self._chunker.flush()
+        point = threading.Event()
+        with self._lock:
+            if self._speaker_done:
+                return True
+            if self._stalled:
+                return False
+            self._sync_points.add(point)
+            self._last_progress = _clock()
+            self._put(point)
+        while not point.wait(_WAIT_POLL_SECONDS):
+            if _clock() - self._last_progress > _CONFIRM_STALL_SECONDS:
+                with self._lock:
+                    if point.is_set():
+                        return True
+                    self._stalled = True
+                    self._sync_points.discard(point)
+                return False
+        return True
+
+
 def _snowflake(value: str, name: str) -> int:
     try:
         return int(str(value).strip())
@@ -111,14 +210,24 @@ class _Call:
     conversation: CallConversation
     segmenter: UtteranceSegmenter
     vc: Any = None
-    utterances: "asyncio.Queue[bytes]" = field(default_factory=asyncio.Queue)
+    # (wav, monotonic time the speech began)
+    utterances: "asyncio.Queue[tuple[bytes, float]]" = field(
+        default_factory=asyncio.Queue
+    )
     user_joined: asyncio.Event = field(default_factory=asyncio.Event)
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     speak_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     confirm_answers: "queue.Queue[str]" = field(default_factory=queue.Queue)
     awaiting_confirmation: bool = False
+    # When the current approval question started (monotonic).
+    confirm_asked_at: float = 0.0
     busy: bool = False
     cut: bool = False
+    # Counts barge-ins: a streamed reply stops for good once this changes,
+    # even though the next ``_say`` resets ``cut``.
+    cuts: int = 0
+    # The answer being spoken while the agent writes it.
+    reply: Optional[_StreamedReply] = None
     paused_for_user: bool = False
     heard_audio: bool = False
     speech_started_at: float = 0.0
@@ -133,6 +242,15 @@ class _Call:
         self.speech_started_at = time.monotonic()
         self.pause_for_user()
 
+    def hear(self, wav: bytes) -> None:
+        """Queue a finished utterance with the time it began.
+
+        The segmenter announces an utterance's start before it ends, and the
+        next one cannot start before that, so ``speech_started_at`` is this
+        utterance's start.
+        """
+        self.utterances.put_nowait((wav, self.speech_started_at))
+
     def pause_for_user(self) -> None:
         """The user started talking over Jarvis: hold the reply."""
         if self.vc is not None and self.vc.is_playing():
@@ -144,8 +262,12 @@ class _Call:
             self.vc.resume()
         self.paused_for_user = False
 
-    def stop_speaking(self) -> None:
+    def stop_speaking(self, *, reply: bool = True) -> None:
+        """Stop the audio now. ``reply=False`` stops only what is playing (an
+        approval question), not the rest of a streamed reply."""
         self.cut = True
+        if reply:
+            self.cuts += 1
         self.paused_for_user = False
         if self.vc is not None and (self.vc.is_playing() or self.vc.is_paused()):
             self.vc.stop()
@@ -331,10 +453,12 @@ class DiscordVoiceBridge:
                     logger.exception("Could not restart voice receive")
             wav = call.segmenter.poll(time.monotonic())
             if wav:
-                call.utterances.put_nowait(wav)
+                call.hear(wav)
             await asyncio.sleep(_SEGMENT_POLL_SECONDS)
 
-    async def _next_utterance(self, call: _Call, timeout: float) -> Optional[bytes]:
+    async def _next_utterance(
+        self, call: _Call, timeout: float
+    ) -> Optional[tuple[bytes, float]]:
         getter = asyncio.ensure_future(call.utterances.get())
         ender = asyncio.ensure_future(call.ended.wait())
         done, pending = await asyncio.wait(
@@ -353,26 +477,32 @@ class DiscordVoiceBridge:
             if remaining <= 0:
                 await self._say(call, "We've reached the call time limit. Goodbye.")
                 return
-            wav = await self._next_utterance(call, min(idle_seconds, remaining))
+            utterance = await self._next_utterance(call, min(idle_seconds, remaining))
             if call.ended.is_set():
                 return
-            if wav is None:
+            if utterance is None:
                 if call.busy or call.awaiting_confirmation:
                     continue
                 await self._say(
                     call, "I'll hang up now. Join the channel again if you need me."
                 )
                 return
+            wav, began = utterance
             speech_ended = time.monotonic()
             heard = await asyncio.to_thread(self._transcribe, wav)
             logger.info("Heard (STT %.2fs): %r", time.monotonic() - speech_ended, heard)
             if call.awaiting_confirmation:
-                call.stop_speaking()
+                if began < call.confirm_asked_at:
+                    # Begun before the question (e.g. over the reply): no answer.
+                    logger.info("Ignored: began before the confirmation question")
+                    call.resume()
+                    continue
+                call.stop_speaking(reply=False)
                 call.confirm_answers.put(heard)
                 continue
             # Judge the follow-up window by when the user began talking, so a
             # long sentence or slow transcription does not push it past the end.
-            started_at = call.speech_started_at or time.monotonic()
+            started_at = began or time.monotonic()
             decision = call.conversation.decide(heard, started_at)
             if decision.kind == IGNORE:
                 if heard:
@@ -400,27 +530,51 @@ class DiscordVoiceBridge:
     async def _answer(
         self, call: _Call, command: str, *, speech_ended: Optional[float] = None
     ) -> None:
+        """Run the agent and speak its answer while it is still being written."""
+        reply = _StreamedReply(asyncio.get_running_loop(), asyncio.Queue())
+        call.reply = reply
+        cuts = call.cuts
+        speaker = asyncio.create_task(self._speak_reply(call, reply))
         try:
             agent_started = time.monotonic()
-            reply = await asyncio.to_thread(self._run_agent, call, command)
+            try:
+                await asyncio.to_thread(self._run_streamed, call, command, reply)
+            except Exception:
+                logger.exception("Agent turn failed")
+                # The worker queued the end already; this covers a worker
+                # that never ran. What was queued before still plays.
+                reply.pieces.put_nowait(None)
+                await speaker
+                if not call.ended.is_set():
+                    await self._say(call, "Sorry, something went wrong with that.")
+                return
             agent_done = time.monotonic()
+            first_audio = await speaker
             if not call.ended.is_set():
-                first_audio = await self._say(call, speakable(reply) or "Done.")
                 logger.info(
-                    "Turn timing: agent %.2fs, TTS to first audio %s, "
+                    "Turn timing: agent %.2fs, agent start to first audio %s, "
                     "speech end to first audio %s",
                     agent_done - agent_started,
-                    _secs(first_audio, agent_done),
+                    _secs(first_audio, agent_started),
                     _secs(first_audio, speech_ended),
                 )
-                if not call.cut:
+                if call.cuts == cuts:
                     call.conversation.open_follow_up(time.monotonic())
-        except Exception:
-            logger.exception("Agent turn failed")
-            if not call.ended.is_set():
-                await self._say(call, "Sorry, something went wrong with that.")
         finally:
+            if call.reply is reply:
+                call.reply = None
             call.busy = False
+
+    async def _speak_reply(self, call: _Call, reply: _StreamedReply) -> Optional[float]:
+        try:
+            return await self._say_stream(
+                call, reply.pieces, on_progress=reply.mark_progress
+            )
+        except Exception:
+            logger.exception("Speaking the answer failed")
+            return None
+        finally:
+            reply.speaker_done()
 
     # -- speech ----------------------------------------------------------------
 
@@ -480,6 +634,65 @@ class DiscordVoiceBridge:
                     if first_audio is None:
                         first_audio = time.monotonic()
                     await self._play(call, pcm)
+        return first_audio
+
+    async def _say_stream(
+        self,
+        call: _Call,
+        pieces: "asyncio.Queue[Any]",
+        *,
+        on_progress: Optional[Callable[[], None]] = None,
+    ) -> Optional[float]:
+        """Speak text pieces as they arrive, until ``None``.
+
+        Synthesizes one piece ahead while the current one plays, and takes
+        ``speak_lock`` per piece so a question can be asked between pieces.
+        A :class:`threading.Event` in the queue is a sync point: it is set
+        once everything before it has played. Stops for good on a barge-in
+        (``call.cuts`` changes) or when the call ends; what is left is
+        dropped. Returns when (monotonic) the first audio started.
+        """
+        cuts = call.cuts
+        first_audio: Optional[float] = None
+
+        def stopped() -> bool:
+            return call.cuts != cuts or call.ended.is_set()
+
+        def progress() -> None:
+            if on_progress is not None:
+                on_progress()
+
+        async def fetch() -> tuple[Any, bytes]:
+            while True:
+                item = await pieces.get()
+                if not isinstance(item, str):
+                    return item, b""  # the end, or a sync point
+                text = speakable(item)
+                if text:
+                    return text, await asyncio.to_thread(self._synthesize, text)
+
+        ahead = asyncio.ensure_future(fetch())
+        try:
+            while True:
+                item, pcm = await ahead
+                if item is None or stopped():
+                    break
+                ahead = asyncio.ensure_future(fetch())
+                if isinstance(item, threading.Event):
+                    item.set()  # everything before it has played
+                    continue
+                if not pcm:
+                    continue
+                async with call.speak_lock:
+                    if stopped():
+                        break
+                    if first_audio is None:
+                        first_audio = time.monotonic()
+                    progress()
+                    await self._play(call, pcm)
+                    progress()
+        finally:
+            ahead.cancel()
         return first_audio
 
     async def _play(self, call: _Call, pcm: bytes) -> None:
@@ -599,6 +812,20 @@ class DiscordVoiceBridge:
         service = get_snapshot_service()
         return service.render() if service is not None else ""
 
+    def _run_streamed(self, call: _Call, command: str, reply: _StreamedReply) -> str:
+        """Worker thread: run the agent with ``reply`` as its reply stream.
+
+        The stream is entered here, in the thread, so the agent's engine calls
+        see it. The end of the reply is always queued, even on error.
+        """
+        content: Optional[str] = None
+        try:
+            with stream_reply_to(reply.stream):
+                content = self._run_agent(call, command)
+        finally:
+            reply.finish(content)
+        return content
+
     def _run_agent(self, call: _Call, command: str) -> str:
         """Runs in a worker thread; the confirmation callback blocks here."""
         from openjarvis.agents._stubs import AgentContext
@@ -632,11 +859,26 @@ class DiscordVoiceBridge:
         return content
 
     def _confirm(self, call: _Call, prompt: str) -> bool:
-        """Ask out loud and wait for the next utterance; deny unless "yes"."""
+        """Ask out loud and wait for the next utterance; deny unless "yes".
+
+        Runs on the agent's thread. The answer streamed so far is spoken
+        first; only then is the question asked and an answer collected. A
+        speaker that stops making progress means "no", without asking.
+        """
         if call.ended.is_set() or self._loop is None:
+            return False
+        reply = call.reply
+        if reply is not None and not reply.wait_until_spoken():
+            logger.warning(
+                "Confirmation denied: Jarvis was still speaking, so the question "
+                "could not be asked safely"
+            )
+            return False
+        if call.ended.is_set():
             return False
         while not call.confirm_answers.empty():
             call.confirm_answers.get_nowait()
+        call.confirm_asked_at = time.monotonic()
         call.awaiting_confirmation = True
         answer = ""
         try:
@@ -708,7 +950,7 @@ def _make_sink(call: _Call, user_id: int, loop: asyncio.AbstractEventLoop) -> An
                 logger.info("Receiving the user's audio")
             wav = call.segmenter.feed(discord_to_stt(data.pcm), time.monotonic())
             if wav:
-                loop.call_soon_threadsafe(call.utterances.put_nowait, wav)
+                loop.call_soon_threadsafe(call.hear, wav)
 
         def cleanup(self) -> None:
             pass

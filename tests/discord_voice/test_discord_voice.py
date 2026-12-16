@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from openjarvis.discord_voice import DiscordVoiceError
+from openjarvis.discord_voice import bridge as mod
 from openjarvis.discord_voice.audio import (
     FRAME_BYTES,
     discord_to_stt,
@@ -440,7 +441,7 @@ def test_converse_routes_utterances(monkeypatch):
 
     async def run():
         for _ in heard:
-            call.utterances.put_nowait(b"wav")
+            call.hear(b"wav")
         call.vc.playing = True
         call.pause_for_user()
         await b._converse(call)
@@ -457,7 +458,7 @@ def test_converse_routes_answer_to_pending_confirmation(monkeypatch):
 
     async def run():
         call.awaiting_confirmation = True
-        call.utterances.put_nowait(b"wav")
+        call.hear(b"wav")
         task = asyncio.create_task(b._converse(call))
         await asyncio.sleep(0.05)
         call.ended.set()
@@ -468,26 +469,231 @@ def test_converse_routes_answer_to_pending_confirmation(monkeypatch):
     assert answered == [] and said == []
 
 
-def test_reply_opens_follow_up_window(monkeypatch):
-    from openjarvis.discord_voice import bridge as mod
-
-    b = mod.DiscordVoiceBridge.__new__(mod.DiscordVoiceBridge)
-    said = []
-
-    async def say(call, text):
-        said.append(text)
-
-    monkeypatch.setattr(b, "_say", say, raising=False)
+def test_reply_opens_follow_up_window(speaking_bridge, monkeypatch):
+    b, call, speaker = speaking_bridge
     monkeypatch.setattr(b, "_run_agent", lambda call, cmd: "**Sunny**", raising=False)
-    call = mod._Call(
-        conversation=CallConversation("Jarvis", follow_up_seconds=10),
-        segmenter=UtteranceSegmenter(),
-    )
     call.busy = True
     asyncio.run(b._answer(call, "weather"))
-    assert said == ["Sunny"] and not call.busy
+    assert speaker.played == ["Sunny"] and not call.busy
     now = mod.time.monotonic()
     assert call.conversation.decide("and tomorrow?", now).kind == COMMAND
+
+
+def test_converse_takes_only_answers_begun_after_the_question(monkeypatch):
+    """Speech that began before the question (e.g. over the preamble) is no answer."""
+    b, call, said, answered = _bridge(monkeypatch, ["yes", "no"])
+
+    async def run():
+        call.awaiting_confirmation = True
+        call.confirm_asked_at = 100.0
+        call.speech_started_at = 50.0
+        call.hear(b"wav")  # began before the question: dropped
+        call.speech_started_at = 150.0
+        call.hear(b"wav")
+        task = asyncio.create_task(b._converse(call))
+        answer = await asyncio.to_thread(call.confirm_answers.get, True, 5)
+        call.ended.set()
+        await task
+        return answer
+
+    assert asyncio.run(run()) == "no"
+    assert call.confirm_answers.empty()
+    assert answered == [] and said == []
+    # Answering the question stops the question, not the streamed reply.
+    assert call.cuts == 0
+
+
+# --- streamed replies ----------------------------------------------------------
+
+
+def test_say_stream_plays_pieces_in_order_as_they_arrive(speaking_bridge):
+    b, call, speaker = speaking_bridge
+
+    async def run():
+        pieces = asyncio.Queue()
+        first_played = asyncio.Event()
+        speaker.on_play = lambda text: first_played.set()
+        task = asyncio.create_task(b._say_stream(call, pieces))
+        pieces.put_nowait("**Hello** there, Nikos. ")
+        await asyncio.wait_for(first_played.wait(), 5)
+        assert not task.done()  # still waiting for the rest of the reply
+        pieces.put_nowait("")  # nothing to say: skipped
+        pieces.put_nowait("The second piece.")
+        pieces.put_nowait(None)
+        return await asyncio.wait_for(task, 5)
+
+    first_audio = asyncio.run(run())
+    assert speaker.played == ["Hello there, Nikos.", "The second piece."]
+    assert first_audio is not None
+
+
+def test_say_stream_stops_on_cut(speaking_bridge):
+    b, call, speaker = speaking_bridge
+
+    async def run():
+        pieces = asyncio.Queue()
+        speaker.on_play = lambda text: call.stop_speaking()
+        for piece in ("First piece here. ", "Second piece here. ", None):
+            pieces.put_nowait(piece)
+        await asyncio.wait_for(b._say_stream(call, pieces), 5)
+
+    asyncio.run(run())
+    assert speaker.played == ["First piece here."]
+
+
+def test_say_stream_stays_stopped_after_another_reply(speaking_bridge):
+    """A "Yes?" after the barge-in resets ``call.cut``; the old reply stays cut."""
+    b, call, speaker = speaking_bridge
+
+    async def run():
+        pieces = asyncio.Queue()
+        cut, yes_played = asyncio.Event(), asyncio.Event()
+
+        def on_play(text):
+            if text == "First piece here.":
+                call.stop_speaking()
+                cut.set()
+            elif text == "Yes?":
+                yes_played.set()
+
+        speaker.on_play = on_play
+        task = asyncio.create_task(b._say_stream(call, pieces))
+        pieces.put_nowait("First piece here. ")
+        await asyncio.wait_for(cut.wait(), 5)
+        await b._say(call, "Yes?")
+        await asyncio.wait_for(yes_played.wait(), 5)
+        pieces.put_nowait("Second piece here. ")
+        pieces.put_nowait(None)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(run())
+    assert speaker.played == ["First piece here.", "Yes?"]
+
+
+def test_say_stream_stops_when_the_call_ends(speaking_bridge):
+    b, call, speaker = speaking_bridge
+
+    async def run():
+        pieces = asyncio.Queue()
+        speaker.on_play = lambda text: call.ended.set()
+        for piece in ("First piece here. ", "Second piece here. ", None):
+            pieces.put_nowait(piece)
+        await asyncio.wait_for(b._say_stream(call, pieces), 5)
+
+    asyncio.run(run())
+    assert speaker.played == ["First piece here."]
+
+
+def test_answer_speaks_while_the_agent_runs(speaking_bridge, monkeypatch, caplog):
+    import logging
+    import threading
+
+    from openjarvis.engine.streaming import current_reply
+
+    b, call, speaker = speaking_bridge
+    first_played = threading.Event()
+    speaker.on_play = lambda text: first_played.set()
+    spoken_early = []
+
+    def run_agent(call, command):
+        reply = current_reply()
+        reply.feed("It is **sunny** today. ")
+        reply.feed("Highs of twenty")
+        spoken_early.append(first_played.wait(5))  # spoken while still writing
+        reply.feed(" degrees.")
+        return "It is **sunny** today. Highs of twenty degrees. Enjoy the walk!"
+
+    monkeypatch.setattr(b, "_run_agent", run_agent, raising=False)
+    call.busy = True
+    with caplog.at_level(logging.INFO, logger=mod.logger.name):
+        asyncio.run(b._answer(call, "weather", speech_ended=mod.time.monotonic()))
+    assert spoken_early == [True]
+    assert speaker.played == [
+        "It is sunny today.",
+        "Highs of twenty degrees.",
+        "Enjoy the walk!",
+    ]
+    assert not call.busy and call.reply is None
+    timing = [r.getMessage() for r in caplog.records if "Turn timing" in r.getMessage()]
+    assert len(timing) == 1
+    assert "agent start to first audio" in timing[0]
+    assert "speech end to first audio" in timing[0]
+    assert "n/a" not in timing[0]
+
+
+def test_answer_speaks_done_when_reply_empty(speaking_bridge, monkeypatch):
+    b, call, speaker = speaking_bridge
+    monkeypatch.setattr(b, "_run_agent", lambda call, cmd: "", raising=False)
+    asyncio.run(b._answer(call, "turn off the lights"))
+    assert speaker.played == ["Done."]
+
+
+def test_answer_speaks_done_when_only_markup_was_streamed(speaking_bridge, monkeypatch):
+    from openjarvis.engine.streaming import current_reply
+
+    b, call, speaker = speaking_bridge
+
+    def run_agent(call, command):
+        current_reply().feed("**")
+        return "**"
+
+    monkeypatch.setattr(b, "_run_agent", run_agent, raising=False)
+    asyncio.run(b._answer(call, "turn off the lights"))
+    assert speaker.played == ["Done."]
+
+
+def test_answer_error_ends_the_speaker(speaking_bridge, monkeypatch):
+    from openjarvis.engine.streaming import current_reply
+
+    b, call, speaker = speaking_bridge
+
+    def run_agent(call, command):
+        current_reply().feed("Let me check that for you. ")
+        raise RuntimeError("engine down")
+
+    monkeypatch.setattr(b, "_run_agent", run_agent, raising=False)
+    call.busy = True
+    asyncio.run(asyncio.wait_for(b._answer(call, "weather"), 5))
+    assert speaker.played == [
+        "Let me check that for you.",
+        "Sorry, something went wrong with that.",
+    ]
+    assert not call.busy and call.reply is None
+
+
+def test_cut_answer_opens_no_follow_up(speaking_bridge, monkeypatch):
+    b, call, speaker = speaking_bridge
+    speaker.on_play = lambda text: call.stop_speaking()
+    monkeypatch.setattr(
+        b,
+        "_run_agent",
+        lambda call, cmd: "It is sunny today in Athens. Highs of twenty degrees.",
+        raising=False,
+    )
+    asyncio.run(b._answer(call, "weather"))
+    assert speaker.played == ["It is sunny today in Athens."]
+    now = mod.time.monotonic()
+    assert call.conversation.decide("and tomorrow?", now).kind == IGNORE
+
+
+def test_answer_history_gets_the_final_content(speaking_bridge, monkeypatch):
+    from openjarvis.engine.streaming import current_reply
+
+    b, call, speaker = speaking_bridge
+
+    class Agent:
+        def run(self, query, context=None):
+            current_reply().feed("Checking now. ")
+            return SimpleNamespace(content="Checking now. It is sunny.")
+
+    monkeypatch.setattr(b, "_make_agent", lambda call: Agent(), raising=False)
+    monkeypatch.setattr(mod, "get_snapshot_service", lambda: None)
+    asyncio.run(b._answer(call, "weather"))
+    assert speaker.played == ["Checking now.", "It is sunny."]
+    assert [m.content for m in call.history] == [
+        "weather",
+        "Checking now. It is sunny.",
+    ]
 
 
 # --- thinking on calls -----------------------------------------------------------
