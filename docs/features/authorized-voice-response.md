@@ -171,6 +171,52 @@ Known limits:
   acts without `run_if_current` is not stopped.
 - A cancelled DeepSeek or Kokoro call leaves its worker thread to finish.
 
+## Voice turn trace and release gate
+
+`openjarvis.speech.voice_trace` covers issue
+[#669](https://github.com/open-jarvis/OpenJarvis/issues/669):
+
+```python
+tracer = VoiceTurnTracer(session_id, hash_key=key, sink=write_record)  # final turn
+tracer.observe(item)  # every VoiceTurnEvent and AudioChunk
+tracer.finish(None if epoch.current else "cancelled")  # also on CancelledError
+```
+
+A record has these fields and no others: `session_hash` (HMAC-SHA256), `route`,
+`provider`, `model`, `sentinel_verdict`, `sentinel_version`, `phase_ms` (`ready`,
+`first_sentence`, `first_audio`, `end`, from the tracer's creation),
+`played_boundary`, `outcome`, `error_code`, `tool_ms` and `approval_ms`. Event
+messages and audio bytes are never stored. The strings a caller supplies must be
+identifiers without spaces, so a sentence is rejected.
+
+`first_audio_report(records)` covers completed, cloud-answered turns with no tool
+or approval time. It passes with at least 20 samples, P50 <= 1.5 s,
+P95 <= 2.5 s and at most 5% of turns missed (failed or without audio). `release_gate(report, evidence)` returns what still blocks the
+rollout: `agent_first_audio`, `safety`, `native_casual_latency`,
+`unintended_downgrade` and `live_validation`. Each evidence gate passes only when
+it is exactly `True`, so missing evidence blocks.
+
+The Vietnamese benchmark calls paid APIs and is skipped without its keys:
+
+```bash
+uv run pytest tests/speech/test_voice_latency_live.py -m live -s
+```
+
+Known limits:
+
+- **The latency budget has not been measured.** The benchmark has not been run
+  against the real providers.
+- Timing starts at preparation, not at a Gemini Live final-turn event, which
+  does not exist in OpenJarvis yet. The tool-free authority is a stub, so real
+  preparation time is not included.
+- There is no Sentinel classifier in OpenJarvis; its two fields stay empty until
+  a caller sets them.
+- The safety, casual-latency and downgrade gates are inputs: nothing here
+  computes them, and no voice rollout flag exists to flip.
+- `played_boundary` means audio was handed to the transport, not heard.
+- A record does not say which voice spoke, so a turn read by the local fallback
+  voice counts toward first audio.
+
 ## Current integration boundary
 
 At the time this contract was introduced, OpenJarvis `main` did not contain
