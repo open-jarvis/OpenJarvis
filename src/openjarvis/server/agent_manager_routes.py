@@ -757,7 +757,9 @@ def _get_mcp_tools_locked(
                 break
             client.initialize()
 
-            provider = MCPToolProvider(client)
+            provider = MCPToolProvider(
+                client, untrusted_output=cfg.get("untrusted_output") is True
+            )
             discovered = provider.discover()
 
             # Per-server tool filtering

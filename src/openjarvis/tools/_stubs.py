@@ -298,7 +298,13 @@ class ToolExecutor:
         except Exception as exc:
             return refuse(f"Nothing was done: {exc}")
         try:
-            approved = callback.ask_user(request.question) is True
+            approved = (
+                callback.ask_user(
+                    request.question,
+                    always_ask=getattr(request, "always_ask", False) is True,
+                )
+                is True
+            )
         except Exception:
             logger.exception("Asking for approval of %s failed", name)
             approved = False

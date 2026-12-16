@@ -735,7 +735,9 @@ class SystemBuilder:
 
         self._mcp_clients.append(client)
 
-        provider = MCPToolProvider(client)
+        provider = MCPToolProvider(
+            client, untrusted_output=cfg.get("untrusted_output") is True
+        )
         discovered = provider.discover()
 
         include_tools = set(cfg.get("include_tools", []))

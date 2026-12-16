@@ -362,3 +362,21 @@ class TestLoaderServersFile:
 
         assert tools == []
         _mock_mcp_stack["http"].assert_not_called()
+
+
+class TestUntrustedOutput:
+    def test_flag_is_passed_to_the_provider(self, _mock_mcp_stack):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        cfg = _make_mcp_cfg(
+            servers=[
+                {"name": "sms", "command": "x", "untrusted_output": True},
+                {"name": "plain", "command": "y"},
+            ]
+        )
+        load_mcp_tools_from_config(cfg)
+        flags = [
+            c.kwargs.get("untrusted_output")
+            for c in _mock_mcp_stack["provider"].call_args_list
+        ]
+        assert flags == [True, False]

@@ -1006,6 +1006,87 @@ class GmailSendTool(BaseTool):
         )
 
 
+def _find_contacts(
+    tool_id: str, name: str, values: Callable[[Dict[str, Any]], List[str]], what: str
+) -> ToolResult:
+    """Search Google Contacts by (part of) a name; one line per match that has
+    at least one of ``values(person)``, e.g. "Maria P: +30 69…"."""
+    from openjarvis.connectors.gcontacts import (
+        GContactsConnector,
+        _gcontacts_api_list,
+    )
+    from openjarvis.connectors.google_auth import call_with_refresh
+
+    name = str(name or "").strip()
+    if not name:
+        return ToolResult(
+            tool_name=tool_id, content="A name is required.", success=False
+        )
+    connector = GContactsConnector()
+    if not connector.is_connected():
+        return ToolResult(
+            tool_name=tool_id,
+            content="Google Contacts is not connected. Run: jarvis connect gcontacts",
+            success=False,
+        )
+    wanted = name.casefold().split()
+    matches: List[str] = []
+    page_token = None
+    try:
+        for _ in range(_MAX_CONTACT_PAGES):
+            page = call_with_refresh(
+                _gcontacts_api_list,
+                connector._credentials_path,
+                page_token=page_token,
+            )
+            for person in page.get("connections", []):
+                names = person.get("names", [])
+                display = names[0].get("displayName", "") if names else ""
+                found = values(person)
+                if not display or not found:
+                    continue
+                if all(word in display.casefold() for word in wanted):
+                    matches.append(f"{display}: {', '.join(found)}")
+            page_token = page.get("nextPageToken")
+            if not page_token:
+                break
+    except Exception as exc:  # noqa: BLE001
+        return _google_error(tool_id, exc)
+    if not matches:
+        return ToolResult(
+            tool_name=tool_id,
+            content=f"No contact with {what} matches {name!r}.",
+            success=True,
+            metadata={"count": 0},
+        )
+    shown = matches[:_MAX_CONTACT_MATCHES]
+    more = len(matches) - len(shown)
+    content = "\n".join(shown) + (f"\n…and {more} more" if more else "")
+    return ToolResult(
+        tool_name=tool_id,
+        content=content,
+        success=True,
+        metadata={"count": len(matches)},
+    )
+
+
+def _emails(person: Dict[str, Any]) -> List[str]:
+    return [
+        e.get("value", "") for e in person.get("emailAddresses", []) if e.get("value")
+    ]
+
+
+def _phones(person: Dict[str, Any]) -> List[str]:
+    found: List[str] = []
+    for entry in person.get("phoneNumbers", []):
+        number = entry.get("canonicalForm") or entry.get("value") or ""
+        if not number:
+            continue
+        kind = entry.get("formattedType") or entry.get("type") or ""
+        found.append(f"{number} ({kind})" if kind else number)
+    return found
+
+
 @ToolRegistry.register("contacts_find_email")
 class ContactsFindEmailTool(BaseTool):
     """Look up a person's email address in the user's Google Contacts."""
@@ -1033,65 +1114,38 @@ class ContactsFindEmailTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
-        from openjarvis.connectors.gcontacts import (
-            GContactsConnector,
-            _gcontacts_api_list,
+        return _find_contacts(
+            self.tool_id, params.get("name", ""), _emails, "an email address"
         )
-        from openjarvis.connectors.google_auth import call_with_refresh
 
-        name = str(params.get("name", "") or "").strip()
-        if not name:
-            return ToolResult(
-                tool_name=self.tool_id, content="A name is required.", success=False
-            )
-        connector = GContactsConnector()
-        if not connector.is_connected():
-            return ToolResult(
-                tool_name=self.tool_id,
-                content="Google Contacts is not connected. Run: jarvis connect "
-                "gcontacts",
-                success=False,
-            )
-        wanted = name.casefold().split()
-        matches: List[str] = []
-        page_token = None
-        try:
-            for _ in range(_MAX_CONTACT_PAGES):
-                page = call_with_refresh(
-                    _gcontacts_api_list,
-                    connector._credentials_path,
-                    page_token=page_token,
-                )
-                for person in page.get("connections", []):
-                    names = person.get("names", [])
-                    display = names[0].get("displayName", "") if names else ""
-                    emails = [
-                        e.get("value", "")
-                        for e in person.get("emailAddresses", [])
-                        if e.get("value")
-                    ]
-                    if not display or not emails:
-                        continue
-                    if all(word in display.casefold() for word in wanted):
-                        matches.append(f"{display}: {', '.join(emails)}")
-                page_token = page.get("nextPageToken")
-                if not page_token:
-                    break
-        except Exception as exc:  # noqa: BLE001
-            return _google_error(self.tool_id, exc)
-        if not matches:
-            return ToolResult(
-                tool_name=self.tool_id,
-                content=f"No contact with an email address matches {name!r}.",
-                success=True,
-                metadata={"count": 0},
-            )
-        shown = matches[:_MAX_CONTACT_MATCHES]
-        more = len(matches) - len(shown)
-        content = "\n".join(shown) + (f"\n…and {more} more" if more else "")
-        return ToolResult(
-            tool_name=self.tool_id,
-            content=content,
-            success=True,
-            metadata={"count": len(matches)},
+
+@ToolRegistry.register("contacts_find_phone")
+class ContactsFindPhoneTool(BaseTool):
+    """Look up a person's phone number in the user's Google Contacts."""
+
+    tool_id = "contacts_find_phone"
+    is_local = False
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="contacts_find_phone",
+            description=(
+                "Find phone numbers for a person in the user's Google Contacts "
+                "by (part of) their name, e.g. before sms_send. If several "
+                "people or numbers match, ask the user which one they mean."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Name to look up."}
+                },
+                "required": ["name"],
+            },
+            category="communication",
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        return _find_contacts(
+            self.tool_id, params.get("name", ""), _phones, "a phone number"
         )

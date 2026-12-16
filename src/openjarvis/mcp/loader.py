@@ -137,7 +137,11 @@ def load_mcp_tools_from_config(
                 raise
             clients.append(client)
 
-            provider = MCPToolProvider(client)
+            # ``untrusted_output``: the server returns third-party text
+            # (e.g. SMS); each result is marked as data, not instructions.
+            provider = MCPToolProvider(
+                client, untrusted_output=cfg.get("untrusted_output") is True
+            )
             discovered = provider.discover()
 
             include_tools = set(cfg.get("include_tools", []))

@@ -284,6 +284,43 @@ def test_find_contact_email(fake_google, monkeypatch):
     assert ContactsFindEmailTool().execute(name="zoe").metadata["count"] == 0
 
 
+def test_find_contact_phone(fake_google, monkeypatch):
+    from openjarvis.tools.google_live import ContactsFindPhoneTool
+
+    monkeypatch.setattr(
+        "openjarvis.connectors.gcontacts.GContactsConnector.is_connected",
+        lambda self: True,
+    )
+    _, responses = fake_google
+    page = {
+        "connections": [
+            {
+                "names": [{"displayName": "Maria Papadopoulou"}],
+                "emailAddresses": [{"value": "maria@example.com"}],
+                "phoneNumbers": [
+                    {
+                        "value": "694 123 4567",
+                        "canonicalForm": "+306941234567",
+                        "formattedType": "Mobile",
+                    },
+                    {"value": "210 123 4567"},
+                ],
+            },
+            {
+                "names": [{"displayName": "Maria EmailOnly"}],
+                "emailAddresses": [{"value": "m2@example.com"}],
+            },
+        ]
+    }
+    responses["_gcontacts_api_list"] = lambda page_token=None: page
+
+    result = ContactsFindPhoneTool().execute(name="maria")
+    assert result.success
+    assert result.content == "Maria Papadopoulou: +306941234567 (Mobile), 210 123 4567"
+    none = ContactsFindPhoneTool().execute(name="zoe")
+    assert none.metadata["count"] == 0 and "phone number" in none.content
+
+
 # ---------------------------------------------------------------------------
 # Calendar writes
 # ---------------------------------------------------------------------------

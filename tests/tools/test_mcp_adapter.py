@@ -156,3 +156,24 @@ class TestMCPAdapterRoundTrip:
         provider = MCPToolProvider(client)
         tools = provider.discover()
         assert tools == []
+
+
+class TestUntrustedOutput:
+    def _spec(self):
+        return ToolSpec(name="calculator", description="", parameters={})
+
+    def test_note_is_added_only_when_marked(self, client):
+        from openjarvis.tools.mcp_adapter import UNTRUSTED_NOTE
+
+        marked = MCPToolAdapter(client, self._spec(), untrusted_output=True)
+        result = marked.execute(expression="2+2")
+        assert result.content.startswith(UNTRUSTED_NOTE + "\n")
+        assert "4" in result.content
+
+        plain = MCPToolAdapter(client, self._spec()).execute(expression="2+2")
+        assert UNTRUSTED_NOTE not in plain.content
+
+    def test_provider_marks_every_tool(self, client):
+        tools = MCPToolProvider(client, untrusted_output=True).discover()
+        assert tools and all(t.untrusted_output for t in tools)
+        assert not any(t.untrusted_output for t in MCPToolProvider(client).discover())

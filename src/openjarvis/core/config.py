@@ -1771,6 +1771,24 @@ class SnapshotConfig:
 
 
 @dataclass(slots=True)
+class SmsConfig:
+    """Sending SMS from the user's phone through TextBee (``sms_send``).
+
+    The API key is never stored here: it lives in ``env_file``
+    (``TEXTBEE_API_KEY``, optional ``TEXTBEE_BASE_URL``).
+    """
+
+    env_file: str = "~/.config/openjarvis/textbee.env"
+    # Empty: TextBee uses the account's default phone.
+    device_id: str = ""
+    # 1 or 2 on a dual-SIM phone; 0 lets the phone use its default SIM.
+    sim_slot: int = 0
+    timeout_seconds: float = 15.0
+    # How long sms_send waits for the phone to report the message as sent.
+    wait_seconds: float = 10.0
+
+
+@dataclass(slots=True)
 class SystemPromptConfig:
     """Limits and strategy for system-prompt assembly."""
 
@@ -1900,6 +1918,7 @@ class JarvisConfig:
     memory_files: MemoryFilesConfig = field(default_factory=MemoryFilesConfig)
     system_prompt: SystemPromptConfig = field(default_factory=SystemPromptConfig)
     snapshot: SnapshotConfig = field(default_factory=SnapshotConfig)
+    sms: SmsConfig = field(default_factory=SmsConfig)
     compression: CompressionConfig = field(default_factory=CompressionConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
     digest: DigestConfig = field(default_factory=DigestConfig)
@@ -2236,6 +2255,7 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             "memory_files",
             "system_prompt",
             "snapshot",
+            "sms",
             "compression",
             "skills",
             "connectors",

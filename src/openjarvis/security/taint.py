@@ -55,6 +55,8 @@ SINK_POLICY: Dict[str, Set[TaintLabel]] = {
     "channel_tools": {TaintLabel.SECRET},
     # Outgoing email must never carry API keys or passwords.
     "gmail_send_email": {TaintLabel.SECRET},
+    # An SMS goes to a real person from the user's own number.
+    "sms_send": {TaintLabel.SECRET},
     "code_interpreter": {TaintLabel.SECRET},
     # File writes can stage data for later exfiltration; block secrets.
     "file_write": {TaintLabel.SECRET},

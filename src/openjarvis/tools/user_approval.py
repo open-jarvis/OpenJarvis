@@ -35,6 +35,9 @@ class ApprovalRequest:
 
     question: str
     run: Callable[[], ToolResult]
+    # Ask even when the user already said yes earlier in this request, and
+    # don't let this yes cover anything else (e.g. each SMS to a real person).
+    always_ask: bool = False
 
 
 class UserConfirmation:
@@ -82,8 +85,10 @@ class UserConfirmation:
             return self._confirm(prompt)
         return self.ask_user(prompt)
 
-    def ask_user(self, question: str) -> bool:
+    def ask_user(self, question: str, *, always_ask: bool = False) -> bool:
         with self._lock:
+            if always_ask:
+                return self._ask_user(question) is True
             if self._in_request and self._request_approved:
                 logger.info("Approved earlier in this request: %s", question)
                 if self._on_preapproved is not None:

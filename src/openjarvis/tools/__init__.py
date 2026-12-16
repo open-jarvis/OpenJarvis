@@ -51,6 +51,7 @@ _BUILTIN_TOOL_MODULES = (
     "file_edit",
     "obsidian_tools",
     "delete_tool",
+    "sms_tools",
     "knowledge_search",
     "browser",
     "browser_axtree",
