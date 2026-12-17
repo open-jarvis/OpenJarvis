@@ -1269,6 +1269,7 @@ class ServerConfig:
     agent: str = "orchestrator"
     model: str = ""
     workers: int = 1
+    shared_namespace: str = ""
     cors_origins: list = field(
         default_factory=lambda: [
             "http://localhost:3000",
@@ -1360,6 +1361,7 @@ class TelegramChannelConfig:
     bot_token: str = ""
     allowed_chat_ids: str = ""
     allowed_user_ids: str = ""
+    allowed_senders: str = ""
     parse_mode: str = "Markdown"
 
 
@@ -1376,6 +1378,9 @@ class SlackChannelConfig:
 
     bot_token: str = ""
     app_token: str = ""
+    allowed_user_ids: str = ""
+    allowed_channel_ids: str = ""
+    allowed_senders: str = ""
 
 
 @dataclass(slots=True)
@@ -1407,7 +1412,7 @@ class WhatsAppChannelConfig:
     access_token: str = ""
     phone_number_id: str = ""
     allowed_senders: str = ""
-    require_authorized_senders: bool = False
+    require_authorized_senders: bool = True
 
 
 @dataclass(slots=True)
@@ -1482,6 +1487,9 @@ class BlueBubblesChannelConfig:
 
     url: str = ""
     password: str = ""
+    allowed_chat_ids: str = ""
+    allowed_user_ids: str = ""
+    allowed_senders: str = ""
 
 
 @dataclass(slots=True)
@@ -1492,7 +1500,7 @@ class WhatsAppBaileysChannelConfig:
     assistant_name: str = "Jarvis"
     assistant_has_own_number: bool = False
     allowed_senders: str = ""
-    require_authorized_senders: bool = False
+    require_authorized_senders: bool = True
 
 
 @dataclass
@@ -1885,6 +1893,7 @@ class JarvisConfig:
 
     installed_at: str = ""
     installer_version: str = ""
+    shared_namespace: str = ""
     hardware: HardwareInfo = field(default_factory=HardwareInfo)
     engine: EngineConfig = field(default_factory=EngineConfig)
     intelligence: IntelligenceConfig = field(default_factory=IntelligenceConfig)
@@ -2256,7 +2265,7 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
             _apply_toml_section(cfg.tools.storage, data["memory"])
 
         # Top-level install provenance (installed_at, installer_version)
-        for key in ("installed_at", "installer_version"):
+        for key in ("installed_at", "installer_version", "shared_namespace"):
             if key in data:
                 setattr(cfg, key, data[key])
 
@@ -2276,6 +2285,13 @@ def load_config(path: Optional[Path] = None) -> JarvisConfig:
     # Apply profile even without a config file (in case defaults set one)
     if not config_path.exists() and cfg.security.profile:
         apply_security_profile(cfg.security, cfg.server)
+
+    if not str(cfg.shared_namespace or "").strip():
+        cfg.shared_namespace = str(
+            os.environ.get("OPENJARVIS_SHARED_NAMESPACE", "") or ""
+        ).strip()
+    if not str(cfg.server.shared_namespace or "").strip():
+        cfg.server.shared_namespace = str(cfg.shared_namespace or "").strip()
 
     return cfg
 

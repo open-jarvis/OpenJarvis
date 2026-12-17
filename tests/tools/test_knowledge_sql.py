@@ -8,18 +8,79 @@ import pytest
 
 from openjarvis.connectors.store import KnowledgeStore
 from openjarvis.core.registry import ToolRegistry
+from openjarvis.tools.request_context import request_context
+
+
+@pytest.fixture(autouse=True)
+def _requester_context():
+    with request_context(
+        requester_id="rest:test",
+        chat_id="rest:test",
+        correlation_id="test-correlation",
+    ):
+        yield
 
 
 @pytest.fixture()
 def store(tmp_path: Path) -> KnowledgeStore:
     ks = KnowledgeStore(str(tmp_path / "test.db"))
-    ks.store("Hello from Alice", source="imessage", author="Alice", doc_type="message")
     ks.store(
-        "Hello from Alice again", source="imessage", author="Alice", doc_type="message"
+        "Hello from Alice",
+        source="imessage",
+        author="Alice",
+        doc_type="message",
+        metadata={"_openjarvis_namespace": "rest:test"},
     )
-    ks.store("Meeting notes Q1", source="granola", author="Bob", doc_type="document")
-    ks.store("Email about Spain trip", source="gmail", author="Carol", doc_type="email")
+    ks.store(
+        "Hello from Alice again",
+        source="imessage",
+        author="Alice",
+        doc_type="message",
+        metadata={"_openjarvis_namespace": "rest:test"},
+    )
+    ks.store(
+        "Meeting notes Q1",
+        source="granola",
+        author="Bob",
+        doc_type="document",
+        metadata={"_openjarvis_namespace": "rest:test"},
+    )
+    ks.store(
+        "Email about Spain trip",
+        source="gmail",
+        author="Carol",
+        doc_type="email",
+        metadata={"_openjarvis_namespace": "rest:test"},
+    )
     return ks
+
+
+def test_missing_requester_identity_fails_closed(store: KnowledgeStore) -> None:
+    from openjarvis.tools.knowledge_sql import KnowledgeSQLTool
+
+    with request_context(requester_id=""):
+        result = KnowledgeSQLTool(store=store).execute(
+            query="SELECT COUNT(*) as total FROM knowledge_chunks"
+        )
+    assert not result.success
+    assert "requester identity" in result.content.lower()
+
+
+def test_sql_result_excludes_another_namespace(store: KnowledgeStore) -> None:
+    from openjarvis.tools.knowledge_sql import KnowledgeSQLTool
+
+    store.store(
+        "Secret for Bob",
+        source="private",
+        author="Bob",
+        doc_type="document",
+        metadata={"_openjarvis_namespace": "rest:bob"},
+    )
+    result = KnowledgeSQLTool(store=store).execute(
+        query="SELECT COUNT(*) as total FROM knowledge_chunks"
+    )
+    assert result.success
+    assert "4" in result.content
 
 
 def test_select_count(store: KnowledgeStore) -> None:
@@ -29,6 +90,24 @@ def test_select_count(store: KnowledgeStore) -> None:
     result = tool.execute(query="SELECT COUNT(*) as total FROM knowledge_chunks")
     assert result.success
     assert "4" in result.content
+
+
+def test_select_excludes_tombstoned_rows(store: KnowledgeStore) -> None:
+    import time
+
+    from openjarvis.tools.knowledge_sql import KnowledgeSQLTool
+
+    store._conn.execute(
+        "UPDATE knowledge_chunks SET deleted_at = ? WHERE content = 'Hello from Alice'",
+        (time.time(),),
+    )
+    store._conn.commit()
+
+    result = KnowledgeSQLTool(store=store).execute(
+        query="SELECT COUNT(*) as total FROM knowledge_chunks"
+    )
+    assert result.success
+    assert "3" in result.content
 
 
 def test_group_by_author(store: KnowledgeStore) -> None:
@@ -97,6 +176,42 @@ def test_rejects_multi_statement(store: KnowledgeStore) -> None:
     assert "error" in result.content.lower()
 
 
+def test_rejects_sql_comments(store: KnowledgeStore) -> None:
+    from openjarvis.tools.knowledge_sql import KnowledgeSQLTool
+
+    for query in (
+        "SELECT * FROM main/**/./**/knowledge_chunks",
+        "SELECT * FROM knowledge_chunks -- comment",
+        "SELECT * FROM knowledge_chunks /* comment */",
+    ):
+        result = KnowledgeSQLTool(store=store).execute(query=query)
+        assert not result.success
+        assert "comment" in result.content.lower()
+
+
+def test_rejects_quoted_qualified_schema(store: KnowledgeStore) -> None:
+    from openjarvis.tools.knowledge_sql import KnowledgeSQLTool
+
+    for query in (
+        'SELECT * FROM "main"."knowledge_chunks"',
+        "SELECT * FROM [main].[knowledge_chunks]",
+        "SELECT * FROM main.[knowledge_chunks]",
+    ):
+        result = KnowledgeSQLTool(store=store).execute(query=query)
+        assert not result.success
+        assert "qualified" in result.content.lower()
+
+
+def test_rejects_unscoped_fts_table(store: KnowledgeStore) -> None:
+    from openjarvis.tools.knowledge_sql import KnowledgeSQLTool
+
+    result = KnowledgeSQLTool(store=store).execute(
+        query="SELECT content FROM knowledge_fts"
+    )
+    assert not result.success
+    assert "requester-scoped" in result.content
+
+
 def test_handles_bad_sql(store: KnowledgeStore) -> None:
     from openjarvis.tools.knowledge_sql import KnowledgeSQLTool
 
@@ -129,8 +244,18 @@ def test_no_store_falls_back_to_default_store(tmp_path: Path, monkeypatch) -> No
 
     monkeypatch.setattr("openjarvis.core.config.DEFAULT_CONFIG_DIR", tmp_path)
     with KnowledgeStore() as default:
-        default.store("Note one", source="upload", doc_type="document")
-        default.store("Note two", source="upload", doc_type="document")
+        default.store(
+            "Note one",
+            source="upload",
+            doc_type="document",
+            metadata={"_openjarvis_namespace": "rest:test"},
+        )
+        default.store(
+            "Note two",
+            source="upload",
+            doc_type="document",
+            metadata={"_openjarvis_namespace": "rest:test"},
+        )
 
     tool = KnowledgeSQLTool()
     result = tool.execute(query="SELECT COUNT(*) as total FROM knowledge_chunks")

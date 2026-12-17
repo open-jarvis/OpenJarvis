@@ -98,7 +98,13 @@ class MemoryService:
 
     # -- submission ---------------------------------------------------------
 
-    def submit(self, user_text: str, assistant_text: str = "") -> bool:
+    def submit(
+        self,
+        user_text: str,
+        assistant_text: str = "",
+        *,
+        namespace: str = "",
+    ) -> bool:
         """Queue an exchange for extraction. Non-blocking; never raises.
 
         Returns True if the job was enqueued, False if the service is not
@@ -110,7 +116,22 @@ class MemoryService:
         if not user_text or not user_text.strip():
             return False
         try:
-            self._queue.put_nowait((user_text, assistant_text))
+            namespace = str(namespace or "").strip()
+            if not namespace:
+                try:
+                    from openjarvis.tools.request_context import get_requester_id
+
+                    namespace = get_requester_id()
+                except Exception:
+                    namespace = ""
+            if not namespace:
+                logger.info("Memory extraction skipped: personal job missing namespace")
+                return False
+            from openjarvis.tools.request_context import is_shared_personal_principal
+
+            if is_shared_personal_principal(namespace):
+                return False
+            self._queue.put_nowait((namespace, user_text, assistant_text))
             return True
         except queue.Full:
             logger.debug("Memory service queue full; dropping exchange")
@@ -142,6 +163,7 @@ class MemoryService:
         self.submit(
             str(data.get("user_text", "") or ""),
             str(data.get("assistant_text", "") or ""),
+            namespace=str(data.get("namespace", "") or ""),
         )
 
     # -- worker -------------------------------------------------------------
@@ -210,7 +232,25 @@ class MemoryService:
         return name in _BLOCKING_THREAT_LEVELS
 
     def _process(self, job: Any) -> None:
-        user_text, assistant_text = job
+        if len(job) == 2:
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                namespace = get_requester_id()
+            except Exception:
+                namespace = ""
+            user_text, assistant_text = job
+        else:
+            namespace, user_text, assistant_text = job
+        namespace = str(namespace or "").strip()
+        if not namespace:
+            logger.info("Memory extraction skipped: personal job missing namespace")
+            return
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        if is_shared_personal_principal(namespace):
+            logger.info("Memory extraction skipped: shared API-key principal")
+            return
         # Scan BEFORE extraction so an overt injection attempt never reaches the
         # extraction model or the store at all.
         if self._blocks_exchange(self._scan(f"{user_text}\n{assistant_text}")):
@@ -230,10 +270,18 @@ class MemoryService:
         for fact in facts:
             target = quarantined if self._flagged(self._scan(fact)) else clean
             target.append(fact)
-        stored = self._store.add_many_with_trust(clean, source="auto", trust=TRUST_AUTO)
+        stored = self._store.add_many_with_trust(
+            clean,
+            source="auto",
+            trust=TRUST_AUTO,
+            namespace=namespace,
+        )
         if quarantined:
             stored += self._store.add_many_with_trust(
-                quarantined, source="auto", trust=TRUST_UNTRUSTED
+                quarantined,
+                source="auto",
+                trust=TRUST_UNTRUSTED,
+                namespace=namespace,
             )
             logger.info(
                 "Memory: quarantined %d extracted fact(s) as untrusted",
@@ -244,14 +292,23 @@ class MemoryService:
 
     # -- store passthroughs -------------------------------------------------
 
-    def list_facts(self) -> List[Fact]:
-        return self._store.list()
+    def list_facts(self, namespace: str | None = None) -> List[Fact]:
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
+        return self._store.list(namespace=namespace)
 
-    def clear_facts(self) -> int:
-        return self._store.clear()
+    def clear_facts(self, namespace: str = "rest:local") -> int:
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
+        try:
+            return self._store.clear(namespace=namespace)
+        except TypeError:
+            return self._store.clear()
 
-    def fact_count(self) -> int:
-        return self._store.count()
+    def fact_count(self, namespace: str = "rest:local") -> int:
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
+        try:
+            return self._store.count(namespace=namespace)
+        except TypeError:
+            return self._store.count()
 
 
 def build_memory_service(
@@ -314,9 +371,24 @@ def publish_completed_exchange(
     assistant_text: str = "",
     *,
     source: str = "",
+    namespace: str = "",
 ) -> bool:
     """Publish a completed chat exchange for lifecycle subscribers."""
     if bus is None or not user_text or not user_text.strip():
+        return False
+    namespace = str(namespace or "").strip()
+    if not namespace:
+        try:
+            from openjarvis.tools.request_context import get_requester_id
+
+            namespace = get_requester_id()
+        except Exception:
+            namespace = ""
+    if not namespace:
+        return False
+    from openjarvis.tools.request_context import is_shared_personal_principal
+
+    if is_shared_personal_principal(namespace):
         return False
     bus.publish(
         EventType.CHAT_EXCHANGE_COMPLETED,
@@ -324,6 +396,7 @@ def publish_completed_exchange(
             "user_text": user_text,
             "assistant_text": assistant_text or "",
             "source": source,
+            "namespace": namespace,
         },
     )
     return True

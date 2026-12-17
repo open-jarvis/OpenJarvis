@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -146,6 +147,7 @@ class JarvisSystem:
         requester_id: str = "",
         chat_id: str = "",
         correlation_id: str = "",
+        owner_id: str = "",
         agent: Optional[str] = None,
         tools: Optional[List[str]] = None,
         system_prompt: Optional[str] = None,
@@ -161,6 +163,7 @@ class JarvisSystem:
             requester_id=requester_id,
             chat_id=chat_id,
             correlation_id=correlation_id,
+            owner_id=owner_id,
             agent=agent,
             tools=tools,
             system_prompt=system_prompt,
@@ -243,11 +246,44 @@ class JarvisSystem:
         _system = self  # capture for closure
 
         def _on_channel_message(cm) -> None:
-            session_key = f"{cm.channel}:{cm.conversation_id}"
+            channel_sender = str(getattr(cm, "sender", "") or "").strip()
+            if not channel_sender:
+                logger.warning(
+                    "Rejecting channel update without trusted sender identity"
+                )
+                return
+            channel_principal = (
+                f"{str(getattr(cm, 'channel', '') or '').strip()}:user:{channel_sender}"
+            )
+            channel_chat_id = str(
+                getattr(cm, "conversation_id", "") or channel_sender or ""
+            ).strip()
+            if not channel_chat_id:
+                logger.warning("Rejecting channel update without trusted chat identity")
+                return
+            try:
+                from openjarvis.tools.request_context import (
+                    is_shared_personal_principal,
+                )
+
+                if is_shared_personal_principal(channel_principal):
+                    logger.warning("Rejecting shared or synthetic channel principal")
+                    return
+            except Exception:
+                pass
+
+            # Standalone BaseChannel sessions are keyed by the trusted native
+            # principal, never by a contextless channel/chat label.
+            session_key = (
+                f"{channel_principal}:chat:{channel_chat_id}"
+                if channel_chat_id
+                else channel_principal
+            )
             session = _system.session_store.get_or_create(
                 session_key,
                 channel=cm.channel,
-                channel_user_id=cm.sender,
+                channel_user_id=channel_sender,
+                owner_id=channel_principal,
             )
 
             prior_msgs: List[Message] = []
@@ -267,6 +303,11 @@ class JarvisSystem:
                         agent=_system.agent_name,
                         prior_messages=prior_msgs,
                         timeout=60.0,
+                        requester_id=channel_principal,
+                        chat_id=channel_chat_id,
+                        correlation_id=str(
+                            getattr(cm, "message_id", "") or uuid.uuid4().hex
+                        ),
                     )
                     reply = result.get("content", "")
                 else:
@@ -275,6 +316,11 @@ class JarvisSystem:
                         context=False,
                         prior_messages=prior_msgs,
                         timeout=60.0,
+                        requester_id=channel_principal,
+                        chat_id=channel_chat_id,
+                        correlation_id=str(
+                            getattr(cm, "message_id", "") or uuid.uuid4().hex
+                        ),
                     )
                     reply = result.get("content", "")
             except Exception:
@@ -290,12 +336,16 @@ class JarvisSystem:
                     "user",
                     cm.content,
                     channel=cm.channel,
+                    requester_id=channel_principal,
+                    owner_id=channel_principal,
                 )
                 _system.session_store.save_message(
                     session.session_id,
                     "assistant",
                     reply,
                     channel=cm.channel,
+                    requester_id=channel_principal,
+                    owner_id=channel_principal,
                 )
             except Exception:
                 logger.debug("Session save error", exc_info=True)
@@ -332,8 +382,24 @@ class JarvisSystem:
 
     def close(self) -> None:
         """Release resources."""
+        # Stop and drain every worker before closing stores or inference
+        # transports.  Both schedulers are producer threads and can keep
+        # touching the session/memory/engine resources after close begins.
         if self.scheduler and hasattr(self.scheduler, "stop"):
             self.scheduler.stop()
+        if self.agent_scheduler is not None:
+            stop_agent_scheduler = getattr(self.agent_scheduler, "stop", None)
+            if callable(stop_agent_scheduler):
+                stop_agent_scheduler()
+        if self.agent_manager is not None:
+            close_agent_manager = getattr(self.agent_manager, "close", None)
+            if callable(close_agent_manager):
+                close_agent_manager()
+        if getattr(self, "channel_backend", None) is not None:
+            disconnect_channel = getattr(self.channel_backend, "disconnect", None)
+            if callable(disconnect_channel):
+                disconnect_channel()
+        self._close_mcp_clients()
         for resource in (
             self.scheduler_store,
             self.engine,
@@ -348,11 +414,6 @@ class JarvisSystem:
         ):
             if resource and hasattr(resource, "close"):
                 resource.close()
-        if self.agent_manager is not None:
-            self.agent_manager.close()
-        if self.agent_scheduler is not None:
-            self.agent_scheduler.stop()
-        self._close_mcp_clients()
 
     def __enter__(self) -> JarvisSystem:
         return self

@@ -6,7 +6,7 @@ Skipped automatically when those packages are not installed.
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import ANY, MagicMock
 
 import pytest
 
@@ -112,6 +112,10 @@ class TestChannelSend:
             "channel-123",
             "Hello from Jarvis",
             conversation_id="",
+            requester_id="rest:local",
+            chat_id="channel-123",
+            correlation_id=ANY,
+            owner_id="rest:local",
         )
 
     def test_telegram_send_requires_native_recipient(
@@ -148,7 +152,67 @@ class TestChannelSend:
             "-222",
             "Hello",
             conversation_id="55",
+            requester_id="rest:local",
+            chat_id="-222",
+            correlation_id=ANY,
+            owner_id="rest:local",
         )
+
+    def test_telegram_send_rejects_out_of_recipient(
+        self,
+        client_with_bridge,
+        mock_bridge,
+    ):
+        mock_bridge.send_to.return_value = False
+        resp = client_with_bridge.post(
+            "/v1/channels/send",
+            json={
+                "channel": "telegram",
+                "recipient": "-333",
+                "content": "Blocked",
+            },
+        )
+        assert resp.status_code == 502
+        mock_bridge.send_to.assert_called_once_with(
+            "telegram",
+            "-333",
+            "Blocked",
+            conversation_id="",
+            requester_id="rest:local",
+            chat_id="-333",
+            correlation_id=ANY,
+            owner_id="rest:local",
+        )
+
+    def test_telegram_route_honors_explicit_chat_allowlist(
+        self,
+        client_with_bridge,
+        mock_bridge,
+    ):
+        mock_bridge._allowed_chat_ids = {"telegram": "-222"}
+        mock_bridge._allowed_user_ids = {"telegram": ""}
+        mock_bridge._allowed_senders = {"telegram": ""}
+        mock_bridge.send_to.return_value = True
+
+        allowed = client_with_bridge.post(
+            "/v1/channels/send",
+            json={
+                "channel": "telegram",
+                "recipient": "-222",
+                "content": "Allowed",
+            },
+        )
+        blocked = client_with_bridge.post(
+            "/v1/channels/send",
+            json={
+                "channel": "telegram",
+                "recipient": "-333",
+                "content": "Blocked",
+            },
+        )
+
+        assert allowed.status_code == 200
+        assert blocked.status_code == 502
 
     def test_send_no_bridge(self, client_without_bridge):
         resp = client_without_bridge.post(

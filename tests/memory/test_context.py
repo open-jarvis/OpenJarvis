@@ -498,3 +498,22 @@ def test_build_context_message_filters_untrusted_documents():
     # Defensive filtering protects direct callers that skip inject_context.
     msg = build_context_message([_doc("hostile", TRUST_UNTRUSTED)])
     assert "hostile" not in msg.content
+
+
+def test_context_injection_filters_requester_namespace():
+    alice = _doc("Blue Beetle belongs to Alice")
+    alice.metadata["_openjarvis_namespace"] = "alice"
+    bob = _doc("Red Porsche belongs to Bob")
+    bob.metadata["_openjarvis_namespace"] = "bob"
+    backend = _FakeMemory([alice, bob])
+    messages = [Message(role=Role.USER, content="which car do I own")]
+
+    augmented = inject_context(
+        "car",
+        messages,
+        backend,
+        namespace="alice",
+    )
+
+    assert "Blue Beetle" in augmented[0].content
+    assert "Red Porsche" not in augmented[0].content

@@ -36,9 +36,12 @@ class TestWireChannelHistory:
         store = SessionStore(db_path=db)
         minimal_system.session_store = store
 
-        session_key = "telegram:chat123"
+        session_key = "telegram:user:u1:chat:chat123"
         session = store.get_or_create(
-            session_key, channel="telegram", channel_user_id="u1"
+            session_key,
+            channel="telegram",
+            channel_user_id="u1",
+            owner_id="telegram:user:u1",
         )
         store.save_message(session.session_id, "user", "hello", channel="telegram")
         store.save_message(

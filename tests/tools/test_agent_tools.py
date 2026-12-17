@@ -250,3 +250,47 @@ class TestAgentKillTool:
         tool = AgentKillTool()
         result = tool.execute()
         assert not result.success
+
+
+def test_shared_principal_cannot_spawn_legacy_agent():
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:key:shared",
+        owner_id="rest:key:shared",
+    ):
+        result = AgentSpawnTool().execute(
+            agent_type="simple",
+            agent_id="ownerless-probe",
+        )
+    assert result.success is False
+    assert "ownerless-probe" not in _SPAWNED_AGENTS
+
+
+def test_legacy_spawned_agents_are_requester_isolated():
+    from openjarvis.tools.request_context import request_context
+
+    _SPAWNED_AGENTS.clear()
+    with request_context(
+        requester_id="alice",
+        owner_id="alice",
+    ):
+        spawn = AgentSpawnTool().execute(
+            agent_type="simple",
+            agent_id="alice-only",
+        )
+    assert spawn.success is True
+
+    with request_context(
+        requester_id="bob",
+        owner_id="bob",
+    ):
+        listed = AgentListTool().execute()
+        sent = AgentSendTool().execute(
+            agent_id="alice-only",
+            message="secret",
+        )
+        killed = AgentKillTool().execute(agent_id="alice-only")
+    assert "alice-only" not in listed.content
+    assert sent.success is False
+    assert killed.success is False

@@ -389,10 +389,13 @@ class TestStreamingResilience:
         )
         assert resp.status_code == 200
 
-        # Should contain partial content + error message + [DONE]
+        # Partial content and [DONE] remain visible, but upstream detail is
+        # sanitized and the finish chunk is marked as an error.
         text = resp.text
         assert "partial" in text
-        assert "model not found" in text
+        assert "Inference engine unavailable" in text
+        assert "model not found" not in text
+        assert '"finish_reason":"error"' in text
         assert "[DONE]" in text
 
     def test_stream_tokens_arrive(self):

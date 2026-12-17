@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -14,6 +15,7 @@ pytest.importorskip("fastapi", reason="openjarvis[server] not installed")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openjarvis.server.session_store import SessionStore
 from openjarvis.server.webhook_routes import create_webhook_router
 
 
@@ -21,6 +23,7 @@ from openjarvis.server.webhook_routes import create_webhook_router
 def mock_bridge():
     bridge = MagicMock()
     bridge.handle_incoming.return_value = "Got it!"
+    bridge._session_store = SessionStore(db_path=":memory:")
     return bridge
 
 
@@ -54,6 +57,31 @@ class TestTwilioWebhook:
             )
         assert resp.status_code == 200
         assert "<Response>" in resp.text  # TwiML
+
+    def test_duplicate_twilio_message_is_dispatched_once(
+        self,
+        twilio_client,
+        mock_bridge,
+    ):
+        payload = {
+            "From": "+15551234567",
+            "Body": "hello jarvis",
+            "MessageSid": "SM-DUPLICATE",
+        }
+        with patch(
+            "openjarvis.server.webhook_routes._validate_twilio_signature",
+            return_value=True,
+        ):
+            first = twilio_client.post("/webhooks/twilio", data=payload)
+            second = twilio_client.post("/webhooks/twilio", data=payload)
+
+        assert first.status_code == 200
+        assert second.status_code == 200
+        for _ in range(20):
+            if mock_bridge.handle_incoming.called:
+                break
+            time.sleep(0.01)
+        assert mock_bridge.handle_incoming.call_count == 1
 
     def test_invalid_signature_rejected(self, twilio_client):
         with patch(

@@ -27,6 +27,48 @@ logger = logging.getLogger(__name__)
 _SPAWNED_AGENTS: Dict[str, Dict[str, Any]] = {}
 
 
+def _spawn_identity() -> tuple[str, str]:
+    try:
+        from openjarvis.tools.request_context import (
+            get_owner_id,
+            get_requester_id,
+            is_shared_personal_principal,
+            is_synthetic_principal,
+        )
+
+        requester_id = str(get_requester_id() or "").strip()
+        owner_id = str(get_owner_id() or "").strip()
+        if is_shared_personal_principal(requester_id) or is_synthetic_principal(
+            requester_id
+        ):
+            raise PermissionError("Shared or synthetic principals cannot spawn agents")
+        requester_id = requester_id or "rest:local"
+        owner_id = owner_id or requester_id
+        if is_shared_personal_principal(owner_id) or is_synthetic_principal(owner_id):
+            raise PermissionError("Shared or synthetic principals cannot own agents")
+        return requester_id, owner_id
+    except PermissionError:
+        raise
+    except Exception:
+        return "rest:local", "rest:local"
+
+
+def _spawn_authorized(entry: Dict[str, Any], requester_id: str, owner_id: str) -> bool:
+    entry_owner = str(
+        entry.get("_openjarvis_owner_id") or entry.get("owner_id") or ""
+    ).strip()
+    entry_requester = str(
+        entry.get("_openjarvis_requester_id") or entry.get("requester_id") or ""
+    ).strip()
+    if not entry_owner and not entry_requester:
+        return requester_id == "rest:local"
+    if requester_id == "rest:local":
+        return not entry_owner or entry_owner == "rest:local"
+    if entry_owner:
+        return entry_owner == owner_id
+    return bool(entry_requester and entry_requester == requester_id)
+
+
 # ---------------------------------------------------------------------------
 # AgentSpawnTool
 # ---------------------------------------------------------------------------
@@ -91,12 +133,24 @@ class AgentSpawnTool(BaseTool):
         agent_id = params.get("agent_id") or uuid.uuid4().hex[:12]
         query = params.get("query", "")
         tools = params.get("tools", "")
+        try:
+            requester_id, owner_id = _spawn_identity()
+        except PermissionError as exc:
+            return ToolResult(
+                tool_name="agent_spawn",
+                content=str(exc),
+                success=False,
+            )
 
         entry: Dict[str, Any] = {
             "agent_id": agent_id,
             "agent_type": agent_type,
             "status": "running",
             "created_at": time.time(),
+            "_openjarvis_requester_id": requester_id,
+            "_openjarvis_owner_id": owner_id,
+            "requester_id": requester_id,
+            "owner_id": owner_id,
         }
         if tools:
             entry["tools"] = tools
@@ -171,6 +225,24 @@ class AgentSendTool(BaseTool):
                 content=f"Agent '{agent_id}' not found.",
                 success=False,
             )
+        try:
+            requester_id, owner_id = _spawn_identity()
+        except PermissionError as exc:
+            return ToolResult(
+                tool_name="agent_send",
+                content=str(exc),
+                success=False,
+            )
+        if not _spawn_authorized(
+            _SPAWNED_AGENTS[agent_id],
+            requester_id,
+            owner_id,
+        ):
+            return ToolResult(
+                tool_name="agent_send",
+                content=f"Agent '{agent_id}' not found.",
+                success=False,
+            )
 
         if not message:
             return ToolResult(
@@ -234,7 +306,20 @@ class AgentListTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
-        if not _SPAWNED_AGENTS:
+        try:
+            requester_id, owner_id = _spawn_identity()
+        except PermissionError as exc:
+            return ToolResult(
+                tool_name="agent_list",
+                content=str(exc),
+                success=False,
+            )
+        authorized_agents = [
+            (agent_id, info)
+            for agent_id, info in _SPAWNED_AGENTS.items()
+            if _spawn_authorized(info, requester_id, owner_id)
+        ]
+        if not authorized_agents:
             return ToolResult(
                 tool_name="agent_list",
                 content="No agents spawned.",
@@ -242,7 +327,7 @@ class AgentListTool(BaseTool):
             )
 
         agents = []
-        for agent_id, info in _SPAWNED_AGENTS.items():
+        for agent_id, info in authorized_agents:
             agents.append(
                 {
                     "agent_id": agent_id,
@@ -301,6 +386,24 @@ class AgentKillTool(BaseTool):
             )
 
         if agent_id not in _SPAWNED_AGENTS:
+            return ToolResult(
+                tool_name="agent_kill",
+                content=f"Agent '{agent_id}' not found.",
+                success=False,
+            )
+        try:
+            requester_id, owner_id = _spawn_identity()
+        except PermissionError as exc:
+            return ToolResult(
+                tool_name="agent_kill",
+                content=str(exc),
+                success=False,
+            )
+        if not _spawn_authorized(
+            _SPAWNED_AGENTS[agent_id],
+            requester_id,
+            owner_id,
+        ):
             return ToolResult(
                 tool_name="agent_kill",
                 content=f"Agent '{agent_id}' not found.",

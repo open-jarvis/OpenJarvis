@@ -76,7 +76,10 @@ OAUTH_PROVIDERS: Dict[str, OAuthProvider] = {
         token_endpoint="https://oauth2.googleapis.com/token",
         scopes=GOOGLE_ALL_SCOPES,
         setup_url="https://console.cloud.google.com/apis/credentials",
-        setup_hint="Create an OAuth 2.0 Client ID (Desktop app type)",
+        setup_hint=(
+            "Create a Web application OAuth client and add this server callback "
+            "redirect URI: http://localhost:8000/v1/connectors/<id>/oauth/callback"
+        ),
         extra_auth_params={"access_type": "offline", "prompt": "consent"},
         connector_ids=(
             "gdrive",
@@ -101,7 +104,10 @@ OAUTH_PROVIDERS: Dict[str, OAuthProvider] = {
         token_endpoint="https://www.strava.com/oauth/token",
         scopes=["activity:read_all"],
         setup_url="https://www.strava.com/settings/api",
-        setup_hint="Create an API Application (callback domain: localhost)",
+        setup_hint=(
+            "Create an API Application and add the server callback URL "
+            "http://localhost:8000/v1/connectors/strava/oauth/callback"
+        ),
         connector_ids=("strava",),
         credential_files=("strava.json",),
     ),
@@ -112,7 +118,10 @@ OAUTH_PROVIDERS: Dict[str, OAuthProvider] = {
         token_endpoint="https://accounts.spotify.com/api/token",
         scopes=["user-read-recently-played"],
         setup_url="https://developer.spotify.com/dashboard",
-        setup_hint=("Create an app, add redirect URI: http://127.0.0.1:8888/callback"),
+        setup_hint=(
+            "Create a Web app and add the server callback URI "
+            "http://localhost:8000/v1/connectors/spotify/oauth/callback"
+        ),
         callback_port=8888,
         token_auth="basic",
         connector_ids=("spotify",),
@@ -171,6 +180,14 @@ def save_client_credentials(
         existing = load_tokens(str(path)) or {}
         existing["client_id"] = client_id
         existing["client_secret"] = client_secret
+        for stale_key in (
+            "access_token",
+            "refresh_token",
+            "expires_in",
+            "token_type",
+            "token",
+        ):
+            existing.pop(stale_key, None)
         save_tokens(str(path), existing)
 
 

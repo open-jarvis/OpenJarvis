@@ -262,6 +262,30 @@ class TestToolExecutor:
         assert result.success is True
         assert result.content == "sender-333"
 
+    def test_direct_local_execution_supplies_local_requester_identity(self):
+        from openjarvis.tools.request_context import get_requester_id
+
+        class RequesterTool(BaseTool):
+            tool_id = "requester"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(name="requester", description="requester test")
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="requester",
+                    content=get_requester_id(),
+                    success=True,
+                )
+
+        result = ToolExecutor([RequesterTool()]).execute(
+            ToolCall(id="requester-local", name="requester", arguments="{}")
+        )
+
+        assert result.success is True
+        assert result.content == "rest:local"
+
     def test_injection_alert_reaches_the_audit_log(self, tmp_path):
         """A real injection hit on external tool output must be persisted.
 

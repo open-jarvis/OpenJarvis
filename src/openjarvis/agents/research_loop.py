@@ -614,7 +614,16 @@ class ResearchAgent:
         if store is None:
             return []
         try:
-            return list(store.distinct_sources())
+            namespace = getattr(self._search, "_namespace", "")
+            if namespace:
+                return list(store.distinct_sources(namespace=namespace))
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                namespace = get_requester_id()
+            except Exception:
+                namespace = ""
+            return list(store.distinct_sources(namespace=namespace or "rest:local"))
         except Exception as exc:  # noqa: BLE001
             logger.debug("distinct_sources() failed: %s", exc)
             return []

@@ -185,6 +185,62 @@ def _check_ssrf_python(url: str) -> Optional[str]:
     return None  # Safe
 
 
+def resolve_public_addresses(url: str) -> tuple[str, list[str]] | tuple[None, str]:
+    """Resolve a URL hostname once and return only public addresses.
+
+    This is used by outbound HTTP transports to pin the connection to the
+    approved DNS result instead of performing a second resolver lookup.
+    """
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    hostname = parsed.hostname
+    if not hostname:
+        return None, "No hostname in URL"
+    if hostname in _BLOCKED_HOSTS:
+        return None, f"Blocked host: {hostname} (cloud metadata endpoint)"
+
+    try:
+        literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if is_private_ip(hostname):
+            return None, f"URL resolves to private IP: {hostname}"
+        return hostname, [str(literal)]
+
+    disguised = _disguised_ipv4(hostname)
+    if disguised is not None:
+        disguised_str = str(disguised)
+        if is_private_ip(disguised_str):
+            return None, f"URL resolves to private IP: {disguised_str}"
+        return hostname, [disguised_str]
+
+    port = parsed.port
+    if port is None:
+        port = 443 if parsed.scheme.lower() == "https" else 80
+    try:
+        resolved = socket.getaddrinfo(
+            hostname,
+            port,
+            socket.AF_UNSPEC,
+            socket.SOCK_STREAM,
+        )
+    except socket.gaierror as exc:
+        return None, f"Could not resolve host: {hostname} ({exc})"
+
+    addresses: list[str] = []
+    for _family, _stype, _proto, _canonname, sockaddr in resolved:
+        ip = str(sockaddr[0])
+        if is_private_ip(ip):
+            return None, f"URL resolves to private IP: {ip}"
+        if ip not in addresses:
+            addresses.append(ip)
+    if not addresses:
+        return None, f"Could not resolve host: {hostname}"
+    return hostname, addresses
+
+
 def _disguised_ipv4(host: str) -> ipaddress.IPv4Address | None:
     """Return the canonical IPv4 for a non-standard textual form, else None.
 
@@ -206,4 +262,4 @@ def _disguised_ipv4(host: str) -> ipaddress.IPv4Address | None:
     return addr
 
 
-__all__ = ["check_ssrf", "is_private_ip"]
+__all__ = ["check_ssrf", "is_private_ip", "resolve_public_addresses"]

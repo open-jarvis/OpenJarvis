@@ -17,8 +17,81 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from openjarvis.core.paths import get_config_dir
+from openjarvis.tools.request_context import is_shared_personal_principal
 
 logger = logging.getLogger(__name__)
+
+
+def _managed_agent_owner(agent: Dict[str, Any]) -> str:
+    """Resolve a managed-agent owner from the row or authoritative config."""
+    config = dict(agent.get("config", {}) or {})
+    owner_id = str(
+        agent.get("owner_id")
+        or config.get("_openjarvis_owner_id")
+        or config.get("_openjarvis_requester_id")
+        or ""
+    ).strip()
+    return owner_id or "rest:local"
+
+
+def _managed_agent_authorized(
+    agent: Dict[str, Any],
+    requester_id: str,
+) -> bool:
+    """Owner-or-explicit-share authorization for managed-agent operations."""
+    requester_id = str(requester_id or "").strip()
+    if not requester_id:
+        return False
+    if is_shared_personal_principal(requester_id):
+        return False
+    owner_id = _managed_agent_owner(agent)
+    if requester_id == owner_id:
+        return True
+    config = dict(agent.get("config", {}) or {})
+    candidates: List[str] = []
+    for key in (
+        "_openjarvis_authorized_requesters",
+        "authorized_requesters",
+        "shared_with",
+    ):
+        value = agent.get(key) if key in agent else config.get(key)
+        if isinstance(value, (list, tuple, set)):
+            candidates.extend(str(item or "").strip() for item in value)
+        elif isinstance(value, str) and value.strip():
+            candidates.extend(item.strip() for item in value.split(",") if item.strip())
+    explicitly_shared = bool(
+        agent.get("_openjarvis_shared")
+        or agent.get("shared")
+        or agent.get("is_shared")
+        or config.get("_openjarvis_shared")
+        or config.get("shared")
+        or config.get("is_shared")
+        or agent.get("shared_with")
+        or agent.get("authorized_requesters")
+        or agent.get("_openjarvis_authorized_requesters")
+        or config.get("shared_with")
+        or config.get("authorized_requesters")
+        or config.get("_openjarvis_authorized_requesters")
+    )
+    return explicitly_shared and requester_id in candidates
+
+
+def _managed_task_authorized(
+    task: Dict[str, Any],
+    agent: Dict[str, Any],
+    requester_id: str,
+) -> bool:
+    """Task authorization for an owner or explicitly shared requester."""
+    requester_id = str(requester_id or "").strip()
+    if not requester_id or is_shared_personal_principal(requester_id):
+        return False
+    if not _managed_agent_authorized(agent, requester_id):
+        return False
+    # Explicitly shared managed agents expose their task history to every
+    # authorized requester.  Task-specific legacy inference would otherwise
+    # incorrectly hide another shared user's task after a restart.
+    return True
+
 
 _CREATE_AGENTS = """\
 CREATE TABLE IF NOT EXISTS managed_agents (
@@ -26,6 +99,7 @@ CREATE TABLE IF NOT EXISTS managed_agents (
     name            TEXT NOT NULL,
     agent_type      TEXT NOT NULL DEFAULT 'monitor_operative',
     config_json     TEXT NOT NULL DEFAULT '{}',
+    owner_id        TEXT NOT NULL DEFAULT '',
     status          TEXT NOT NULL DEFAULT 'idle',
     summary_memory  TEXT NOT NULL DEFAULT '',
     created_at      REAL NOT NULL,
@@ -41,6 +115,10 @@ CREATE TABLE IF NOT EXISTS agent_tasks (
     status          TEXT NOT NULL DEFAULT 'pending',
     progress_json   TEXT NOT NULL DEFAULT '{}',
     findings_json   TEXT NOT NULL DEFAULT '[]',
+    requester_id    TEXT,
+    owner_id        TEXT,
+    chat_id         TEXT,
+    correlation_id  TEXT,
     created_at      REAL NOT NULL
 );
 """
@@ -75,6 +153,10 @@ CREATE TABLE IF NOT EXISTS agent_messages (
     content TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'queued',
     status TEXT NOT NULL DEFAULT 'pending',
+    requester_id TEXT,
+    owner_id TEXT,
+    chat_id TEXT,
+    correlation_id TEXT,
     created_at REAL NOT NULL
 );
 """
@@ -134,6 +216,7 @@ class AgentManager:
         self._conn.commit()
         # Schema migrations for runtime columns
         _MIGRATIONS = [
+            "ALTER TABLE managed_agents ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE managed_agents ADD COLUMN total_tokens INTEGER DEFAULT 0",
             "ALTER TABLE managed_agents ADD COLUMN total_cost REAL DEFAULT 0",
             "ALTER TABLE managed_agents ADD COLUMN total_runs INTEGER DEFAULT 0",
@@ -145,12 +228,58 @@ class AgentManager:
             "ALTER TABLE managed_agents ADD COLUMN output_tokens INTEGER DEFAULT 0",
             # JSON-encoded array of {tool, arguments, result, success, latency}
             "ALTER TABLE agent_messages ADD COLUMN tool_calls TEXT",
+            "ALTER TABLE agent_messages ADD COLUMN requester_id TEXT",
+            "ALTER TABLE agent_messages ADD COLUMN owner_id TEXT",
+            "ALTER TABLE agent_messages ADD COLUMN chat_id TEXT",
+            "ALTER TABLE agent_messages ADD COLUMN correlation_id TEXT",
+            "ALTER TABLE agent_tasks ADD COLUMN requester_id TEXT",
+            "ALTER TABLE agent_tasks ADD COLUMN owner_id TEXT",
+            "ALTER TABLE agent_tasks ADD COLUMN chat_id TEXT",
+            "ALTER TABLE agent_tasks ADD COLUMN correlation_id TEXT",
         ]
         for migration in _MIGRATIONS:
             try:
                 self._conn.execute(migration)
             except sqlite3.OperationalError:
                 pass  # Column already exists
+        self._conn.commit()
+        # Restart-safe owner backfill for legacy rows.  The managed-agent
+        # owner column is authoritative; if it is empty, recover it only from
+        # the persisted agent config and never infer from a request principal.
+        rows = self._conn.execute(
+            "SELECT id, owner_id, config_json FROM managed_agents"
+        ).fetchall()
+        for row in rows:
+            owner_id = str(row["owner_id"] or "").strip()
+            if not owner_id:
+                try:
+                    config = (
+                        json.loads(row["config_json"]) if row["config_json"] else {}
+                    )
+                except Exception:
+                    config = {}
+                owner_id = str(
+                    config.get("_openjarvis_owner_id")
+                    or config.get("_openjarvis_requester_id")
+                    or ""
+                ).strip()
+                if owner_id and not is_shared_personal_principal(owner_id):
+                    self._conn.execute(
+                        "UPDATE managed_agents SET owner_id = ? WHERE id = ?",
+                        (owner_id, row["id"]),
+                    )
+        self._conn.execute(
+            "UPDATE agent_messages "
+            "SET owner_id = (SELECT owner_id FROM managed_agents "
+            "WHERE managed_agents.id = agent_messages.agent_id) "
+            "WHERE owner_id IS NULL OR TRIM(owner_id) = ''"
+        )
+        self._conn.execute(
+            "UPDATE agent_tasks "
+            "SET owner_id = (SELECT owner_id FROM managed_agents "
+            "WHERE managed_agents.id = agent_tasks.agent_id) "
+            "WHERE owner_id IS NULL OR TRIM(owner_id) = ''"
+        )
         self._conn.commit()
         # Only the authoritative long-running process (the API server, which
         # owns the scheduler) may sweep running→idle on boot. Short-lived CLI
@@ -202,39 +331,155 @@ class AgentManager:
         name: str,
         agent_type: str = "monitor_operative",
         config: Optional[Dict[str, Any]] = None,
+        *,
+        owner_id: str = "",
     ) -> Dict[str, Any]:
         agent_id = uuid.uuid4().hex[:12]
         now = time.time()
         config = dict(config or {})
+        owner_id = str(owner_id or "").strip()
+        if not owner_id:
+            owner_id = str(
+                config.get("_openjarvis_owner_id")
+                or config.get("_openjarvis_requester_id")
+                or "rest:local"
+            ).strip()
+        if is_shared_personal_principal(owner_id):
+            raise PermissionError(
+                "Shared or synthetic principals cannot own personal managed agents"
+            )
+        config.setdefault("_openjarvis_owner_id", owner_id)
+        config.setdefault("_openjarvis_requester_id", owner_id)
+        config.setdefault("_openjarvis_chat_id", f"rest:{owner_id}")
+        config.setdefault("_openjarvis_correlation_id", uuid.uuid4().hex)
         config_json = json.dumps(config)
         self._conn.execute(
             "INSERT INTO managed_agents"
-            " (id, name, agent_type, config_json,"
+            " (id, name, agent_type, config_json, owner_id,"
             " status, summary_memory, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, 'idle', '', ?, ?)",
-            (agent_id, name, agent_type, config_json, now, now),
+            " VALUES (?, ?, ?, ?, ?, 'idle', '', ?, ?)",
+            (agent_id, name, agent_type, config_json, owner_id, now, now),
         )
         self._conn.commit()
         return self.get_agent(agent_id)  # type: ignore[return-value]
 
     @_db_locked
-    def list_agents(self, include_archived: bool = False) -> List[Dict[str, Any]]:
+    def list_agents(
+        self,
+        include_archived: bool = False,
+        *,
+        requester_id: str = "",
+    ) -> List[Dict[str, Any]]:
         query = "SELECT * FROM managed_agents"
+        params: List[Any] = []
         if not include_archived:
             query += " WHERE status != 'archived'"
         query += " ORDER BY updated_at DESC"
-        rows = self._conn.execute(query).fetchall()
-        return [self._row_to_agent(r) for r in rows]
+        rows = self._conn.execute(query, params).fetchall()
+        agents = [self._row_to_agent(r) for r in rows]
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if is_shared_personal_principal(requester_id):
+                return []
+            agents = [
+                agent
+                for agent in agents
+                if _managed_agent_authorized(agent, requester_id)
+            ]
+        return agents
 
     @_db_locked
-    def get_agent(self, agent_id: str) -> Optional[Dict[str, Any]]:
+    def get_agent(
+        self,
+        agent_id: str,
+        *,
+        requester_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
             "SELECT * FROM managed_agents WHERE id = ?", (agent_id,)
         ).fetchone()
-        return self._row_to_agent(row) if row else None
+        if row is None:
+            return None
+        agent = self._row_to_agent(row)
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if is_shared_personal_principal(requester_id):
+                return None
+            if not _managed_agent_authorized(agent, requester_id):
+                return None
+        return agent
 
     @_db_locked
-    def update_agent(self, agent_id: str, **kwargs: Any) -> Dict[str, Any]:
+    def update_agent(
+        self,
+        agent_id: str,
+        *,
+        requester_id: str = "",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal managed agents"
+                )
+            existing = self.get_agent(agent_id)
+            if existing is None:
+                return None  # type: ignore[return-value]
+            if not _managed_agent_authorized(existing, requester_id):
+                raise PermissionError("Agent owner does not match requester")
+            owner_id = _managed_agent_owner(existing)
+            if requester_id != owner_id:
+                mutating_status = "status" in kwargs
+                mutating_owner_or_share = any(
+                    key in kwargs
+                    for key in (
+                        "owner_id",
+                        "_openjarvis_owner_id",
+                        "_openjarvis_shared",
+                        "shared",
+                        "is_shared",
+                        "shared_with",
+                        "authorized_requesters",
+                        "_openjarvis_authorized_requesters",
+                    )
+                )
+                if mutating_status or mutating_owner_or_share:
+                    raise PermissionError(
+                        "Shared requester cannot mutate agent lifecycle or "
+                        "owner/share fields"
+                    )
+                if "config" in kwargs:
+                    incoming = dict(kwargs.get("config") or {})
+                    current = dict(existing.get("config", {}) or {})
+                    protected_keys = (
+                        "_openjarvis_owner_id",
+                        "_openjarvis_requester_id",
+                        "_openjarvis_shared",
+                        "shared",
+                        "is_shared",
+                        "shared_with",
+                        "authorized_requesters",
+                        "_openjarvis_authorized_requesters",
+                    )
+                    for key in protected_keys:
+                        incoming_value = incoming.get(key, "__missing__")
+                        current_value = current.get(key, "__missing__")
+                        if (
+                            incoming_value != "__missing__"
+                            and incoming_value != current_value
+                        ):
+                            raise PermissionError(
+                                "Shared requester cannot mutate agent "
+                                "owner/share fields"
+                            )
+                    sanitized = dict(incoming)
+                    for key in protected_keys:
+                        sanitized.pop(key, None)
+                    for key in protected_keys:
+                        if key in current:
+                            sanitized[key] = current[key]
+                    kwargs["config"] = sanitized
         sets: List[str] = []
         vals: List[Any] = []
         for key in ("name", "agent_type", "status", "current_activity"):
@@ -282,19 +527,36 @@ class AgentManager:
         return self.get_agent(agent_id)  # type: ignore[return-value]
 
     @_db_locked
-    def delete_agent(self, agent_id: str) -> None:
-        self._set_status(agent_id, "archived")
+    def delete_agent(self, agent_id: str, *, requester_id: str = "") -> None:
+        self._set_status(agent_id, "archived", requester_id=requester_id)
 
     @_db_locked
-    def pause_agent(self, agent_id: str) -> None:
-        self._set_status(agent_id, "paused")
+    def pause_agent(self, agent_id: str, *, requester_id: str = "") -> None:
+        self._set_status(agent_id, "paused", requester_id=requester_id)
 
     @_db_locked
-    def resume_agent(self, agent_id: str) -> None:
-        self._set_status(agent_id, "idle")
+    def resume_agent(self, agent_id: str, *, requester_id: str = "") -> None:
+        self._set_status(agent_id, "idle", requester_id=requester_id)
 
     @_db_locked
-    def _set_status(self, agent_id: str, status: str) -> None:
+    def _set_status(
+        self,
+        agent_id: str,
+        status: str,
+        *,
+        requester_id: str = "",
+    ) -> None:
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal managed agents"
+                )
+            existing = self.get_agent(agent_id)
+            if existing is None:
+                raise KeyError("Agent not found")
+            if not _managed_agent_authorized(existing, requester_id):
+                raise PermissionError("Agent owner does not match requester")
         self._conn.execute(
             "UPDATE managed_agents SET status = ?, updated_at = ? WHERE id = ?",
             (status, time.time(), agent_id),
@@ -304,7 +566,7 @@ class AgentManager:
     # ── Tick concurrency guard ────────────────────────────────────
 
     @_db_locked
-    def start_tick(self, agent_id: str) -> None:
+    def start_tick(self, agent_id: str, *, requester_id: str = "") -> None:
         """Mark agent as running. Raises ValueError if already running.
 
         A row that has been ``running`` longer than ``_STALE_TICK_SECONDS``
@@ -318,6 +580,17 @@ class AgentManager:
         conditional update lets SQLite choose exactly one winner, including
         when workers use separate connections or processes.
         """
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot run personal managed agents"
+                )
+            agent = self.get_agent(agent_id)
+            if agent is None:
+                raise KeyError("Agent not found")
+            if not _managed_agent_authorized(agent, requester_id):
+                raise PermissionError("Agent owner does not match requester")
         while True:
             now = time.time()
             stale_before = now - self._STALE_TICK_SECONDS
@@ -462,22 +735,85 @@ class AgentManager:
 
     @_db_locked
     def create_task(
-        self, agent_id: str, description: str, status: str = "pending"
+        self,
+        agent_id: str,
+        description: str,
+        status: str = "pending",
+        *,
+        requester_id: str | None = None,
+        owner_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
     ) -> Dict[str, Any]:
         task_id = uuid.uuid4().hex[:12]
         now = time.time()
+        if requester_id is None:
+            requester_id = "rest:local"
+        requester_id = str(requester_id or "").strip() or None
+        if requester_id and is_shared_personal_principal(requester_id):
+            raise PermissionError(
+                "Shared API-key principals cannot create personal agent tasks"
+            )
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            raise KeyError("Agent not found")
+        authoritative_owner_id = _managed_agent_owner(agent)
+        owner_id = str(owner_id or "").strip() or authoritative_owner_id
+        if owner_id != authoritative_owner_id:
+            raise PermissionError("Task owner does not match managed-agent owner")
+        if owner_id and is_shared_personal_principal(owner_id):
+            raise PermissionError(
+                "Shared or synthetic principals cannot own personal agent tasks"
+            )
+        if requester_id:
+            if (
+                not _managed_agent_authorized(agent, requester_id)
+                and authoritative_owner_id != "rest:local"
+            ):
+                raise PermissionError("Task agent owner does not match requester")
+        chat_id = str(chat_id or "").strip() or None
+        correlation_id = str(correlation_id or "").strip() or None
+        if requester_id and not chat_id:
+            chat_id = f"rest:{requester_id}"
+        if requester_id and not correlation_id:
+            correlation_id = uuid.uuid4().hex
         self._conn.execute(
-            "INSERT INTO agent_tasks (id, agent_id, description, status, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (task_id, agent_id, description, status, now),
+            "INSERT INTO agent_tasks "
+            "(id, agent_id, description, status, requester_id, chat_id, "
+            " correlation_id, owner_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                agent_id,
+                description,
+                status,
+                requester_id,
+                chat_id,
+                correlation_id,
+                owner_id,
+                now,
+            ),
         )
         self._conn.commit()
         return self._get_task(task_id)  # type: ignore[return-value]
 
     @_db_locked
     def list_tasks(
-        self, agent_id: str, status: Optional[str] = None
+        self,
+        agent_id: str,
+        status: Optional[str] = None,
+        *,
+        requester_id: str = "",
     ) -> List[Dict[str, Any]]:
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            return []
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                return []
+            if not _managed_agent_authorized(agent, requester_id):
+                return []
         query = "SELECT * FROM agent_tasks WHERE agent_id = ?"
         params: List[Any] = [agent_id]
         if status:
@@ -485,16 +821,69 @@ class AgentManager:
             params.append(status)
         query += " ORDER BY created_at DESC"
         rows = self._conn.execute(query, params).fetchall()
-        return [self._row_to_task(r) for r in rows]
+        tasks = [self._row_to_task(r) for r in rows]
+        if requester_id:
+            tasks = [
+                task
+                for task in tasks
+                if _managed_task_authorized(task, agent, requester_id)
+            ]
+        return tasks
 
     @_db_locked
-    def update_task(self, task_id: str, **kwargs: Any) -> Dict[str, Any]:
+    def update_task(
+        self,
+        task_id: str,
+        requester_id: str = "",
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal tasks"
+                )
+            existing = self._get_task(task_id)
+            if existing is None:
+                return None  # type: ignore[return-value]
+            agent = self.get_agent(str(existing.get("agent_id") or "").strip())
+            if agent is None or not _managed_agent_authorized(agent, requester_id):
+                raise PermissionError("Task agent owner does not match requester")
+            if not _managed_task_authorized(existing, agent, requester_id):
+                raise PermissionError("Task requester/owner does not match requester")
+            owner_id = _managed_agent_owner(agent)
+            if requester_id != owner_id:
+                for key in (
+                    "owner_id",
+                    "requester_id",
+                    "_openjarvis_owner_id",
+                    "_openjarvis_requester_id",
+                ):
+                    if key in kwargs:
+                        raise PermissionError(
+                            "Shared requester cannot mutate task owner/requester fields"
+                        )
+        if "owner_id" in kwargs:
+            existing = self._get_task(task_id)
+            if existing is not None:
+                agent = self.get_agent(str(existing.get("agent_id") or "").strip())
+                if agent is not None:
+                    authoritative_owner = _managed_agent_owner(agent)
+                    requested_owner = str(kwargs.get("owner_id") or "").strip()
+                    if requested_owner and requested_owner != authoritative_owner:
+                        raise PermissionError(
+                            "Task owner does not match managed-agent owner"
+                        )
         sets: List[str] = []
         vals: List[Any] = []
         for key in ("description", "status"):
             if key in kwargs:
                 sets.append(f"{key} = ?")
                 vals.append(kwargs[key])
+        for key in ("requester_id", "chat_id", "correlation_id", "owner_id"):
+            if key in kwargs:
+                sets.append(f"{key} = ?")
+                vals.append(str(kwargs[key] or "").strip() or None)
         if "progress" in kwargs:
             sets.append("progress_json = ?")
             vals.append(json.dumps(kwargs["progress"]))
@@ -511,16 +900,53 @@ class AgentManager:
         return self._get_task(task_id)  # type: ignore[return-value]
 
     @_db_locked
-    def delete_task(self, task_id: str) -> None:
+    def delete_task(self, task_id: str, requester_id: str = "") -> None:
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal tasks"
+                )
+            existing = self._get_task(task_id)
+            if existing is None:
+                raise KeyError("Task not found")
+            agent = self.get_agent(str(existing.get("agent_id") or "").strip())
+            if agent is None or not _managed_agent_authorized(agent, requester_id):
+                raise PermissionError("Task agent owner does not match requester")
+            if not _managed_task_authorized(existing, agent, requester_id):
+                raise PermissionError("Task requester/owner does not match requester")
         self._conn.execute("DELETE FROM agent_tasks WHERE id = ?", (task_id,))
         self._conn.commit()
 
     @_db_locked
-    def _get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+    def _get_task(
+        self,
+        task_id: str,
+        *,
+        requester_id: str = "",
+        agent_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
             "SELECT * FROM agent_tasks WHERE id = ?", (task_id,)
         ).fetchone()
-        return self._row_to_task(row) if row else None
+        if row is None:
+            return None
+        task = self._row_to_task(row)
+        task_agent_id = str(task.get("agent_id") or "").strip()
+        if agent_id and task_agent_id != str(agent_id).strip():
+            return None
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if is_shared_personal_principal(requester_id):
+                return None
+            agent = self.get_agent(task_agent_id)
+            if agent is None:
+                return None
+            if not _managed_agent_authorized(agent, requester_id):
+                return None
+            if not _managed_task_authorized(task, agent, requester_id):
+                return None
+        return task
 
     # ── Channel bindings ──────────────────────────────────────────
 
@@ -531,7 +957,22 @@ class AgentManager:
         channel_type: str,
         config: Optional[Dict[str, Any]] = None,
         routing_mode: str = "dedicated",
+        *,
+        requester_id: str = "",
     ) -> Dict[str, Any]:
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate channel bindings"
+                )
+            agent = self.get_agent(agent_id)
+            if agent is None:
+                raise KeyError("Agent not found")
+            if requester_id != _managed_agent_owner(agent):
+                raise PermissionError(
+                    "Only the managed-agent owner can mutate channel bindings"
+                )
         binding_id = uuid.uuid4().hex[:12]
         session_id = uuid.uuid4().hex[:16]
         config_json = json.dumps(config or {})
@@ -545,14 +986,47 @@ class AgentManager:
         return self._get_binding(binding_id)  # type: ignore[return-value]
 
     @_db_locked
-    def list_channel_bindings(self, agent_id: str) -> List[Dict[str, Any]]:
+    def list_channel_bindings(
+        self,
+        agent_id: str,
+        *,
+        requester_id: str = "",
+    ) -> List[Dict[str, Any]]:
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                return []
+            agent = self.get_agent(agent_id)
+            if agent is None or not _managed_agent_authorized(agent, requester_id):
+                return []
         rows = self._conn.execute(
             "SELECT * FROM channel_bindings WHERE agent_id = ?", (agent_id,)
         ).fetchall()
         return [self._row_to_binding(r) for r in rows]
 
     @_db_locked
-    def unbind_channel(self, binding_id: str) -> None:
+    def unbind_channel(
+        self,
+        binding_id: str,
+        *,
+        requester_id: str = "",
+    ) -> None:
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate channel bindings"
+                )
+            binding = self._get_binding(binding_id)
+            if binding is None:
+                raise KeyError("Channel binding not found")
+            agent = self.get_agent(str(binding.get("agent_id") or "").strip())
+            if agent is None:
+                raise KeyError("Agent not found")
+            if requester_id != _managed_agent_owner(agent):
+                raise PermissionError(
+                    "Only the managed-agent owner can mutate channel bindings"
+                )
         self._conn.execute("DELETE FROM channel_bindings WHERE id = ?", (binding_id,))
         self._conn.commit()
 
@@ -620,7 +1094,12 @@ class AgentManager:
         return templates
 
     def create_from_template(
-        self, template_id: str, name: str, overrides: Optional[Dict[str, Any]] = None
+        self,
+        template_id: str,
+        name: str,
+        overrides: Optional[Dict[str, Any]] = None,
+        *,
+        owner_id: str = "",
     ) -> Dict[str, Any]:
         """Create an agent from a template with optional overrides."""
         templates = self.list_templates()
@@ -641,20 +1120,83 @@ class AgentManager:
                 instruction=instruction or "(No specific instruction provided)",
             )
 
-        return self.create_agent(name=name, agent_type=agent_type, config=config)
+        if owner_id:
+            owner_id = str(owner_id).strip()
+            if is_shared_personal_principal(owner_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot own personal managed agents"
+                )
+            config["_openjarvis_owner_id"] = owner_id
+            config["_openjarvis_requester_id"] = owner_id
+        return self.create_agent(
+            name=name,
+            agent_type=agent_type,
+            config=config,
+            owner_id=owner_id,
+        )
 
     # ── Message queue ─────────────────────────────────────────────
 
     @_db_locked
-    def send_message(self, agent_id: str, content: str, mode: str = "queued") -> dict:
+    def send_message(
+        self,
+        agent_id: str,
+        content: str,
+        mode: str = "queued",
+        *,
+        requester_id: str | None = None,
+        owner_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
+    ) -> dict:
         msg_id = uuid4().hex[:16]
         now = time.time()
+        if requester_id is None:
+            requester_id = "rest:local"
+        requester_id = str(requester_id or "").strip() or None
+        if requester_id and is_shared_personal_principal(requester_id):
+            raise PermissionError(
+                "Shared API-key principals cannot create personal agent messages"
+            )
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            raise KeyError("Agent not found")
+        authoritative_owner_id = _managed_agent_owner(agent)
+        owner_id = str(owner_id or "").strip() or authoritative_owner_id
+        if owner_id != authoritative_owner_id:
+            raise PermissionError("Message owner does not match managed-agent owner")
+        if is_shared_personal_principal(owner_id):
+            raise PermissionError(
+                "Shared or synthetic principals cannot own personal agent messages"
+            )
+        if requester_id:
+            if (
+                not _managed_agent_authorized(agent, requester_id)
+                and authoritative_owner_id != "rest:local"
+            ):
+                raise PermissionError("Message agent owner does not match requester")
+        chat_id = str(chat_id or "").strip() or None
+        correlation_id = str(correlation_id or "").strip() or None
         _sql = (
             "INSERT INTO agent_messages"
-            " (id, agent_id, direction, content, mode, status, created_at)"
-            " VALUES (?, ?, 'user_to_agent', ?, ?, 'pending', ?)"
+            " (id, agent_id, direction, content, mode, status,"
+            " requester_id, owner_id, chat_id, correlation_id, created_at)"
+            " VALUES (?, ?, 'user_to_agent', ?, ?, 'pending', ?, ?, ?, ?, ?)"
         )
-        self._conn.execute(_sql, (msg_id, agent_id, content, mode, now))
+        self._conn.execute(
+            _sql,
+            (
+                msg_id,
+                agent_id,
+                content,
+                mode,
+                requester_id,
+                owner_id,
+                chat_id,
+                correlation_id,
+                now,
+            ),
+        )
         self._conn.commit()
         return {
             "id": msg_id,
@@ -663,6 +1205,10 @@ class AgentManager:
             "content": content,
             "mode": mode,
             "status": "pending",
+            "requester_id": requester_id,
+            "owner_id": owner_id,
+            "chat_id": chat_id,
+            "correlation_id": correlation_id,
             "created_at": now,
         }
 
@@ -672,6 +1218,11 @@ class AgentManager:
         agent_id: str,
         content: str,
         tool_calls: Optional[list] = None,
+        *,
+        requester_id: str = "",
+        owner_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
     ) -> dict:
         """Store an agent-to-user response message.
 
@@ -683,12 +1234,48 @@ class AgentManager:
         msg_id = uuid4().hex[:16]
         now = time.time()
         tool_calls_json = json.dumps(tool_calls) if tool_calls else None
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            raise KeyError("Agent not found")
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            requester_id = _managed_agent_owner(agent)
+        if requester_id and is_shared_personal_principal(requester_id):
+            raise PermissionError(
+                "Shared API-key principals cannot store personal agent responses"
+            )
+        owner_id = str(owner_id or "").strip() or _managed_agent_owner(agent)
+        authoritative_owner_id = _managed_agent_owner(agent)
+        if owner_id != authoritative_owner_id:
+            raise PermissionError("Response owner does not match managed-agent owner")
+        if is_shared_personal_principal(owner_id):
+            raise PermissionError(
+                "Shared or synthetic principals cannot own personal agent responses"
+            )
+        if (
+            not _managed_agent_authorized(agent, requester_id)
+            and owner_id != "rest:local"
+        ):
+            raise PermissionError("Response agent owner does not match requester")
+        chat_id = str(chat_id or "").strip() or None
+        correlation_id = str(correlation_id or "").strip() or None
         self._conn.execute(
             "INSERT INTO agent_messages"
             " (id, agent_id, direction, content, mode, status, created_at,"
-            " tool_calls)"
-            " VALUES (?, ?, 'agent_to_user', ?, 'immediate', 'delivered', ?, ?)",
-            (msg_id, agent_id, content, now, tool_calls_json),
+            " tool_calls, requester_id, owner_id, chat_id, correlation_id)"
+            " VALUES (?, ?, 'agent_to_user', ?, 'immediate', 'delivered', ?, ?,"
+            " ?, ?, ?, ?)",
+            (
+                msg_id,
+                agent_id,
+                content,
+                now,
+                tool_calls_json,
+                requester_id,
+                owner_id,
+                chat_id,
+                correlation_id,
+            ),
         )
         self._conn.commit()
         return {
@@ -700,45 +1287,208 @@ class AgentManager:
             "status": "delivered",
             "created_at": now,
             "tool_calls": tool_calls or None,
+            "requester_id": requester_id,
+            "owner_id": owner_id,
+            "chat_id": chat_id,
+            "correlation_id": correlation_id,
         }
 
     @_db_locked
-    def list_messages(self, agent_id: str, limit: int = 50) -> list[dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM agent_messages"
-            " WHERE agent_id = ? ORDER BY created_at DESC LIMIT ?",
-            (agent_id, limit),
-        ).fetchall()
+    def list_messages(
+        self,
+        agent_id: str,
+        limit: int = 50,
+        *,
+        requester_id: str = "",
+    ) -> list[dict]:
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            return []
+        limit = max(1, min(500, int(limit)))
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                return []
+            owner_id = _managed_agent_owner(agent)
+            if not _managed_agent_authorized(agent, requester_id):
+                return []
+            if requester_id == owner_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_messages"
+                    " WHERE agent_id = ? AND owner_id = ?"
+                    " ORDER BY created_at DESC LIMIT ?",
+                    (agent_id, owner_id, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_messages"
+                    " WHERE agent_id = ? "
+                    " AND requester_id = ? "
+                    " AND (owner_id = ? OR owner_id IS NULL)"
+                    " ORDER BY created_at DESC LIMIT ?",
+                    (agent_id, requester_id, owner_id, limit),
+                ).fetchall()
+        else:
+            owner_id = _managed_agent_owner(agent)
+            if is_shared_personal_principal(owner_id):
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM agent_messages"
+                " WHERE agent_id = ? AND owner_id = ? "
+                " ORDER BY created_at DESC LIMIT ?",
+                (agent_id, owner_id, limit),
+            ).fetchall()
         return [self._row_to_message(r) for r in rows]
 
     @_db_locked
-    def get_pending_messages(self, agent_id: str) -> list[dict]:
+    def get_pending_messages(
+        self,
+        agent_id: str,
+        *,
+        requester_id: str = "",
+    ) -> list[dict]:
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            return []
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if is_shared_personal_principal(requester_id):
+                return []
+            owner_id = _managed_agent_owner(agent)
+            if (
+                not _managed_agent_authorized(agent, requester_id)
+                and owner_id != "rest:local"
+            ):
+                return []
+            if requester_id == owner_id:
+                # The owner tick may also drain explicit-share messages.  Keep
+                # each message's requester_id so the response is stored under
+                # the shared requester while owner_id remains the agent owner.
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_messages"
+                    " WHERE agent_id = ? AND direction = 'user_to_agent'"
+                    " AND status = 'pending' AND owner_id = ?"
+                    " ORDER BY created_at ASC",
+                    (agent_id, owner_id),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_messages"
+                    " WHERE agent_id = ? AND direction = 'user_to_agent'"
+                    " AND status = 'pending' AND requester_id = ?"
+                    " AND owner_id = ?"
+                    " ORDER BY created_at ASC",
+                    (agent_id, requester_id, owner_id),
+                ).fetchall()
+        else:
+            owner_id = _managed_agent_owner(agent)
+            if is_shared_personal_principal(owner_id):
+                return []
+            rows = self._conn.execute(
+                "SELECT * FROM agent_messages"
+                " WHERE agent_id = ? AND direction = 'user_to_agent'"
+                " AND status = 'pending' AND owner_id = ?"
+                " ORDER BY created_at ASC",
+                (agent_id, owner_id),
+            ).fetchall()
+        return [self._row_to_message(r) for r in rows]
+
+    @_db_locked
+    def get_ownerless_pending_messages(self, agent_id: str) -> list[dict]:
+        """Return invalid pending rows that must never be inferred as identity."""
         rows = self._conn.execute(
-            "SELECT * FROM agent_messages"
-            " WHERE agent_id = ? AND direction = 'user_to_agent'"
-            " AND status = 'pending' ORDER BY created_at ASC",
+            "SELECT * FROM agent_messages "
+            "WHERE agent_id = ? "
+            "AND direction = 'user_to_agent' "
+            "AND status = 'pending' "
+            "AND (requester_id IS NULL OR TRIM(requester_id) = '') "
+            "ORDER BY created_at ASC",
             (agent_id,),
         ).fetchall()
         return [self._row_to_message(r) for r in rows]
 
     @_db_locked
-    def mark_message_delivered(self, message_id: str) -> None:
-        self._conn.execute(
-            "UPDATE agent_messages SET status = 'delivered' WHERE id = ?",
-            (message_id,),
-        )
+    def mark_message_delivered(
+        self,
+        message_id: str,
+        requester_id: str = "",
+    ) -> None:
+        if requester_id:
+            requester_id = str(requester_id).strip()
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal agent messages"
+                )
+            self._conn.execute(
+                "UPDATE agent_messages SET status = 'delivered' "
+                "WHERE id = ? AND requester_id = ?",
+                (message_id, requester_id),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE agent_messages SET status = 'delivered' WHERE id = ?",
+                (message_id,),
+            )
         self._conn.commit()
 
     @_db_locked
-    def add_agent_response(self, agent_id: str, content: str) -> dict:
+    def add_agent_response(
+        self,
+        agent_id: str,
+        content: str,
+        *,
+        requester_id: str = "",
+        owner_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
+    ) -> dict:
         msg_id = uuid4().hex[:16]
         now = time.time()
+        agent = self.get_agent(agent_id)
+        if agent is None:
+            raise KeyError("Agent not found")
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            requester_id = _managed_agent_owner(agent)
+        if requester_id and is_shared_personal_principal(requester_id):
+            raise PermissionError(
+                "Shared API-key principals cannot store personal agent responses"
+            )
+        owner_id = str(owner_id or "").strip() or _managed_agent_owner(agent)
+        authoritative_owner_id = _managed_agent_owner(agent)
+        if owner_id != authoritative_owner_id:
+            raise PermissionError("Response owner does not match managed-agent owner")
+        if is_shared_personal_principal(owner_id):
+            raise PermissionError(
+                "Shared or synthetic principals cannot own personal agent responses"
+            )
+        if (
+            not _managed_agent_authorized(agent, requester_id)
+            and owner_id != "rest:local"
+        ):
+            raise PermissionError("Response agent owner does not match requester")
+        chat_id = str(chat_id or "").strip() or None
+        correlation_id = str(correlation_id or "").strip() or None
         _sql = (
             "INSERT INTO agent_messages"
-            " (id, agent_id, direction, content, mode, status, created_at)"
-            " VALUES (?, ?, 'agent_to_user', ?, 'immediate', 'responded', ?)"
+            " (id, agent_id, direction, content, mode, status,"
+            " requester_id, owner_id, chat_id, correlation_id, created_at)"
+            " VALUES (?, ?, 'agent_to_user', ?, 'immediate', 'responded',"
+            " ?, ?, ?, ?, ?)"
         )
-        self._conn.execute(_sql, (msg_id, agent_id, content, now))
+        self._conn.execute(
+            _sql,
+            (
+                msg_id,
+                agent_id,
+                content,
+                requester_id,
+                owner_id,
+                chat_id,
+                correlation_id,
+                now,
+            ),
+        )
         self._conn.commit()
         return {
             "id": msg_id,
@@ -748,6 +1498,10 @@ class AgentManager:
             "mode": "immediate",
             "status": "responded",
             "created_at": now,
+            "requester_id": requester_id,
+            "owner_id": owner_id,
+            "chat_id": chat_id,
+            "correlation_id": correlation_id,
         }
 
     @staticmethod
@@ -771,6 +1525,10 @@ class AgentManager:
             "status": row["status"],
             "created_at": row["created_at"],
             "tool_calls": tool_calls,
+            "requester_id": str(row["requester_id"] or "").strip() or None,
+            "owner_id": str(row["owner_id"] or "").strip() or None,
+            "chat_id": str(row["chat_id"] or "").strip() or None,
+            "correlation_id": str(row["correlation_id"] or "").strip() or None,
         }
 
     # ── Learning log ──────────────────────────────────────────
@@ -825,11 +1583,24 @@ class AgentManager:
     @staticmethod
     def _row_to_agent(row: sqlite3.Row) -> Dict[str, Any]:
         config_raw = row["config_json"]
+        config = json.loads(config_raw) if config_raw else {}
+        owner_id = ""
+        try:
+            owner_id = str(row["owner_id"] or "").strip()
+        except (IndexError, KeyError):
+            pass
+        if not owner_id:
+            owner_id = str(
+                config.get("_openjarvis_owner_id")
+                or config.get("_openjarvis_requester_id")
+                or ""
+            ).strip()
         return {
             "id": row["id"],
             "name": row["name"],
             "agent_type": row["agent_type"],
-            "config": json.loads(config_raw) if config_raw else {},
+            "config": config,
+            "owner_id": owner_id or None,
             "status": row["status"],
             "summary_memory": row["summary_memory"] or "",
             "created_at": row["created_at"],
@@ -857,6 +1628,10 @@ class AgentManager:
             "progress": json.loads(progress_raw) if progress_raw else {},
             "findings": json.loads(findings_raw) if findings_raw else [],
             "created_at": row["created_at"],
+            "requester_id": str(row["requester_id"] or "").strip() or None,
+            "owner_id": str(row["owner_id"] or "").strip() or None,
+            "chat_id": str(row["chat_id"] or "").strip() or None,
+            "correlation_id": str(row["correlation_id"] or "").strip() or None,
         }
 
     @staticmethod

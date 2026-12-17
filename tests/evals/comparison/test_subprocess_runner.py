@@ -150,6 +150,19 @@ class TestRunOneShot:
 
 
 class TestEnergySampler:
+    @pytest.mark.parametrize(
+        "exception",
+        [PermissionError("denied"), OSError("unavailable"), ValueError("bad")],
+    )
+    def test_try_start_rapl_returns_none_on_probe_errors(
+        self,
+        exception: Exception,
+    ) -> None:
+        from openjarvis.evals.backends.external import _subprocess_runner as m
+
+        with patch.object(Path, "exists", side_effect=exception):
+            assert m._try_start_rapl() is None
+
     def test_fallback_chain_reaches_unavailable(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

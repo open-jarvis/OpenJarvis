@@ -135,6 +135,38 @@ class TestAgentManagerRoutes:
         assert resp.status_code == 200
         assert resp.json()["id"] == agent_id
 
+    def test_alice_agent_is_not_visible_to_local_or_bob_owner(
+        self,
+        manager,
+        client,
+    ):
+        alice = manager.create_agent(
+            name="Alice private",
+            owner_id="alice",
+        )
+        bob = manager.create_agent(
+            name="Bob private",
+            owner_id="bob",
+        )
+
+        assert client.get(f"/v1/managed-agents/{alice['id']}").status_code == 404
+        assert client.get(f"/v1/managed-agents/{bob['id']}").status_code == 404
+
+        alice_task = manager.create_task(
+            alice["id"],
+            "Alice task",
+            requester_id="alice",
+        )
+        assert (
+            client.get(
+                f"/v1/managed-agents/{alice['id']}/tasks/{alice_task['id']}"
+            ).status_code
+            == 404
+        )
+        assert (
+            client.get(f"/v1/managed-agents/{alice['id']}/messages").status_code == 404
+        )
+
     def test_get_agent_not_found(self, client):
         resp = client.get("/v1/managed-agents/nonexistent")
         assert resp.status_code == 404
@@ -287,6 +319,73 @@ class TestAgentManagerRoutes:
             json={"content": "hello", "stream": True},
         )
         assert res.status_code == 404
+
+    def test_trace_routes_are_requester_scoped(self, manager, monkeypatch, tmp_path):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from openjarvis.core.types import Trace
+        from openjarvis.server.agent_manager_routes import create_agent_manager_router
+        from openjarvis.traces.store import TraceStore
+
+        app = FastAPI()
+        routers = create_agent_manager_router(manager)
+        for router in routers:
+            app.include_router(router)
+        app.state.api_key = "test-key"
+
+        @app.middleware("http")
+        async def requester_identity(request, call_next):
+            request.state.requester_id = request.headers.get("X-Test-Principal", "")
+            return await call_next(request)
+
+        traces_db = tmp_path / "traces.db"
+        monkeypatch.setattr(
+            "openjarvis.core.config.load_config",
+            lambda: SimpleNamespace(traces=SimpleNamespace(db_path=str(traces_db))),
+        )
+
+        agent = manager.create_agent(name="trace-agent", owner_id="alice")
+        store = TraceStore(traces_db)
+        try:
+            store.save(
+                Trace(
+                    trace_id="trace-alice",
+                    agent=agent["id"],
+                    query="alice trace",
+                    result="a",
+                    owner_id="alice",
+                    requester_id="alice",
+                )
+            )
+            store.save(
+                Trace(
+                    trace_id="trace-bob",
+                    agent=agent["id"],
+                    query="bob trace",
+                    result="b",
+                    owner_id="bob",
+                    requester_id="bob",
+                )
+            )
+        finally:
+            store.close()
+
+        client = TestClient(app)
+        traces_resp = client.get(
+            f"/v1/managed-agents/{agent['id']}/traces",
+            headers={"X-Test-Principal": "alice"},
+        )
+        assert traces_resp.status_code == 200
+        trace_ids = {item["id"] for item in traces_resp.json()["traces"]}
+        assert "trace-alice" in trace_ids
+        assert "trace-bob" not in trace_ids
+
+        cross_owner = client.get(
+            f"/v1/managed-agents/{agent['id']}/traces/trace-bob",
+            headers={"X-Test-Principal": "alice"},
+        )
+        assert cross_owner.status_code == 404
 
     @pytest.mark.parametrize("route_kind", ["run", "immediate"])
     def test_remote_tick_facade_carries_policy_and_limiter(

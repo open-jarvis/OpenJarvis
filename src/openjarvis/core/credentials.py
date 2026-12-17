@@ -169,7 +169,9 @@ def save_credential(
         creds[tool_name][key] = stripped
         _write_credentials(creds, p)
 
-    os.environ[key] = stripped
+    env_value = str(os.environ.get(key, "") or "").strip()
+    if not env_value:
+        os.environ[key] = stripped
 
 
 def delete_credential(
@@ -185,12 +187,18 @@ def delete_credential(
         creds = load_credentials(path=p)
         tool_creds = creds.get(tool_name)
         if tool_creds is not None:
+            deleted_value = tool_creds.get(key)
             tool_creds.pop(key, None)
             if not tool_creds:
                 creds.pop(tool_name, None)
             _write_credentials(creds, p)
+        else:
+            deleted_value = None
 
-    os.environ.pop(key, None)
+    env_value = str(os.environ.get(key, "") or "").strip()
+    deleted_value = deleted_value.strip() if isinstance(deleted_value, str) else ""
+    if not env_value or (deleted_value and env_value == deleted_value):
+        os.environ.pop(key, None)
 
 
 def get_credential_status(tool_name: str) -> dict[str, bool]:
@@ -200,7 +208,7 @@ def get_credential_status(tool_name: str) -> dict[str, bool]:
     missing key actually blocks the tool.
     """
     keys = TOOL_CREDENTIALS.get(tool_name, [])
-    return {k: bool(os.environ.get(k)) for k in keys}
+    return {k: bool(get_tool_credential(tool_name, k)) for k in keys}
 
 
 def inject_credentials(path: Path | None = None) -> None:
@@ -208,8 +216,67 @@ def inject_credentials(path: Path | None = None) -> None:
     creds = load_credentials(path=path)
     for _tool, kvs in creds.items():
         for k, v in kvs.items():
-            if k not in os.environ:
-                os.environ[k] = v
+            env_value = str(os.environ.get(k, "") or "").strip()
+            if env_value:
+                continue
+            if not isinstance(v, str):
+                os.environ.pop(k, None)
+                continue
+            file_value = v.strip()
+            if file_value:
+                os.environ[k] = file_value
+            else:
+                os.environ.pop(k, None)
+
+
+def resolve_server_api_key(
+    explicit: str = "",
+    *,
+    config: object | None = None,
+    environ: dict[str, str] | None = None,
+) -> str:
+    """Resolve server API-key precedence: argument > environment > config.
+
+    Empty environment values do not override an explicit or config credential.
+    """
+    explicit_key = str(explicit or "").strip()
+    if explicit_key:
+        return explicit_key
+
+    env_map = environ if environ is not None else os.environ
+    env_key = str(env_map.get("OPENJARVIS_API_KEY", "") or "").strip()
+    if env_key:
+        return env_key
+
+    config_key = ""
+    if config is not None:
+        server = getattr(config, "server", None)
+        auth = getattr(server, "auth", None)
+        if isinstance(auth, dict):
+            config_key = str(auth.get("api_key", "") or "").strip()
+        elif auth is not None:
+            config_key = str(getattr(auth, "api_key", "") or "").strip()
+        if not config_key and isinstance(server, dict):
+            nested_auth = server.get("auth", {})
+            if isinstance(nested_auth, dict):
+                config_key = str(nested_auth.get("api_key", "") or "").strip()
+        return config_key
+
+    if not config_key:
+        try:
+            config_path = get_config_dir() / "config.toml"
+            with open(config_path, "rb") as fh:
+                raw = tomllib.load(fh)
+            config_key = str(
+                raw.get("server", {}).get("auth", {}).get("api_key", "") or ""
+            ).strip()
+        except (FileNotFoundError, OSError, tomllib.TOMLDecodeError):
+            config_key = ""
+    return config_key
+
+
+# Short alias for callers that want the generic credential resolver name.
+resolve_api_key = resolve_server_api_key
 
 
 def get_tool_credential(
@@ -223,9 +290,13 @@ def get_tool_credential(
     Falls back to ``os.environ`` if the key is not in credentials.toml,
     for backward compatibility with Docker env var workflows.
     """
+    env_value = str(os.environ.get(key, "") or "").strip()
+    if env_value:
+        return env_value
     creds = load_credentials(path=path)
     tool_creds = creds.get(tool_name, {})
-    value = tool_creds.get(key)
-    if value is not None:
-        return value
-    return os.environ.get(key) or None
+    value = tool_creds.get(key, "")
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value or None

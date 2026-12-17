@@ -118,9 +118,7 @@ def _ollama_request_options(
     if kwargs.get("top_k") is not None:
         options["top_k"] = int(kwargs["top_k"])
     if kwargs.get("repetition_penalty") is not None:
-        options["repeat_penalty"] = float(
-            kwargs["repetition_penalty"]
-        )
+        options["repeat_penalty"] = float(kwargs["repetition_penalty"])
     return options
 
 
@@ -140,7 +138,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         self,
         host: str | None = None,
         *,
-        timeout: float = 1800.0,
+        timeout: float = 300.0,
     ) -> None:
         # Priority: explicit host (from config.toml) > OLLAMA_HOST env var > default
         self._host = normalize_ollama_host(host or "") or ollama_host_from_env(
@@ -213,9 +211,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         request_timeout = kwargs.get("timeout")
         try:
             post_kwargs = (
-                {"timeout": request_timeout}
-                if request_timeout is not None
-                else {}
+                {"timeout": request_timeout} if request_timeout is not None else {}
             )
             resp = self._client.post("/api/chat", json=payload, **post_kwargs)
             if resp.status_code == 400 and tools:
@@ -358,9 +354,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # The shared client keeps pooled connections across turns.
             client = self._get_async_client()
             stream_kwargs = (
-                {"timeout": request_timeout}
-                if request_timeout is not None
-                else {}
+                {"timeout": request_timeout} if request_timeout is not None else {}
             )
             async with client.stream(
                 "POST",
@@ -482,11 +476,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # ``aiter_lines`` so rich streaming never stalls the event loop and
             # honours ``timeout``.
             client = self._get_async_client()
-            stream_kwargs = (
-                {"timeout": timeout}
-                if timeout is not None
-                else {}
-            )
+            stream_kwargs = {"timeout": timeout} if timeout is not None else {}
             async with client.stream(
                 "POST",
                 "/api/chat",
@@ -504,10 +494,7 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
                         "invalid tools",
                         "unknown tool",
                     )
-                    if any(
-                        marker in detail_lower
-                        for marker in tool_markers
-                    ):
+                    if any(marker in detail_lower for marker in tool_markers):
                         yield StreamChunk(
                             finish_reason="tool_error",
                             content=None,

@@ -266,8 +266,12 @@ def _try_start_rocm_smi() -> Optional[_Sampler]:
 
 
 def _try_start_rapl() -> Optional[_Sampler]:
-    rapl_path = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
-    if not rapl_path.exists():
+    try:
+        rapl_path = Path("/sys/class/powercap/intel-rapl:0/energy_uj")
+        if not rapl_path.exists():
+            return None
+        initial_uj = int(rapl_path.read_text().strip())
+    except (OSError, PermissionError, ValueError):
         return None
 
     class _RaplSampler(_Sampler):
@@ -275,11 +279,14 @@ def _try_start_rapl() -> Optional[_Sampler]:
 
         def __init__(self) -> None:
             super().__init__()
-            self._last_uj = int(rapl_path.read_text().strip())
+            self._last_uj = initial_uj
             self._last_t = time.monotonic()
 
         def _read_watts(self) -> float:
-            now_uj = int(rapl_path.read_text().strip())
+            try:
+                now_uj = int(rapl_path.read_text().strip())
+            except (OSError, PermissionError, ValueError):
+                return 0.0
             now_t = time.monotonic()
             d_uj = now_uj - self._last_uj
             d_t = now_t - self._last_t

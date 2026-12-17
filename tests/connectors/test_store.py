@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -486,6 +488,65 @@ def test_deleted_at_filters_retrieve(ks: KnowledgeStore) -> None:
     results = ks.retrieve("quarterly research", top_k=10)
     assert len(results) == 1
     assert results[0].content.startswith("Live")
+
+
+def test_deleted_rows_excluded_from_count_and_sources(ks: KnowledgeStore) -> None:
+    import time as _time
+
+    _store(
+        ks,
+        content="Live source",
+        source="live-source",
+        metadata={"_openjarvis_namespace": "rest:local"},
+    )
+    _store(
+        ks,
+        content="Deleted source",
+        source="deleted-source",
+        metadata={"_openjarvis_namespace": "rest:local"},
+    )
+    ks._conn.execute(
+        "UPDATE knowledge_chunks SET deleted_at = ? WHERE content = 'Deleted source'",
+        (_time.time(),),
+    )
+    ks._conn.commit()
+
+    assert ks.count(namespace="rest:local") == 1
+    assert ks.distinct_sources(namespace="rest:local") == ["live-source"]
+
+
+def test_synthetic_namespace_has_no_distinct_sources(ks: KnowledgeStore) -> None:
+    _store(
+        ks,
+        content="Synthetic source",
+        source="synthetic-source",
+        metadata={"_openjarvis_namespace": "rest:local"},
+    )
+    ks._conn.execute(
+        "UPDATE knowledge_chunks SET namespace = ?, "
+        "metadata = json_object('_openjarvis_namespace', ?) "
+        "WHERE content = 'Synthetic source'",
+        ("process:worker-1", "process:worker-1"),
+    )
+    ks._conn.commit()
+
+    assert ks.distinct_sources(namespace="process:worker-1") == []
+
+
+def test_wal_sidecars_are_owner_only(tmp_path: Path) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX mode checks are not applicable on Windows")
+
+    db_path = tmp_path / "secure_knowledge.db"
+    store = KnowledgeStore(db_path=db_path)
+    store.store("Private knowledge", metadata={"_openjarvis_namespace": "rest:test"})
+    store._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+
+    for suffix in ("-wal", "-shm"):
+        sidecar = tmp_path / f"secure_knowledge.db{suffix}"
+        if sidecar.exists():
+            assert stat.S_IMODE(sidecar.stat().st_mode) == 0o600
+    store.close()
 
 
 def test_unique_natural_key_constraint(ks: KnowledgeStore) -> None:

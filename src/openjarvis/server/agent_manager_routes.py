@@ -6,6 +6,7 @@ import contextvars
 import logging
 import re as _re
 import threading
+import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from openjarvis.agents.manager import AgentManager
@@ -79,6 +80,125 @@ def _start_managed_worker(app_state: Any, target: Any, *, name: str) -> Any:
             workers.discard(thread)
             raise
     return thread
+
+
+def _trusted_requester_id(request: Request) -> str:
+    """Resolve a trusted per-user requester or the keyless local principal."""
+    from openjarvis.tools.request_context import is_shared_personal_principal
+
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    if requester_id:
+        if is_shared_personal_principal(requester_id):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Shared API-key principals cannot access personal managed agents"
+                ),
+            )
+        return requester_id
+    api_key = str(
+        getattr(getattr(request.app, "state", None), "api_key", "") or ""
+    ).strip()
+    if api_key:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated requester identity is required",
+        )
+    return "rest:local"
+
+
+def _managed_agent_owner(agent: Dict[str, Any]) -> str:
+    config = dict(agent.get("config", {}) or {})
+    owner_id = str(
+        agent.get("owner_id")
+        or config.get("_openjarvis_owner_id")
+        or config.get("_openjarvis_requester_id")
+        or ""
+    ).strip()
+    return owner_id or "rest:local"
+
+
+def _managed_agent_authorized(
+    agent: Dict[str, Any],
+    requester_id: str,
+) -> bool:
+    """Owner-or-explicit-share authorization for managed agents."""
+    requester_id = str(requester_id or "").strip()
+    if not requester_id:
+        return False
+    try:
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        if is_shared_personal_principal(requester_id):
+            return False
+    except Exception:
+        if requester_id.startswith("rest:key:"):
+            return False
+    owner_id = _managed_agent_owner(agent)
+    if requester_id == owner_id:
+        return True
+    config = dict(agent.get("config", {}) or {})
+    candidates: List[str] = []
+    for key in (
+        "_openjarvis_authorized_requesters",
+        "authorized_requesters",
+        "shared_with",
+    ):
+        value = agent.get(key) if key in agent else config.get(key)
+        if isinstance(value, (list, tuple, set)):
+            candidates.extend(str(item or "").strip() for item in value)
+        elif isinstance(value, str) and value.strip():
+            candidates.extend(item.strip() for item in value.split(",") if item.strip())
+    explicitly_shared = bool(
+        agent.get("_openjarvis_shared")
+        or agent.get("shared")
+        or agent.get("is_shared")
+        or config.get("_openjarvis_shared")
+        or config.get("shared")
+        or config.get("is_shared")
+        or agent.get("shared_with")
+        or agent.get("authorized_requesters")
+        or agent.get("_openjarvis_authorized_requesters")
+        or config.get("shared_with")
+        or config.get("authorized_requesters")
+        or config.get("_openjarvis_authorized_requesters")
+    )
+    return explicitly_shared and requester_id in candidates
+
+
+def _authorize_managed_agent(
+    request: Request,
+    manager: AgentManager,
+    agent_id: str,
+) -> Tuple[Dict[str, Any], str]:
+    """Return the agent only after owner/requester verification."""
+    requester_id = _trusted_requester_id(request)
+    agent = manager.get_agent(agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    if not _managed_agent_authorized(agent, requester_id):
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return agent, requester_id
+
+
+def _authorize_managed_agent_owner(
+    request: Request,
+    manager: AgentManager,
+    agent_id: str,
+) -> Tuple[Dict[str, Any], str]:
+    """Owner-only mutation gate for lifecycle and share configuration."""
+    requester_id = _trusted_requester_id(request)
+    agent = manager.get_agent(agent_id)
+    if agent is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    if requester_id != _managed_agent_owner(agent):
+        raise HTTPException(
+            status_code=404,
+            detail="Agent owner does not match requester",
+        )
+    return agent, requester_id
 
 
 class CreateAgentRequest(BaseModel):
@@ -564,6 +684,10 @@ def _replay_history_messages(
                             id=call_id,
                             name=tc.get("tool", ""),
                             arguments=tc.get("arguments") or "",
+                            requester_id=str(m.get("requester_id") or "").strip(),
+                            chat_id=str(m.get("chat_id") or "").strip(),
+                            correlation_id=str(m.get("correlation_id") or "").strip(),
+                            owner_id=str(m.get("owner_id") or "").strip(),
                         )
                     )
                     results.append(
@@ -882,6 +1006,10 @@ async def _stream_managed_agent(
     bus: Any,
     app_state: Any = None,
     on_complete: Optional[Callable[[], None]] = None,
+    requester_id: str = "",
+    owner_id: str = "",
+    chat_id: str = "",
+    correlation_id: str = "",
 ) -> StreamingResponse:
     """Run a managed agent with real LLM token streaming via SSE.
 
@@ -915,6 +1043,14 @@ async def _stream_managed_agent(
             logger.warning("Managed agent stream cleanup failed", exc_info=True)
 
     config = agent_record.get("config", {})
+    requester_id = str(requester_id or "").strip()
+    if not requester_id:
+        app_api_key = str(getattr(app_state, "api_key", "") or "").strip()
+        if app_api_key:
+            raise RuntimeError("Authenticated requester identity is required")
+        requester_id = "rest:local"
+    chat_id = str(chat_id or f"rest:{requester_id}").strip()
+    correlation_id = str(correlation_id or uuid.uuid4().hex).strip()
     # Resolve the model: prefer the agent's own config, then the server's
     # resolved model (app.state.model — what the engine was booted with),
     # and only then the legacy engine._model attr. OllamaEngine takes the
@@ -983,7 +1119,11 @@ async def _stream_managed_agent(
     # Load prior conversation context (DESC order, reverse for chronological).
     # Replaying recorded tool_calls (assistant tool-use + tool results) keeps
     # multi-turn tool behaviour from regressing to fabricated output (#382).
-    history = manager.list_messages(agent_id, limit=50)
+    history = manager.list_messages(
+        agent_id,
+        limit=50,
+        requester_id=requester_id,
+    )
     llm_messages.extend(_replay_history_messages(history, message_id))
 
     # Append the current user message
@@ -1058,6 +1198,9 @@ async def _stream_managed_agent(
                     tool_name = tc.name
                     full_args = tc.arguments or ""
                     args_str = full_args[:80]
+                    tc.requester_id = requester_id
+                    tc.chat_id = chat_id
+                    tc.correlation_id = correlation_id
                     # Log tool call start
                     try:
                         manager.add_learning_log(
@@ -1078,7 +1221,15 @@ async def _stream_managed_agent(
                         }
                     )
                     _tool_start = _dr_time.monotonic()
-                    result = original_execute(tc)
+                    from openjarvis.tools.request_context import request_context
+
+                    with request_context(
+                        requester_id=requester_id,
+                        chat_id=chat_id,
+                        correlation_id=correlation_id,
+                        owner_id=owner_id or _managed_agent_owner(agent_record),
+                    ):
+                        result = original_execute(tc)
                     _tool_latency_ms = (_dr_time.monotonic() - _tool_start) * 1000
 
                     # Log tool result
@@ -1115,7 +1266,15 @@ async def _stream_managed_agent(
                 def _run_agent():
                     agent_metadata = {}
                     try:
-                        result = dr_agent.run(user_content)
+                        from openjarvis.tools.request_context import request_context
+
+                        with request_context(
+                            requester_id=requester_id,
+                            chat_id=chat_id,
+                            correlation_id=correlation_id,
+                            owner_id=owner_id or _managed_agent_owner(agent_record),
+                        ):
+                            result = dr_agent.run(user_content)
                         content = result.content or "No results found."
                         agent_metadata = result.metadata or {}
                     except Exception as exc:
@@ -1298,6 +1457,9 @@ async def _stream_managed_agent(
                             agent_id,
                             content,
                             tool_calls=dr_tool_calls or None,
+                            requester_id=requester_id,
+                            chat_id=chat_id,
+                            correlation_id=correlation_id,
                         )
                         break
 
@@ -1371,6 +1533,10 @@ async def _stream_managed_agent(
                     agent_id,
                     persist_state["content"],
                     tool_calls=persist_state["tool_calls"] or None,
+                    requester_id=requester_id,
+                    owner_id=owner_id or _managed_agent_owner(agent_record),
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
                 )
             except Exception as store_exc:
                 logger.error(
@@ -1503,6 +1669,9 @@ async def _stream_managed_agent(
                             id=tc["id"],
                             name=tc["function"]["name"],
                             arguments=tc["function"]["arguments"],
+                            requester_id=requester_id,
+                            chat_id=chat_id,
+                            correlation_id=correlation_id,
                         )
                         for tc in sorted_tcs
                     ],
@@ -1538,13 +1707,24 @@ async def _stream_managed_agent(
 
                     try:
                         if tool_name in resolved_by_name:
-                            result = stream_tool_executor.execute(
-                                MsgToolCall(
-                                    id=tc["id"],
-                                    name=tool_name,
-                                    arguments=tool_args,
+                            from openjarvis.tools.request_context import request_context
+
+                            with request_context(
+                                requester_id=requester_id,
+                                chat_id=chat_id,
+                                correlation_id=correlation_id,
+                                owner_id=owner_id or _managed_agent_owner(agent_record),
+                            ):
+                                result = stream_tool_executor.execute(
+                                    MsgToolCall(
+                                        id=tc["id"],
+                                        name=tool_name,
+                                        arguments=tool_args,
+                                        requester_id=requester_id,
+                                        chat_id=chat_id,
+                                        correlation_id=correlation_id,
+                                    )
                                 )
-                            )
                             tool_result_content = result.content
                             tool_succeeded = bool(result.success)
                         else:
@@ -1661,18 +1841,41 @@ def create_agent_manager_router(
     # ── Agent lifecycle ──────────────────────────────────────
 
     @agents_router.get("")
-    async def list_agents():
-        return {"agents": manager.list_agents()}
+    async def list_agents(request: Request):
+        requester_id = _trusted_requester_id(request)
+        return {"agents": manager.list_agents(requester_id=requester_id)}
 
     @agents_router.post("")
     async def create_agent(req: CreateAgentRequest, request: Request):
+        requester_id = _trusted_requester_id(request)
+        chat_id = (
+            str(getattr(getattr(request, "state", None), "chat_id", "") or "").strip()
+            or f"rest:{requester_id}"
+        )
+        correlation_id = (
+            str(
+                getattr(getattr(request, "state", None), "correlation_id", "") or ""
+            ).strip()
+            or uuid.uuid4().hex
+        )
+        owned_config = dict(req.config or {})
+        owned_config["_openjarvis_owner_id"] = requester_id
+        owned_config["_openjarvis_requester_id"] = requester_id
+        owned_config["_openjarvis_chat_id"] = chat_id
+        owned_config["_openjarvis_correlation_id"] = correlation_id
         if req.template_id:
             agent = manager.create_from_template(
-                req.template_id, req.name, overrides=req.config
+                req.template_id,
+                req.name,
+                overrides=owned_config,
+                owner_id=requester_id,
             )
         else:
             agent = manager.create_agent(
-                name=req.name, agent_type=req.agent_type, config=req.config
+                name=req.name,
+                agent_type=req.agent_type,
+                config=owned_config,
+                owner_id=requester_id,
             )
 
         # Register with scheduler if cron/interval
@@ -1684,53 +1887,109 @@ def create_agent_manager_router(
         return agent
 
     @agents_router.get("/{agent_id}")
-    async def get_agent(agent_id: str):
-        agent = manager.get_agent(agent_id)
-        if not agent:
-            raise HTTPException(status_code=404, detail="Agent not found")
+    async def get_agent(agent_id: str, request: Request):
+        agent, _requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
         return agent
 
     @agents_router.patch("/{agent_id}")
-    async def update_agent(agent_id: str, req: UpdateAgentRequest):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
+    async def update_agent(
+        agent_id: str,
+        req: UpdateAgentRequest,
+        request: Request,
+    ):
+        existing, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
         kwargs: Dict[str, Any] = {}
         if req.name is not None:
             kwargs["name"] = req.name
         if req.agent_type is not None:
             kwargs["agent_type"] = req.agent_type
         if req.config is not None:
-            kwargs["config"] = req.config
-        return manager.update_agent(agent_id, **kwargs)
+            owned_config = dict(req.config)
+            current_config = dict(existing.get("config", {}) or {})
+            for key in (
+                "_openjarvis_requester_id",
+                "_openjarvis_chat_id",
+                "_openjarvis_correlation_id",
+            ):
+                owned_config.pop(key, None)
+                if current_config.get(key):
+                    owned_config[key] = current_config[key]
+            for key in (
+                "_openjarvis_shared",
+                "shared",
+                "is_shared",
+                "shared_with",
+                "authorized_requesters",
+                "_openjarvis_authorized_requesters",
+            ):
+                if key not in owned_config and current_config.get(key) is not None:
+                    owned_config[key] = current_config[key]
+            owned_config.pop("_openjarvis_owner_id", None)
+            owned_config["_openjarvis_owner_id"] = _managed_agent_owner(existing)
+            kwargs["config"] = owned_config
+        return manager.update_agent(
+            agent_id,
+            requester_id=requester_id,
+            **kwargs,
+        )
 
     @agents_router.delete("/{agent_id}")
-    async def delete_agent(agent_id: str):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
-        manager.delete_agent(agent_id)
+    async def delete_agent(agent_id: str, request: Request):
+        _agent, requester_id = _authorize_managed_agent_owner(
+            request,
+            manager,
+            agent_id,
+        )
+        manager.delete_agent(agent_id, requester_id=requester_id)
         return {"status": "archived"}
 
     @agents_router.post("/{agent_id}/pause")
-    async def pause_agent(agent_id: str):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
-        manager.pause_agent(agent_id)
+    async def pause_agent(agent_id: str, request: Request):
+        _agent, requester_id = _authorize_managed_agent_owner(
+            request,
+            manager,
+            agent_id,
+        )
+        manager.pause_agent(agent_id, requester_id=requester_id)
         return {"status": "paused"}
 
     @agents_router.post("/{agent_id}/resume")
-    async def resume_agent(agent_id: str):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
-        manager.resume_agent(agent_id)
+    async def resume_agent(agent_id: str, request: Request):
+        _agent, requester_id = _authorize_managed_agent_owner(
+            request,
+            manager,
+            agent_id,
+        )
+        manager.resume_agent(agent_id, requester_id=requester_id)
         return {"status": "idle"}
 
     @agents_router.post("/{agent_id}/run")
     async def run_agent(agent_id: str, request: Request):
-        agent = manager.get_agent(agent_id)
-        if not agent:
-            raise HTTPException(status_code=404, detail="Agent not found")
+        agent, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
         if agent["status"] == "archived":
             raise HTTPException(status_code=400, detail="Agent is archived")
+        chat_id = (
+            str(getattr(getattr(request, "state", None), "chat_id", "") or "").strip()
+            or f"rest:{requester_id}"
+        )
+        correlation_id = (
+            str(
+                getattr(getattr(request, "state", None), "correlation_id", "") or ""
+            ).strip()
+            or uuid.uuid4().hex
+        )
 
         # Auto-recover from error/needs_attention state
         if agent["status"] in ("error", "needs_attention"):
@@ -1738,7 +1997,10 @@ def create_agent_manager_router(
 
         # Acquire tick BEFORE spawning thread — prevents race
         try:
-            manager.start_tick(agent_id)
+            manager.start_tick(
+                agent_id,
+                requester_id=requester_id,
+            )
         except ValueError:
             raise HTTPException(status_code=409, detail="Agent is already running")
 
@@ -1771,7 +2033,14 @@ def create_agent_manager_router(
                 # serialize concurrent POSTs; tell the executor not to
                 # re-acquire, otherwise it bails on its own guard and the
                 # tick never runs.
-                executor.execute_tick(agent_id, lock_already_held=True)
+                executor.execute_tick(
+                    agent_id,
+                    lock_already_held=True,
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=_managed_agent_owner(agent),
+                )
             except Exception as exc:
                 logger.error(
                     "Run-tick failed for agent %s: %s",
@@ -1806,33 +2075,88 @@ def create_agent_manager_router(
     # ── Recover ──────────────────────────────────────────────
 
     @agents_router.post("/{agent_id}/recover")
-    def recover_agent(agent_id: str):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
+    def recover_agent(agent_id: str, request: Request):
+        _authorize_managed_agent_owner(request, manager, agent_id)
         checkpoint = manager.recover_agent(agent_id)
         return {"recovered": True, "checkpoint": checkpoint}
 
     # ── Tasks ────────────────────────────────────────────────
 
     @agents_router.get("/{agent_id}/tasks")
-    async def list_tasks(agent_id: str, status: Optional[str] = None):
-        return {"tasks": manager.list_tasks(agent_id, status=status)}
+    async def list_tasks(
+        agent_id: str,
+        request: Request,
+        status: Optional[str] = None,
+    ):
+        _agent, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
+        return {
+            "tasks": manager.list_tasks(
+                agent_id,
+                status=status,
+                requester_id=requester_id,
+            )
+        }
 
     @agents_router.post("/{agent_id}/tasks")
-    async def create_task(agent_id: str, req: CreateTaskRequest):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
-        return manager.create_task(agent_id, description=req.description)
+    async def create_task(agent_id: str, req: CreateTaskRequest, request: Request):
+        agent, _requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
+        requester_id = _trusted_requester_id(request)
+        chat_id = (
+            str(getattr(getattr(request, "state", None), "chat_id", "") or "").strip()
+            or f"rest:{requester_id}"
+        )
+        correlation_id = (
+            str(
+                getattr(getattr(request, "state", None), "correlation_id", "") or ""
+            ).strip()
+            or uuid.uuid4().hex
+        )
+        return manager.create_task(
+            agent_id,
+            description=req.description,
+            requester_id=requester_id,
+            owner_id=_managed_agent_owner(agent),
+            chat_id=chat_id,
+            correlation_id=correlation_id,
+        )
 
     @agents_router.get("/{agent_id}/tasks/{task_id}")
-    async def get_task(agent_id: str, task_id: str):
-        task = manager._get_task(task_id)
+    async def get_task(agent_id: str, task_id: str, request: Request):
+        _authorize_managed_agent(request, manager, agent_id)
+        requester_id = _trusted_requester_id(request)
+        task = manager._get_task(
+            task_id,
+            requester_id=requester_id,
+            agent_id=agent_id,
+        )
         if not task:
             raise HTTPException(status_code=404, detail="Task not found")
         return task
 
     @agents_router.patch("/{agent_id}/tasks/{task_id}")
-    async def update_task(agent_id: str, task_id: str, req: UpdateTaskRequest):
+    async def update_task(
+        agent_id: str,
+        task_id: str,
+        req: UpdateTaskRequest,
+        request: Request,
+    ):
+        _authorize_managed_agent(request, manager, agent_id)
+        requester_id = _trusted_requester_id(request)
+        existing = manager._get_task(
+            task_id,
+            requester_id=requester_id,
+            agent_id=agent_id,
+        )
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Task not found")
         kwargs: Dict[str, Any] = {}
         if req.description is not None:
             kwargs["description"] = req.description
@@ -1842,17 +2166,44 @@ def create_agent_manager_router(
             kwargs["progress"] = req.progress
         if req.findings is not None:
             kwargs["findings"] = req.findings
-        return manager.update_task(task_id, **kwargs)
+        try:
+            updated = manager.update_task(
+                task_id,
+                requester_id=requester_id,
+                **kwargs,
+            )
+        except PermissionError:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return updated
 
     @agents_router.delete("/{agent_id}/tasks/{task_id}")
-    async def delete_task(agent_id: str, task_id: str):
-        manager.delete_task(task_id)
+    async def delete_task(
+        agent_id: str,
+        task_id: str,
+        request: Request,
+    ):
+        _authorize_managed_agent(request, manager, agent_id)
+        requester_id = _trusted_requester_id(request)
+        existing = manager._get_task(
+            task_id,
+            requester_id=requester_id,
+            agent_id=agent_id,
+        )
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        try:
+            manager.delete_task(task_id, requester_id=requester_id)
+        except (KeyError, PermissionError):
+            raise HTTPException(status_code=404, detail="Task not found")
         return {"status": "deleted"}
 
     # ── Channel bindings ─────────────────────────────────────
 
     @agents_router.get("/{agent_id}/channels")
-    async def list_channels(agent_id: str):
+    async def list_channels(agent_id: str, request: Request):
+        _authorize_managed_agent(request, manager, agent_id)
         return {"bindings": manager.list_channel_bindings(agent_id)}
 
     @agents_router.post("/{agent_id}/channels")
@@ -1861,13 +2212,17 @@ def create_agent_manager_router(
         req: BindChannelRequest,
         request: Request,
     ):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
+        agent_record, requester_id = _authorize_managed_agent_owner(
+            request,
+            manager,
+            agent_id,
+        )
         binding = manager.bind_channel(
             agent_id,
             channel_type=req.channel_type,
             config=req.config,
             routing_mode=req.routing_mode,
+            requester_id=requester_id,
         )
 
         # Start iMessage daemon if binding iMessage
@@ -1877,12 +2232,10 @@ def create_agent_manager_router(
                 try:
                     from openjarvis.channels.imessage_daemon import (
                         is_running,
-                        run_daemon,
+                        start_daemon,
                     )
 
                     if not is_running():
-                        import threading
-
                         engine = getattr(request.app.state, "engine", None)
                         if engine:
                             tools = _build_deep_research_tools(engine=engine, model="")
@@ -1909,19 +2262,36 @@ def create_agent_manager_router(
                                     confirm_callback=lambda _prompt: True,
                                 )
 
+                                owner_id = _managed_agent_owner(agent_record)
+
                                 def handler(text: str) -> str:
-                                    result = agent_inst.run(text)
+                                    import uuid
+
+                                    from openjarvis.tools.request_context import (
+                                        request_context,
+                                    )
+
+                                    requester_id = (
+                                        owner_id
+                                        if owner_id
+                                        else f"imessage:user:{identifier}"
+                                    )
+                                    with request_context(
+                                        requester_id=requester_id,
+                                        chat_id=str(identifier or "").strip(),
+                                        correlation_id=uuid.uuid4().hex,
+                                        owner_id=owner_id,
+                                    ):
+                                        result = agent_inst.run(text)
                                     return result.content or "No results."
 
-                                t = threading.Thread(
-                                    target=run_daemon,
-                                    kwargs={
-                                        "chat_identifier": identifier,
-                                        "handler": handler,
-                                    },
-                                    daemon=True,
+                                # Spawn a real subprocess.  Its own PID is
+                                # explicit and may be stopped safely without
+                                # signaling the OpenJarvis server process.
+                                start_daemon(
+                                    chat_identifier=identifier,
+                                    owner_id=owner_id,
                                 )
-                                t.start()
                 except Exception as exc:
                     logger.warning("Failed to start iMessage daemon: %s", exc)
 
@@ -2046,6 +2416,17 @@ def create_agent_manager_router(
                         bot_token=bot_token,
                         app_token=app_token,
                         model=srv_model,
+                        allowed_user_ids=str(
+                            config.get("allowed_user_ids")
+                            or config.get("allowed_senders")
+                            or ""
+                        ).strip(),
+                        allowed_channel_ids=str(
+                            config.get("allowed_channel_ids")
+                            or config.get("channel")
+                            or ""
+                        ).strip(),
+                        owner_id=_managed_agent_owner(agent_record),
                     )
                     logger.info(
                         "Slack daemon started (PID %d)",
@@ -2065,8 +2446,15 @@ def create_agent_manager_router(
         binding_id: str,
         request: Request,
     ):
+        _agent, requester_id = _authorize_managed_agent_owner(
+            request,
+            manager,
+            agent_id,
+        )
+        binding = manager._get_binding(binding_id)
+        if not binding or binding.get("agent_id") != agent_id:
+            raise HTTPException(status_code=404, detail="Channel binding not found")
         try:
-            binding = manager._get_binding(binding_id)
             if binding:
                 ch_type = binding.get("channel_type")
                 if ch_type == "imessage":
@@ -2083,20 +2471,43 @@ def create_agent_manager_router(
                     stop_slack_daemon()
         except Exception:
             pass
-        manager.unbind_channel(binding_id)
+        manager.unbind_channel(binding_id, requester_id=requester_id)
         return {"status": "unbound"}
 
     # ── Messaging ────────────────────────────────────────────
 
     @agents_router.get("/{agent_id}/messages")
-    def list_messages(agent_id: str):
-        return {"messages": manager.list_messages(agent_id)}
+    def list_messages(agent_id: str, request: Request):
+        _agent, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
+        return {
+            "messages": manager.list_messages(
+                agent_id,
+                limit=50,
+                requester_id=requester_id,
+            )
+        }
 
     @agents_router.post("/{agent_id}/messages")
     async def send_message(agent_id: str, req: SendMessageRequest, request: Request):
-        agent_record = manager.get_agent(agent_id)
-        if not agent_record:
-            raise HTTPException(status_code=404, detail="Agent not found")
+        agent_record, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
+        chat_id = (
+            str(getattr(getattr(request, "state", None), "chat_id", "") or "").strip()
+            or f"rest:{requester_id}"
+        )
+        correlation_id = (
+            str(
+                getattr(getattr(request, "state", None), "correlation_id", "") or ""
+            ).strip()
+            or uuid.uuid4().hex
+        )
 
         # Auto-recover error-state agents on immediate messages
         if req.mode == "immediate" and agent_record["status"] in (
@@ -2113,7 +2524,10 @@ def create_agent_manager_router(
                 # Unlike the queued/immediate paths, streaming runs directly
                 # in the request, so it must acquire the same tick guard here.
                 try:
-                    manager.start_tick(agent_id)
+                    manager.start_tick(
+                        agent_id,
+                        requester_id=requester_id,
+                    )
                     stream_tick_acquired = True
                 except ValueError:
                     raise HTTPException(
@@ -2123,7 +2537,15 @@ def create_agent_manager_router(
 
         # Store user message in DB (always, regardless of stream mode)
         try:
-            msg = manager.send_message(agent_id, req.content, mode=req.mode)
+            msg = manager.send_message(
+                agent_id,
+                req.content,
+                mode=req.mode,
+                requester_id=requester_id,
+                owner_id=_managed_agent_owner(agent_record),
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+            )
         except Exception:
             if stream_tick_acquired:
                 manager.end_tick(agent_id)
@@ -2173,7 +2595,13 @@ def create_agent_manager_router(
                         _time.time() - _start,
                         agent_id,
                     )
-                    executor.execute_tick(agent_id)
+                    executor.execute_tick(
+                        agent_id,
+                        requester_id=requester_id,
+                        chat_id=chat_id,
+                        correlation_id=correlation_id,
+                        owner_id=_managed_agent_owner(agent_record),
+                    )
                     logger.info(
                         "Immediate tick completed for agent %s in %.1fs",
                         agent_id,
@@ -2216,6 +2644,31 @@ def create_agent_manager_router(
             )
 
         try:
+            requester_id = str(
+                getattr(getattr(request, "state", None), "requester_id", "") or ""
+            ).strip()
+            if not requester_id:
+                api_key = str(
+                    getattr(getattr(request.app, "state", None), "api_key", "") or ""
+                ).strip()
+                if api_key:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Authenticated requester identity is required",
+                    )
+                requester_id = "rest:local"
+            chat_id = (
+                str(
+                    getattr(getattr(request, "state", None), "chat_id", "") or ""
+                ).strip()
+                or f"rest:{requester_id}"
+            )
+            correlation_id = (
+                str(
+                    getattr(getattr(request, "state", None), "correlation_id", "") or ""
+                ).strip()
+                or uuid.uuid4().hex
+            )
             return await _stream_managed_agent(
                 manager=manager,
                 agent_record=agent_record,
@@ -2225,6 +2678,10 @@ def create_agent_manager_router(
                 bus=bus,
                 app_state=request.app.state,
                 on_complete=lambda: manager.end_tick(agent_id),
+                requester_id=requester_id,
+                owner_id=_managed_agent_owner(agent_record),
+                chat_id=chat_id,
+                correlation_id=correlation_id,
             )
         except Exception:
             if stream_tick_acquired:
@@ -2234,30 +2691,37 @@ def create_agent_manager_router(
     # ── State inspection ─────────────────────────────────────
 
     @agents_router.get("/{agent_id}/state")
-    def get_agent_state(agent_id: str):
-        agent = manager.get_agent(agent_id)
-        if agent is None:
-            raise HTTPException(status_code=404, detail="Agent not found")
+    def get_agent_state(agent_id: str, request: Request):
+        agent, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
         return {
             "agent": agent,
-            "tasks": manager.list_tasks(agent_id),
+            "tasks": manager.list_tasks(
+                agent_id,
+                requester_id=requester_id,
+            ),
             "channels": manager.list_channel_bindings(agent_id),
-            "messages": manager.list_messages(agent_id),
+            "messages": manager.list_messages(
+                agent_id,
+                limit=50,
+                requester_id=requester_id,
+            ),
             "checkpoint": manager.get_latest_checkpoint(agent_id),
         }
 
     # ── Learning ─────────────────────────────────────────────
 
     @agents_router.get("/{agent_id}/learning")
-    def get_learning_log(agent_id: str):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
+    def get_learning_log(agent_id: str, request: Request):
+        _authorize_managed_agent(request, manager, agent_id)
         return {"learning_log": manager.list_learning_log(agent_id)}
 
     @agents_router.post("/{agent_id}/learning/run")
     def trigger_learning(agent_id: str, request: Request):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
+        _authorize_managed_agent(request, manager, agent_id)
         from openjarvis.core.events import EventType
 
         bus = _get_runtime_event_bus(request.app.state)
@@ -2267,9 +2731,12 @@ def create_agent_manager_router(
     # ── Traces ───────────────────────────────────────────────
 
     @agents_router.get("/{agent_id}/traces")
-    def list_traces(agent_id: str, limit: int = 20):
-        if not manager.get_agent(agent_id):
-            raise HTTPException(status_code=404, detail="Agent not found")
+    def list_traces(agent_id: str, request: Request, limit: int = 20):
+        _, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
         try:
             from openjarvis.core.config import load_config
             from openjarvis.core.paths import get_config_dir
@@ -2279,25 +2746,37 @@ def create_agent_manager_router(
             store = TraceStore(
                 config.traces.db_path or str(get_config_dir() / "traces.db")
             )
-            traces = store.list_traces(agent=agent_id, limit=limit)
-            return {
-                "traces": [
-                    {
-                        "id": t.trace_id,
-                        "outcome": t.outcome,
-                        "duration": t.total_latency_seconds,
-                        "started_at": t.started_at,
-                        "steps": len(t.steps),
-                        "metadata": t.metadata,
-                    }
-                    for t in traces
-                ]
-            }
+            try:
+                traces = store.list_traces(
+                    agent=agent_id,
+                    owner_id=requester_id,
+                    limit=max(1, int(limit)),
+                )
+                return {
+                    "traces": [
+                        {
+                            "id": t.trace_id,
+                            "outcome": t.outcome,
+                            "duration": t.total_latency_seconds,
+                            "started_at": t.started_at,
+                            "steps": len(t.steps),
+                            "metadata": t.metadata,
+                        }
+                        for t in traces
+                    ]
+                }
+            finally:
+                store.close()
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
 
     @agents_router.get("/{agent_id}/traces/{trace_id}")
-    def get_trace(agent_id: str, trace_id: str):
+    def get_trace(agent_id: str, trace_id: str, request: Request):
+        _, requester_id = _authorize_managed_agent(
+            request,
+            manager,
+            agent_id,
+        )
         try:
             from openjarvis.core.config import load_config
             from openjarvis.core.paths import get_config_dir
@@ -2307,26 +2786,34 @@ def create_agent_manager_router(
             store = TraceStore(
                 config.traces.db_path or str(get_config_dir() / "traces.db")
             )
-            trace = store.get(trace_id)
-            if trace is None:
-                raise HTTPException(status_code=404, detail="Trace not found")
-            return {
-                "id": trace.trace_id,
-                "agent": trace.agent,
-                "outcome": trace.outcome,
-                "duration": trace.total_latency_seconds,
-                "started_at": trace.started_at,
-                "steps": [
-                    {
-                        "step_type": s.step_type.value,
-                        "input": s.input,
-                        "output": s.output,
-                        "duration": s.duration_seconds,
-                        "metadata": s.metadata,
-                    }
-                    for s in trace.steps
-                ],
-            }
+            try:
+                trace = store.get(
+                    trace_id,
+                    owner_id=requester_id,
+                )
+                if trace is None:
+                    raise HTTPException(status_code=404, detail="Trace not found")
+                if getattr(trace, "agent", "") != agent_id:
+                    raise HTTPException(status_code=404, detail="Trace not found")
+                return {
+                    "id": trace.trace_id,
+                    "agent": trace.agent,
+                    "outcome": trace.outcome,
+                    "duration": trace.total_latency_seconds,
+                    "started_at": trace.started_at,
+                    "steps": [
+                        {
+                            "step_type": s.step_type.value,
+                            "input": s.input,
+                            "output": s.output,
+                            "duration": s.duration_seconds,
+                            "metadata": s.metadata,
+                        }
+                        for s in trace.steps
+                    ],
+                }
+            finally:
+                store.close()
         except HTTPException:
             raise
         except Exception as exc:
@@ -2339,16 +2826,43 @@ def create_agent_manager_router(
         return {"templates": AgentManager.list_templates()}
 
     @templates_router.post("/{template_id}/instantiate")
-    async def instantiate_template(template_id: str, req: CreateAgentRequest):
-        return manager.create_from_template(template_id, req.name, overrides=req.config)
+    async def instantiate_template(
+        template_id: str,
+        req: CreateAgentRequest,
+        request: Request,
+    ):
+        requester_id = _trusted_requester_id(request)
+        owned_config = dict(req.config or {})
+        owned_config["_openjarvis_owner_id"] = requester_id
+        owned_config["_openjarvis_requester_id"] = requester_id
+        owned_config.setdefault(
+            "_openjarvis_chat_id",
+            str(
+                getattr(getattr(request, "state", None), "chat_id", "")
+                or f"rest:{requester_id}"
+            ).strip(),
+        )
+        owned_config.setdefault(
+            "_openjarvis_correlation_id",
+            str(
+                getattr(getattr(request, "state", None), "correlation_id", "")
+                or uuid.uuid4().hex
+            ).strip(),
+        )
+        return manager.create_from_template(
+            template_id,
+            req.name,
+            overrides=owned_config,
+        )
 
     # ── Global agent endpoints ───────────────────────────────
 
     global_router = APIRouter(tags=["agents-global"])
 
     @global_router.get("/v1/agents/errors")
-    def list_error_agents():
-        all_agents = manager.list_agents()
+    def list_error_agents(request: Request):
+        requester_id = _trusted_requester_id(request)
+        all_agents = manager.list_agents(requester_id=requester_id)
         error_agents = [
             a
             for a in all_agents
@@ -2357,8 +2871,9 @@ def create_agent_manager_router(
         return {"agents": error_agents}
 
     @global_router.get("/v1/agents/health")
-    def agents_health():
-        all_agents = manager.list_agents()
+    def agents_health(request: Request):
+        requester_id = _trusted_requester_id(request)
+        all_agents = manager.list_agents(requester_id=requester_id)
         from collections import Counter
 
         counts = Counter(a["status"] for a in all_agents)

@@ -89,11 +89,31 @@ class IngestionPipeline:
         max_tokens: int = 512,
         attachment_store: Optional[AttachmentStore] = None,
         embedder: Optional[OllamaEmbedder] = None,
+        namespace: str = "",
     ) -> None:
         self._store = store
         self._chunker = SemanticChunker(max_tokens=max_tokens)
         self._attachment_store = attachment_store
         self._embedder = embedder
+        if str(namespace or "").strip():
+            self._namespace = str(namespace).strip()
+        else:
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                self._namespace = get_requester_id() or "rest:local"
+            except Exception:
+                self._namespace = "rest:local"
+        try:
+            from openjarvis.tools.request_context import is_synthetic_principal
+
+            synthetic = is_synthetic_principal(self._namespace)
+        except Exception:
+            synthetic = self._namespace.startswith("rest:synthetic")
+        if self._namespace.startswith("rest:key:") or synthetic:
+            raise PermissionError(
+                "Shared API-key principals cannot ingest personal knowledge"
+            )
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -137,7 +157,12 @@ class IngestionPipeline:
     # Public API
     # ------------------------------------------------------------------
 
-    def ingest(self, documents: Iterable[Document]) -> int:
+    def ingest(
+        self,
+        documents: Iterable[Document],
+        *,
+        namespace: str = "",
+    ) -> int:
         """Ingest an iterable of documents into the knowledge store.
 
         Duplicate ``doc_id`` values within a call are skipped. Documents
@@ -156,6 +181,17 @@ class IngestionPipeline:
             The total number of chunks written to the store in this call.
         """
         chunks_stored = 0
+        namespace = str(namespace or "").strip() or self._namespace
+        try:
+            from openjarvis.tools.request_context import is_synthetic_principal
+
+            synthetic = is_synthetic_principal(namespace)
+        except Exception:
+            synthetic = namespace.startswith("rest:synthetic")
+        if namespace.startswith("rest:key:") or synthetic:
+            raise PermissionError(
+                "Shared API-key principals cannot ingest personal knowledge"
+            )
         # Keep dedup local to this call. A long-lived pipeline is reused by
         # SyncEngine/SyncScheduler across syncs, where a previously seen
         # document may now contain edits that need hash comparison below.
@@ -168,6 +204,9 @@ class IngestionPipeline:
             # Compute v1 provenance fields once per document.
             namespaced_thread = _namespace_thread_id(doc.source, doc.thread_id)
             source_id = _derive_source_id(doc)
+            storage_source_id = (
+                source_id if namespace == "rest:local" else f"{namespace}:{source_id}"
+            )
             ingest_epoch = time.time()
 
             # Build the parent metadata dict that will be inherited by every
@@ -185,6 +224,10 @@ class IngestionPipeline:
             # Merge any extra connector-level metadata (without overwriting
             # the standard provenance fields set above).
             parent_meta.update(doc.metadata)
+            # The caller/request namespace is authoritative.  Connector
+            # metadata may contain provenance, but it must never create or
+            # move a chunk outside the explicit knowledge namespace.
+            parent_meta["_openjarvis_namespace"] = namespace
 
             # Normalise the timestamp to a string once.
             if hasattr(doc.timestamp, "isoformat"):
@@ -215,24 +258,32 @@ class IngestionPipeline:
             # hybrid search with nothing to score. With no embedder configured
             # (daemon down, model not pulled) existing vectors are left alone.
             new_hashes = {c.index: _content_hash(c.content) for c in chunks}
-            existing_hashes = self._store.chunk_hashes(doc.doc_id, source_id)
+            existing_hashes = self._store.chunk_hashes(
+                doc.doc_id,
+                storage_source_id,
+                namespace=namespace,
+            )
             if existing_hashes:
                 stale_vectors = (
                     self._embedder is not None
-                    and self._store.embedding_versions(doc.doc_id, source_id)
+                    and self._store.embedding_versions(
+                        doc.doc_id,
+                        storage_source_id,
+                        namespace=namespace,
+                    )
                     != {self._embedder.model_version}
                 )
                 if existing_hashes == new_hashes and not stale_vectors:
                     seen_doc_ids.add(doc.doc_id)
                     continue
-                self._store.delete(doc.doc_id)
+                self._store.delete(doc.doc_id, namespace=namespace)
 
             for chunk in chunks:
                 embedding_bytes, embedding_version = self._embed_chunk(chunk.content)
                 self._store.store(
                     content=chunk.content,
                     source=doc.source,
-                    source_id=source_id,
+                    source_id=storage_source_id,
                     doc_type=doc.doc_type,
                     doc_id=doc.doc_id,
                     title=doc.title,
@@ -249,6 +300,7 @@ class IngestionPipeline:
                     embedding=embedding_bytes,
                     embedding_model_version=embedding_version,
                     last_synced=ingest_epoch,
+                    namespace=namespace,
                 )
                 chunks_stored += 1
 
@@ -282,7 +334,7 @@ class IngestionPipeline:
                         # from body chunks under the UNIQUE(source, source_id,
                         # chunk_index) constraint while still letting them share
                         # a parent doc_id for dedup and blob linkage.
-                        att_source_id = f"{source_id}#{att.filename}"
+                        att_source_id = f"{storage_source_id}#{att.filename}"
                         for chunk in att_chunks:
                             embedding_bytes, embedding_version = self._embed_chunk(
                                 chunk.content
@@ -307,6 +359,7 @@ class IngestionPipeline:
                                 embedding=embedding_bytes,
                                 embedding_model_version=embedding_version,
                                 last_synced=ingest_epoch,
+                                namespace=namespace,
                             )
                             chunks_stored += 1
 

@@ -457,6 +457,19 @@ def test_available_sources_fall_back_to_store(stub_search: MagicMock) -> None:
     assert "granola, slack" in sys_content
 
 
+def test_available_sources_pass_search_namespace(stub_search: MagicMock) -> None:
+    fake_store = MagicMock()
+    fake_store.distinct_sources.return_value = ["gmail"]
+    stub_search._store = fake_store
+    stub_search._namespace = "alice"
+
+    engine = _MockEngine(responses=[_text_response("ok")])
+    agent = ResearchAgent(engine, stub_search, model="mock", max_iterations=1)
+    agent.run("hi")
+
+    fake_store.distinct_sources.assert_called_once_with(namespace="alice")
+
+
 def test_available_sources_empty_message_when_nothing_connected(
     stub_search: MagicMock,
 ) -> None:

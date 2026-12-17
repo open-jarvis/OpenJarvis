@@ -293,6 +293,11 @@ class MonitorOperativeAgent(ToolUsingAgent):
                             if context is not None
                             else ""
                         ),
+                        owner_id=(
+                            context.metadata.get("owner_id", "")
+                            if context is not None
+                            else ""
+                        ),
                     )
                     for i, tc in enumerate(raw_tool_calls)
                 ]
@@ -325,6 +330,11 @@ class MonitorOperativeAgent(ToolUsingAgent):
                         ),
                         correlation_id=(
                             context.metadata.get("correlation_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        owner_id=(
+                            context.metadata.get("owner_id", "")
                             if context is not None
                             else ""
                         ),
@@ -682,7 +692,18 @@ class MonitorOperativeAgent(ToolUsingAgent):
                         key = f"{operator_prefix}:causality:{rel['cause'][:50]}"
                         value = json.dumps(rel)
                         try:
-                            self._memory_backend.store(key, value)
+                            from openjarvis.tools.request_context import (
+                                get_requester_id,
+                            )
+
+                            namespace = get_requester_id() or "rest:local"
+                            if namespace.startswith("rest:key:"):
+                                continue
+                            self._memory_backend.store(
+                                key,
+                                value,
+                                metadata={"_openjarvis_namespace": namespace},
+                            )
                         except Exception as exc:
                             logger.debug(
                                 "Failed to store causality relation in memory: %s",
@@ -707,7 +728,16 @@ class MonitorOperativeAgent(ToolUsingAgent):
         # Truncate long content
         snippet = content[:1000] if len(content) > 1000 else content
         try:
-            self._memory_backend.store(key, snippet)
+            from openjarvis.tools.request_context import get_requester_id
+
+            namespace = get_requester_id() or "rest:local"
+            if namespace.startswith("rest:key:"):
+                return
+            self._memory_backend.store(
+                key,
+                snippet,
+                metadata={"_openjarvis_namespace": namespace},
+            )
         except Exception:
             logger.debug("Could not store scratchpad for tool %s", tool_name)
 
@@ -723,12 +753,30 @@ class MonitorOperativeAgent(ToolUsingAgent):
         try:
             data = json.loads(content)
             key = f"{operator_prefix}:structured:{tool_name}"
-            self._memory_backend.store(key, json.dumps(data))
+            from openjarvis.tools.request_context import get_requester_id
+
+            namespace = get_requester_id() or "rest:local"
+            if namespace.startswith("rest:key:"):
+                return
+            self._memory_backend.store(
+                key,
+                json.dumps(data),
+                metadata={"_openjarvis_namespace": namespace},
+            )
         except (json.JSONDecodeError, TypeError):
             # Not JSON -- store as plain text truncated
             key = f"{operator_prefix}:structured:{tool_name}"
             try:
-                self._memory_backend.store(key, content[:1000])
+                from openjarvis.tools.request_context import get_requester_id
+
+                namespace = get_requester_id() or "rest:local"
+                if namespace.startswith("rest:key:"):
+                    return
+                self._memory_backend.store(
+                    key,
+                    content[:1000],
+                    metadata={"_openjarvis_namespace": namespace},
+                )
             except Exception as exc:
                 logger.debug(
                     "Failed to store structured data for tool %s: %s",
@@ -746,7 +794,15 @@ class MonitorOperativeAgent(ToolUsingAgent):
             return ""
         state_key = f"monitor_operative:{self._operator_id}:state"
         try:
-            result = self._memory_backend.retrieve(state_key)
+            from openjarvis.tools.request_context import get_requester_id
+
+            namespace = get_requester_id() or "rest:local"
+            if namespace.startswith("rest:key:"):
+                return ""
+            result = self._memory_backend.retrieve(
+                state_key,
+                namespace=namespace,
+            )
             if result:
                 return result if isinstance(result, str) else str(result)
         except Exception:
@@ -809,7 +865,16 @@ class MonitorOperativeAgent(ToolUsingAgent):
         state_key = f"monitor_operative:{self._operator_id}:state"
         try:
             summary = content[:1000]
-            self._memory_backend.store(state_key, summary)
+            from openjarvis.tools.request_context import get_requester_id
+
+            namespace = get_requester_id() or "rest:local"
+            if namespace.startswith("rest:key:"):
+                return
+            self._memory_backend.store(
+                state_key,
+                summary,
+                metadata={"_openjarvis_namespace": namespace},
+            )
         except Exception:
             logger.debug(
                 "Could not auto-persist state for monitor_operative %s",

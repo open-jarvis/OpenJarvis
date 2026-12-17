@@ -44,14 +44,14 @@ class RaplDomain:
             logger.debug("Failed to read RAPL max energy: %s", exc)
             return 0
 
-    def read_energy_uj(self) -> int:
+    def read_energy_uj(self) -> int | None:
         """Read the current energy counter value in microjoules."""
         energy_file = self.path / "energy_uj"
         try:
             return int(energy_file.read_text().strip())
         except (OSError, PermissionError, ValueError) as exc:
             logger.debug("Failed to read RAPL energy: %s", exc)
-            return 0
+            return None
 
 
 def _discover_domains(base: Path = _RAPL_BASE) -> List[RaplDomain]:
@@ -115,7 +115,7 @@ class RaplEnergyMonitor(EnergyMonitor):
     def energy_method(self) -> str:
         return "rapl"
 
-    def _read_all(self) -> Dict[str, Tuple[int, int]]:
+    def _read_all(self) -> Dict[str, Tuple[int | None, int]]:
         """Read (energy_uj, max_energy_uj) for all domains, keyed by name."""
         readings: Dict[str, Tuple[int, int]] = {}
         for domain in self._domains:
@@ -127,13 +127,15 @@ class RaplEnergyMonitor(EnergyMonitor):
 
     @staticmethod
     def _compute_delta(
-        start: Dict[str, Tuple[int, int]],
-        end: Dict[str, Tuple[int, int]],
+        start: Dict[str, Tuple[int | None, int]],
+        end: Dict[str, Tuple[int | None, int]],
     ) -> Dict[str, float]:
         """Compute energy delta in microjoules, handling wrap-around."""
         deltas: Dict[str, float] = {}
         for name, (end_uj, max_uj) in end.items():
-            start_uj, _ = start.get(name, (0, 0))
+            start_uj, _ = start.get(name, (None, max_uj))
+            if start_uj is None or end_uj is None:
+                continue
             if end_uj >= start_uj:
                 delta = end_uj - start_uj
             else:
@@ -171,20 +173,71 @@ class RaplEnergyMonitor(EnergyMonitor):
         cpu_uj = 0.0
         dram_uj = 0.0
         total_uj = 0.0
+        top_level_domains = [
+            domain for domain in self._domains if domain.path.parent == self._rapl_base
+        ]
+        subdomain_names = {
+            domain.name
+            for domain in self._domains
+            if domain.path.parent != self._rapl_base
+        }
 
-        for name, delta in deltas_uj.items():
-            lower_name = name.lower()
-            if "dram" in lower_name:
-                dram_uj += delta
-            elif "package" in lower_name or "core" in lower_name:
-                cpu_uj += delta
-            else:
-                cpu_uj += delta  # Default: count as CPU
-            total_uj += delta
+        package_domains = [
+            domain
+            for domain in top_level_domains
+            if "package" in domain.name.lower()
+            or (
+                domain.path.name.startswith("intel-rapl:")
+                and domain.path.name.count(":") == 1
+            )
+        ]
+        psys_domains = [
+            domain for domain in top_level_domains if "psys" in domain.name.lower()
+        ]
+
+        selected_top_domains = (
+            package_domains
+            if package_domains
+            else psys_domains
+            if psys_domains
+            else [
+                domain
+                for domain in top_level_domains
+                if "uncore" not in domain.name.lower()
+                and "core" not in domain.name.lower()
+            ]
+        )
+
+        if selected_top_domains:
+            for domain in selected_top_domains:
+                name = domain.name
+                delta = deltas_uj.get(name, 0.0)
+                lower_name = name.lower()
+                if "dram" in lower_name:
+                    dram_uj += delta
+                else:
+                    cpu_uj += delta
+            for name in subdomain_names:
+                delta = deltas_uj.get(name, 0.0)
+                if "dram" in name.lower():
+                    dram_uj += delta
+            total_uj = cpu_uj
+        else:
+            for name, delta in deltas_uj.items():
+                lower_name = name.lower()
+                if "dram" in lower_name:
+                    dram_uj += delta
+                elif "package" in lower_name or "core" in lower_name:
+                    cpu_uj += delta
+                else:
+                    cpu_uj += delta
+                total_uj += delta
 
         result.energy_joules = total_uj / 1e6
         result.cpu_energy_joules = cpu_uj / 1e6
         result.dram_energy_joules = dram_uj / 1e6
+        result.soc_energy_joules = total_uj / 1e6
+        result.basis = "rapl-domain-delta"
         result.duration_seconds = wall
         if wall > 0:
             result.mean_power_watts = result.energy_joules / wall

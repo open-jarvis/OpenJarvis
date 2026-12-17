@@ -24,7 +24,14 @@ def store():
             s.close()
 
 
-def _make_trace(trace_id: str, query: str, result: str, agent: str = "test") -> Trace:
+def _make_trace(
+    trace_id: str,
+    query: str,
+    result: str,
+    agent: str = "test",
+    owner_id: str = "rest:local",
+    requester_id: str = "rest:local",
+) -> Trace:
     return Trace(
         trace_id=trace_id,
         query=query,
@@ -34,6 +41,8 @@ def _make_trace(trace_id: str, query: str, result: str, agent: str = "test") -> 
         result=result,
         outcome="success",
         steps=[],
+        owner_id=owner_id,
+        requester_id=requester_id,
     )
 
 
@@ -90,6 +99,31 @@ class TestFTS5Search:
         )
         results = store.search("reasoning", agent="agent_a")
         assert all(r["agent"] == "agent_a" for r in results)
+
+    def test_search_owner_filter(self, store):
+        store.save(
+            _make_trace(
+                "t_alice",
+                "private trace",
+                "alice-only",
+                owner_id="alice",
+                requester_id="alice",
+            )
+        )
+        store.save(
+            _make_trace(
+                "t_bob",
+                "private trace",
+                "bob-only",
+                owner_id="bob",
+                requester_id="bob",
+            )
+        )
+
+        assert [r["trace_id"] for r in store.search("private", owner_id="alice")] == [
+            "t_alice"
+        ]
+        assert store.search("private", owner_id="mallory") == []
 
     def test_search_empty(self, store):
         results = store.search("nonexistent gibberish xyzzy")

@@ -12,6 +12,7 @@ def test_slack_channel_connect_with_tokens() -> None:
     ch = SlackChannel(
         bot_token="xoxb-test-token",
         app_token="xapp-test-token",
+        allowed_user_ids="U1",
     )
     # Mock the SocketModeClient import to avoid real connection
     with patch("openjarvis.channels.slack.SlackChannel._socket_mode_loop"):

@@ -79,6 +79,49 @@ class TraceCollector:
 
         # Extract messages from agent result metadata
         messages: List[Dict[str, Any]] = result.metadata.get("messages", [])
+        context_requester_id = ""
+        context_owner_id = ""
+        if context is not None:
+            context_requester_id = str(
+                getattr(context, "requester_id", "") or ""
+            ).strip()
+            context_owner_id = str(getattr(context, "owner_id", "") or "").strip()
+            if not context_requester_id and isinstance(context.metadata, dict):
+                context_requester_id = str(
+                    context.metadata.get("requester_id", "") or ""
+                ).strip()
+            if not context_owner_id and isinstance(context.metadata, dict):
+                context_owner_id = str(
+                    context.metadata.get("owner_id", "") or ""
+                ).strip()
+        if context_requester_id and not context_owner_id:
+            context_owner_id = context_requester_id
+        if context_owner_id and not context_requester_id:
+            context_requester_id = context_owner_id
+
+        shared_or_synthetic = False
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+                is_synthetic_principal,
+            )
+
+            shared_or_synthetic = (
+                is_shared_personal_principal(context_requester_id)
+                or is_shared_personal_principal(context_owner_id)
+                or is_synthetic_principal(context_requester_id)
+                or is_synthetic_principal(context_owner_id)
+            )
+        except Exception:
+            shared_or_synthetic = any(
+                str(value or "")
+                .strip()
+                .startswith(
+                    ("rest:key:", "synthetic:", "process:", "daemon:", "worker:")
+                )
+                or str(value or "").strip() == "household:shared"
+                for value in (context_requester_id, context_owner_id)
+            )
 
         # Build and persist the trace
         trace = Trace(
@@ -91,6 +134,8 @@ class TraceCollector:
             messages=messages,
             started_at=started_at,
             ended_at=ended_at,
+            owner_id=context_owner_id,
+            requester_id=context_requester_id,
         )
         # Recompute totals from steps
         for step in trace.steps:
@@ -99,10 +144,10 @@ class TraceCollector:
 
         self._last_trace = trace
 
-        if self._store is not None:
+        if self._store is not None and not shared_or_synthetic:
             self._store.save(trace)
 
-        if self._bus is not None:
+        if self._bus is not None and not shared_or_synthetic:
             self._bus.publish(EventType.TRACE_COMPLETE, {"trace": trace})
 
         return result
@@ -235,6 +280,8 @@ def record_response_trace(
     agent: str = "server",
     started_at: float,
     ended_at: float,
+    requester_id: str = "",
+    owner_id: str = "",
 ) -> Optional[Trace]:
     """Persist a minimal single-step ``Trace`` for a non-agent response.
 
@@ -250,6 +297,28 @@ def record_response_trace(
     if store is None:
         return None
     try:
+        from openjarvis.tools.request_context import (
+            is_shared_personal_principal,
+            is_synthetic_principal,
+        )
+
+        if (
+            is_shared_personal_principal(requester_id)
+            or is_shared_personal_principal(owner_id)
+            or is_synthetic_principal(requester_id)
+            or is_synthetic_principal(owner_id)
+        ):
+            return None
+    except Exception:
+        if any(
+            str(value or "")
+            .strip()
+            .startswith(("rest:key:", "synthetic:", "process:", "daemon:", "worker:"))
+            or str(value or "").strip() == "household:shared"
+            for value in (requester_id, owner_id)
+        ):
+            return None
+    try:
         duration = max(0.0, ended_at - started_at)
         trace = Trace(
             query=query,
@@ -259,6 +328,8 @@ def record_response_trace(
             result=result,
             started_at=started_at,
             ended_at=ended_at,
+            requester_id=requester_id,
+            owner_id=owner_id,
             steps=[
                 TraceStep(
                     step_type=StepType.RESPOND,

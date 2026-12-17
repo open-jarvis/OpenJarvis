@@ -28,8 +28,11 @@ def _register_sendblue():
 
 @pytest.fixture
 def mock_bridge():
+    from openjarvis.server.session_store import SessionStore
+
     bridge = MagicMock()
     bridge.handle_incoming.return_value = "Here are your results..."
+    bridge._session_store = SessionStore(db_path=":memory:")
     return bridge
 
 

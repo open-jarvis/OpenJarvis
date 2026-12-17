@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 fastapi = pytest.importorskip("fastapi")
-from fastapi import FastAPI  # noqa: E402
+from fastapi import FastAPI, HTTPException  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from openjarvis.core.events import EventBus, EventType  # noqa: E402
@@ -24,6 +24,88 @@ def _make_app():
     app = FastAPI()
     include_all_routes(app)
     return app
+
+
+def test_upload_namespace_rejects_household_shared_principal():
+    from openjarvis.server.upload_router import _upload_namespace
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(requester_id="household:shared"),
+        app=SimpleNamespace(state=SimpleNamespace(api_key="")),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        _upload_namespace(request)  # type: ignore[arg-type]
+
+    assert exc.value.status_code == 403
+
+
+def test_upload_namespace_allows_explicit_household_shared_namespace():
+    from openjarvis.server.upload_router import _upload_namespace
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(
+            requester_id="household:shared",
+            shared_namespace="household:shared",
+            owner_id="alice",
+        ),
+        app=SimpleNamespace(state=SimpleNamespace(api_key="")),
+    )
+
+    assert _upload_namespace(request) == "household:shared"
+
+
+def test_shared_api_key_cannot_access_personal_chat():
+    app = FastAPI()
+    from openjarvis.server.routes import router
+
+    app.include_router(router)
+    app.state.engine = SimpleNamespace()
+    app.state.api_key = "shared-key"
+
+    @app.middleware("http")
+    async def shared_identity(request, call_next):
+        request.state.requester_id = "rest:key:test-fingerprint"
+        request.state.owner_id = "rest:key:test-fingerprint"
+        request.state.chat_id = "rest:rest:key:test-fingerprint"
+        request.state.correlation_id = "test-correlation"
+        return await call_next(request)
+
+    client = TestClient(app)
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": False,
+        },
+    )
+    assert response.status_code == 403
+
+
+def test_shared_api_key_cannot_spawn_legacy_agent():
+    from openjarvis.tools.agent_tools import _SPAWNED_AGENTS
+
+    app = FastAPI()
+    include_all_routes(app)
+    app.state.api_key = "shared-key"
+
+    @app.middleware("http")
+    async def shared_identity(request, call_next):
+        request.state.requester_id = "rest:key:test-fingerprint"
+        request.state.owner_id = "rest:key:test-fingerprint"
+        request.state.chat_id = "rest:rest:key:test-fingerprint"
+        request.state.correlation_id = "test-correlation"
+        return await call_next(request)
+
+    _SPAWNED_AGENTS.clear()
+    client = TestClient(app)
+    response = client.post(
+        "/v1/agents",
+        json={"agent_type": "simple"},
+    )
+    assert response.status_code in (400, 403)
+    assert _SPAWNED_AGENTS == {}
 
 
 class TestAgentRoutes:
@@ -190,6 +272,25 @@ class TestMemoryRoutes:
         client = TestClient(_make_app())
         resp = client.get("/v1/memory/stats")
         assert resp.status_code in self._BACKEND_OPTIONAL
+
+    def test_shared_api_key_cannot_access_personal_memory(self):
+        app = FastAPI()
+        include_all_routes(app)
+        app.state.api_key = "shared-key"
+
+        @app.middleware("http")
+        async def shared_identity(request, call_next):
+            request.state.requester_id = "rest:key:test-fingerprint"
+            return await call_next(request)
+
+        client = TestClient(app)
+        assert (
+            client.post(
+                "/v1/memory/search",
+                json={"query": "private"},
+            ).status_code
+            == 403
+        )
 
 
 class TestMemorySQLiteFallback:
@@ -366,12 +467,151 @@ class TestSessionRoutes:
         resp = client.get("/v1/sessions")
         assert resp.status_code == 200
 
+    def test_session_list_get_is_requester_isolated(
+        self,
+        tmp_path,
+    ):
+        from openjarvis.core.config import JarvisConfig
+        from openjarvis.sessions.session import SessionStore
+
+        app = FastAPI()
+        include_all_routes(app)
+
+        config = JarvisConfig()
+        config.analytics.enabled = False
+        config.traces.enabled = False
+        config.sessions.db_path = str(tmp_path / "sessions.db")
+        app.state.config = config
+        app.state.api_key = "test-key"
+
+        @app.middleware("http")
+        async def test_identity(request, call_next):
+            principal = request.headers.get("X-Test-Principal", "")
+            if principal:
+                request.state.requester_id = principal
+            response = await call_next(request)
+            return response
+
+        store = SessionStore(
+            db_path=config.sessions.db_path,
+            max_age_hours=config.sessions.max_age_hours,
+            consolidation_threshold=config.sessions.consolidation_threshold,
+        )
+        alice = store.get_or_create("alice")
+        bob = store.get_or_create("bob")
+        store.save_message(alice.session_id, "user", "Alice secret")
+        store.save_message(bob.session_id, "user", "Bob secret")
+        store.share_with(alice.session_id, ["bob"])
+        store.close()
+
+        client = TestClient(app)
+
+        alice_list = client.get(
+            "/v1/sessions",
+            headers={"X-Test-Principal": "alice"},
+        )
+        assert alice_list.status_code == 200
+        alice_ids = {item["session_id"] for item in alice_list.json()["sessions"]}
+        assert alice.session_id in alice_ids
+        assert bob.session_id not in alice_ids
+
+        bob_list = client.get(
+            "/v1/sessions",
+            headers={"X-Test-Principal": "bob"},
+        )
+        assert bob_list.status_code == 200
+        bob_ids = {item["session_id"] for item in bob_list.json()["sessions"]}
+        assert alice.session_id in bob_ids
+        assert bob.session_id in bob_ids
+
+        assert (
+            client.get(
+                f"/v1/sessions/{alice.session_id}",
+                headers={"X-Test-Principal": "bob"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                f"/v1/sessions/{alice.session_id}",
+                headers={"X-Test-Principal": "mallory"},
+            ).status_code
+            == 404
+        )
+
 
 class TestTraceRoutes:
     def test_list_traces(self):
         client = TestClient(_make_app())
         resp = client.get("/v1/traces")
         assert resp.status_code == 200
+
+    def test_trace_list_get_are_requester_scoped(self, tmp_path):
+        from openjarvis.core.types import Trace
+        from openjarvis.traces.store import TraceStore
+
+        app = FastAPI()
+        include_all_routes(app)
+        app.state.api_key = "test-key"
+
+        @app.middleware("http")
+        async def requester_identity(request, call_next):
+            request.state.requester_id = request.headers.get("X-Test-Principal", "")
+            return await call_next(request)
+
+        store = TraceStore(tmp_path / "traces.db")
+        app.state.trace_store = store
+        alice = Trace(
+            trace_id="trace-alice",
+            query="alice secret",
+            result="a",
+            owner_id="alice",
+            requester_id="alice",
+        )
+        bob = Trace(
+            trace_id="trace-bob",
+            query="bob secret",
+            result="b",
+            owner_id="bob",
+            requester_id="bob",
+        )
+        store.save(alice)
+        store.save(bob)
+
+        client = TestClient(app)
+        try:
+            alice_list = client.get(
+                "/v1/traces",
+                headers={"X-Test-Principal": "alice"},
+            )
+            assert alice_list.status_code == 200
+            ids = {item["id"] for item in alice_list.json()["traces"]}
+            assert "trace-alice" in ids
+            assert "trace-bob" not in ids
+
+            assert (
+                client.get(
+                    "/v1/traces/trace-bob",
+                    headers={"X-Test-Principal": "alice"},
+                ).status_code
+                == 404
+            )
+            assert (
+                client.get(
+                    "/v1/traces/trace-alice",
+                    headers={"X-Test-Principal": "alice"},
+                ).status_code
+                == 200
+            )
+            assert (
+                client.get(
+                    "/v1/traces",
+                    headers={"X-Test-Principal": "rest:key:shared"},
+                ).status_code
+                == 403
+            )
+        finally:
+            store.close()
 
     def test_serialised_steps_have_viewer_fields(self):
         from openjarvis.core.types import StepType, Trace, TraceStep
@@ -400,3 +640,73 @@ class TestTraceRoutes:
         assert steps[0]["output"] == {"content": "hi", "tool_calls": []}
         assert steps[1]["duration_ms"] == 0
         assert steps[1]["data"] == {}
+
+
+class TestFeedbackRoutes:
+    def test_feedback_updates_are_requester_owner_scoped(self, tmp_path):
+        from openjarvis.core.types import Trace
+        from openjarvis.traces.store import TraceStore
+
+        app = FastAPI()
+        include_all_routes(app)
+        app.state.api_key = "test-key"
+
+        @app.middleware("http")
+        async def requester_identity(request, call_next):
+            requester = request.headers.get("X-Test-Principal", "")
+            owner = request.headers.get("X-Test-Owner", "")
+            request.state.requester_id = requester
+            request.state.owner_id = owner or requester
+            return await call_next(request)
+
+        store = TraceStore(tmp_path / "traces-feedback.db")
+        app.state.trace_store = store
+        store.save(
+            Trace(
+                trace_id="trace-alice",
+                query="alice",
+                owner_id="alice",
+                requester_id="alice",
+            )
+        )
+        store.save(
+            Trace(
+                trace_id="trace-bob",
+                query="bob",
+                owner_id="bob",
+                requester_id="bob",
+            )
+        )
+
+        client = TestClient(app)
+        try:
+            own = client.post(
+                "/v1/feedback",
+                headers={"X-Test-Principal": "alice"},
+                json={"trace_id": "trace-alice", "score": 0.9},
+            )
+            assert own.status_code == 200
+
+            cross_owner = client.post(
+                "/v1/feedback",
+                headers={"X-Test-Principal": "alice"},
+                json={"trace_id": "trace-bob", "score": 0.1},
+            )
+            assert cross_owner.status_code == 404
+
+            alice_trace = store.get(
+                "trace-alice",
+                owner_id="alice",
+                requester_id="alice",
+            )
+            bob_trace = store.get(
+                "trace-bob",
+                owner_id="bob",
+                requester_id="bob",
+            )
+            assert alice_trace is not None
+            assert bob_trace is not None
+            assert alice_trace.feedback == pytest.approx(0.9)
+            assert bob_trace.feedback is None
+        finally:
+            store.close()

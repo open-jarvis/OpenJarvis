@@ -9,6 +9,15 @@ import pytest
 
 from openjarvis.core.registry import ToolRegistry
 
+
+@pytest.fixture(autouse=True)
+def _allow_mock_browser_hostnames(monkeypatch):
+    monkeypatch.setattr(
+        "openjarvis.tools.browser._browser_url_allowed",
+        lambda _url: "",
+    )
+
+
 # ---------------------------------------------------------------------------
 # Helpers — mock the _session before importing tools
 # ---------------------------------------------------------------------------
@@ -23,6 +32,8 @@ def _make_mock_page():
 
     response = MagicMock()
     response.status = 200
+    response.url = "https://example.com"
+    page.url = "https://example.com"
     page.goto.return_value = response
 
     page.click.return_value = None

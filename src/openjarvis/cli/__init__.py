@@ -54,6 +54,12 @@ def _should_skip_update_check(ctx: click.Context, argv: list[str]) -> bool:
 @click.pass_context
 def cli(ctx: click.Context, verbose: bool, quiet: bool, pick_model_bare: bool) -> None:
     """Top-level CLI group."""
+    try:
+        from openjarvis.core.credentials import inject_credentials
+
+        inject_credentials()
+    except Exception:
+        pass
     from openjarvis.cli.log_config import setup_logging
 
     ctx.ensure_object(dict)

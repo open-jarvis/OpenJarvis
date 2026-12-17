@@ -181,3 +181,35 @@ def test_gdrive_auth_url_returns_consent_url_with_client_id(
     url = conn.auth_url()
     assert "accounts.google.com" in url
     assert "test-id.apps.googleusercontent.com" in url
+
+
+def test_save_client_credentials_clears_stale_access_tokens(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import openjarvis.connectors.oauth as oauth_mod
+
+    monkeypatch.setattr(oauth_mod, "_CONNECTORS_DIR", tmp_path)
+    provider = oauth_mod.OAUTH_PROVIDERS["google"]
+    for filename in provider.credential_files:
+        path = tmp_path / filename
+        oauth_mod.save_tokens(
+            str(path),
+            {
+                "access_token": "stale",
+                "refresh_token": "stale-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            },
+        )
+    oauth_mod.save_client_credentials(
+        provider,
+        "new-id",
+        "new-secret",
+    )
+    for filename in provider.credential_files:
+        saved = oauth_mod.load_tokens(str(tmp_path / filename))
+        assert saved["client_id"] == "new-id"
+        assert saved["client_secret"] == "new-secret"
+        assert "access_token" not in saved
+        assert "refresh_token" not in saved

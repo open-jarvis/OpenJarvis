@@ -40,17 +40,25 @@ class TestInit:
         assert ch._token == "my-token"
         assert ch._phone_number_id == "12345"
 
+    def test_invalid_phone_number_id_is_rejected(self):
+        ch = WhatsAppChannel(access_token="my-token", phone_number_id="123/45?x")
+        assert ch._phone_number_id == ""
+
+    def test_unicode_digits_phone_number_id_is_rejected(self):
+        ch = WhatsAppChannel(access_token="my-token", phone_number_id="١٢٣٤٥")
+        assert ch._phone_number_id == ""
+
     def test_env_var_fallback(self):
         with patch.dict(
             os.environ,
             {
                 "WHATSAPP_ACCESS_TOKEN": "env-token",
-                "WHATSAPP_PHONE_NUMBER_ID": "env-id",
+                "WHATSAPP_PHONE_NUMBER_ID": "12345",
             },
         ):
             ch = WhatsAppChannel()
             assert ch._token == "env-token"
-            assert ch._phone_number_id == "env-id"
+            assert ch._phone_number_id == "12345"
 
     def test_constructor_overrides_env(self):
         with patch.dict(
@@ -62,13 +70,24 @@ class TestInit:
         ):
             ch = WhatsAppChannel(
                 access_token="explicit-token",
-                phone_number_id="explicit-id",
+                phone_number_id="98765",
             )
             assert ch._token == "explicit-token"
-            assert ch._phone_number_id == "explicit-id"
+            assert ch._phone_number_id == "98765"
 
 
 class TestSend:
+    def test_connect_requires_phone_number_id(self):
+        ch = WhatsAppChannel(access_token="test-token")
+        ch.connect()
+        assert ch.status() == ChannelStatus.ERROR
+
+    def test_send_requires_phone_number_id(self):
+        ch = WhatsAppChannel(access_token="test-token")
+        with patch("httpx.post") as mock_post:
+            assert ch.send("+1234567890", "Hello!") is False
+        mock_post.assert_not_called()
+
     def test_send_success(self):
         ch = WhatsAppChannel(access_token="test-token", phone_number_id="12345")
 

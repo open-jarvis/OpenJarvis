@@ -87,6 +87,7 @@ def test_deep_research_grants_are_live_deduplicated_and_use_selected_model(
             "The RESOLVER_SENTINEL decision was approved.",
             source="test",
             doc_type="note",
+            metadata={"_openjarvis_namespace": "rest:local"},
         )
 
     engine = object()
@@ -114,7 +115,14 @@ def test_deep_research_grants_are_live_deduplicated_and_use_selected_model(
         assert all(count == 1 for count in Counter(names).values())
 
         search = resolved.by_name["knowledge_search"]
-        result = search.execute(query="RESOLVER_SENTINEL")
+        from openjarvis.tools.request_context import request_context
+
+        with request_context(
+            requester_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="resolver-test",
+        ):
+            result = search.execute(query="RESOLVER_SENTINEL")
         assert result.success is True
         assert "RESOLVER_SENTINEL" in result.content
 

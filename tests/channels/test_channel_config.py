@@ -70,13 +70,13 @@ class TestChannelConfig:
         assert cfg.access_token == ""
         assert cfg.phone_number_id == ""
         assert cfg.allowed_senders == ""
-        assert cfg.require_authorized_senders is False
+        assert cfg.require_authorized_senders is True
 
     def test_whatsapp_baileys_defaults(self):
         cfg = WhatsAppBaileysChannelConfig()
         assert cfg.auth_dir == ""
         assert cfg.allowed_senders == ""
-        assert cfg.require_authorized_senders is False
+        assert cfg.require_authorized_senders is True
 
 
 class TestTomlLoading:

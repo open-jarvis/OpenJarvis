@@ -28,6 +28,7 @@ shared file when the caller-supplied path does not yet exist on disk).
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any, Iterator
 from unittest.mock import patch
@@ -101,6 +102,7 @@ def hermetic_connectors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
         "openjarvis.connectors.spotify",
         "openjarvis.connectors.strava",
     ]
+    ConnectorRegistry.clear()
     for name in google_mods:
         module = importlib.import_module(name)
         # Always execute each decorator under the patched config root. Merely
@@ -287,6 +289,20 @@ def test_oauth_start_without_creds_returns_400(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _seed_oauth_state(client: TestClient, connector_id: str) -> str:
+    state = "test-oauth-state"
+    states = getattr(client.app.state, "oauth_states", None)
+    if not isinstance(states, dict):
+        states = {}
+        client.app.state.oauth_states = states
+    states[state] = {
+        "connector_id": connector_id,
+        "namespace": "rest:local",
+        "expires_at": time.time() + 600,
+    }
+    return state
+
+
 def test_oauth_callback_exchanges_and_connects(
     client: TestClient, hermetic_connectors: Path
 ) -> None:
@@ -301,7 +317,10 @@ def test_oauth_callback_exchanges_and_connects(
         "expires_in": 3600,
     }
     with patch.object(oauth_mod, "_exchange_token", return_value=fake_tokens) as ex:
-        resp = client.get("/v1/connectors/gdrive/oauth/callback?code=authcode123")
+        state = _seed_oauth_state(client, "gdrive")
+        resp = client.get(
+            f"/v1/connectors/gdrive/oauth/callback?code=authcode123&state={state}"
+        )
 
     assert resp.status_code == 200, resp.text
     assert "Connected!" in resp.text
@@ -324,9 +343,32 @@ def test_oauth_callback_exchanges_and_connects(
 
 
 def test_oauth_callback_error_param_renders_failure(client: TestClient) -> None:
-    resp = client.get("/v1/connectors/gdrive/oauth/callback?error=access_denied")
+    state = _seed_oauth_state(client, "gdrive")
+    resp = client.get(
+        f"/v1/connectors/gdrive/oauth/callback?error=access_denied&state={state}"
+    )
     assert resp.status_code == 400
     assert "access_denied" in resp.text
+
+
+def test_oauth_callback_error_param_is_html_escaped(
+    client: TestClient,
+) -> None:
+    state = _seed_oauth_state(client, "gdrive")
+    from urllib.parse import urlencode
+
+    resp = client.get(
+        "/v1/connectors/gdrive/oauth/callback?"
+        + urlencode(
+            {
+                "error": "</p><script>alert(1)</script>",
+                "state": state,
+            }
+        )
+    )
+    assert resp.status_code == 400
+    assert "<script>alert(1)</script>" not in resp.text
+    assert "&lt;/p&gt;" in resp.text
 
 
 def test_oauth_callback_exchange_failure_renders_error(
@@ -339,8 +381,11 @@ def test_oauth_callback_exchange_failure_renders_error(
     def _boom(*_a: Any, **_k: Any) -> dict[str, Any]:
         raise RuntimeError("token endpoint 400")
 
+    state = _seed_oauth_state(client, "gdrive")
     with patch.object(oauth_mod, "_exchange_token", side_effect=_boom):
-        resp = client.get("/v1/connectors/gdrive/oauth/callback?code=bad")
+        resp = client.get(
+            f"/v1/connectors/gdrive/oauth/callback?code=bad&state={state}"
+        )
 
     assert resp.status_code == 500
     assert "Token Exchange Failed" in resp.text
@@ -354,12 +399,15 @@ def test_oauth_callback_rejects_missing_access_token_without_false_success(
     import openjarvis.connectors.oauth as oauth_mod
 
     client.post("/v1/connectors/spotify/connect", json={"code": "id:secret"})
+    state = _seed_oauth_state(client, "spotify")
     with patch.object(
         oauth_mod,
         "_exchange_token",
         return_value={"refresh_token": "refresh-only"},
     ):
-        resp = client.get("/v1/connectors/spotify/oauth/callback?code=bad-payload")
+        resp = client.get(
+            f"/v1/connectors/spotify/oauth/callback?code=bad-payload&state={state}"
+        )
 
     assert resp.status_code == 500
     assert "Token Exchange Failed" in resp.text

@@ -19,6 +19,57 @@ def store():
 
 
 class TestGetOrCreate:
+    def test_owner_qualified_key_rejects_mismatched_owner(
+        self,
+        store,
+    ):
+        qualified = "fake:owner:alice:sender:shared-sender"
+        store.get_or_create(
+            qualified,
+            "fake",
+            requester_id="alice",
+            owner_id="alice",
+        )
+
+        with pytest.raises(PermissionError):
+            store.get_or_create(
+                qualified,
+                "fake",
+                requester_id="bob",
+                owner_id="bob",
+            )
+        with pytest.raises(PermissionError):
+            store.append_message(
+                qualified,
+                "fake",
+                "user",
+                "cross-owner",
+                requester_id="bob",
+                owner_id="bob",
+            )
+        with pytest.raises(PermissionError):
+            store.set_pending_response(
+                qualified,
+                "fake",
+                "cross-owner",
+                requester_id="bob",
+                owner_id="bob",
+            )
+        with pytest.raises(PermissionError):
+            store.get_pending_response(
+                qualified,
+                "fake",
+                requester_id="bob",
+                owner_id="bob",
+            )
+        with pytest.raises(PermissionError):
+            store.get_notification_preference(
+                qualified,
+                "fake",
+                requester_id="bob",
+                owner_id="bob",
+            )
+
     def test_creates_new_session(self, store):
         session = store.get_or_create("user123", "twilio")
         assert session["sender_id"] == "user123"
@@ -53,9 +104,92 @@ class TestGetOrCreate:
 
         assert composite["conversation_history"] == []
         legacy = store.get_or_create("-222", "telegram")
-        assert legacy["conversation_history"][0]["content"] == (
-            "legacy group history"
+        assert legacy["conversation_history"][0]["content"] == ("legacy group history")
+
+    def test_same_native_sender_is_isolated_by_requester_and_restart(
+        self,
+        tmp_path,
+    ):
+        db_path = str(tmp_path / "sessions.db")
+        first = SessionStore(db_path=db_path)
+        first.get_or_create(
+            "shared-sender",
+            "fake",
+            requester_id="alice",
         )
+        first.get_or_create(
+            "shared-sender",
+            "fake",
+            requester_id="bob",
+        )
+        first.append_message(
+            "shared-sender",
+            "fake",
+            "user",
+            "alice only",
+            requester_id="alice",
+        )
+        first.append_message(
+            "shared-sender",
+            "fake",
+            "assistant",
+            "bob only",
+            requester_id="bob",
+        )
+        first.close()
+
+        reopened = SessionStore(db_path=db_path)
+        alice_session = reopened.get_or_create(
+            "shared-sender",
+            "fake",
+            requester_id="alice",
+        )
+        bob_session = reopened.get_or_create(
+            "shared-sender",
+            "fake",
+            requester_id="bob",
+        )
+        assert [m["content"] for m in alice_session["conversation_history"]] == [
+            "alice only"
+        ]
+        assert [m["content"] for m in bob_session["conversation_history"]] == [
+            "bob only"
+        ]
+        reopened.close()
+
+    def test_ownerless_composite_session_migrates_only_for_matching_requester(
+        self,
+        tmp_path,
+    ):
+        db_path = str(tmp_path / "sessions.db")
+        store = SessionStore(db_path=db_path)
+        with store._db_lock:
+            store._db.execute(
+                "INSERT INTO channel_sessions "
+                "(sender_id, channel_type, conversation_history, "
+                " requester_id, owner_id) "
+                "VALUES (?, ?, ?, NULL, NULL)",
+                (
+                    "telegram:user:111:chat:-222",
+                    "telegram",
+                    '[{"role":"user","content":"legacy"}]',
+                ),
+            )
+            store._db.commit()
+
+        bob = store.get_or_create(
+            "telegram:user:111:chat:-222",
+            "telegram",
+            requester_id="telegram:user:222",
+        )
+        alice = store.get_or_create(
+            "telegram:user:111:chat:-222",
+            "telegram",
+            requester_id="telegram:user:111",
+        )
+        assert bob["conversation_history"] == []
+        assert [m["content"] for m in alice["conversation_history"]] == ["legacy"]
+        store.close()
 
 
 class TestAppendMessage:
@@ -153,6 +287,38 @@ class TestNotificationPreference:
         session = store.get_or_create("user1", "twilio")
         assert session["preferred_notification_channel"] == "slack"
 
+    def test_shared_native_sender_preference_is_owner_qualified(self, store):
+        store.set_notification_preference(
+            "shared-sender",
+            "slack",
+            "slack",
+            recipient="C-ALICE",
+            requester_id="slack:user:alice",
+            owner_id="alice",
+        )
+        store.set_notification_preference(
+            "shared-sender",
+            "slack",
+            "slack",
+            recipient="C-BOB",
+            requester_id="slack:user:bob",
+            owner_id="bob",
+        )
+        alice = store.get_notification_preference(
+            "shared-sender",
+            "slack",
+            requester_id="slack:user:alice",
+            owner_id="alice",
+        )
+        bob = store.get_notification_preference(
+            "shared-sender",
+            "slack",
+            requester_id="slack:user:bob",
+            owner_id="bob",
+        )
+        assert alice["notification_recipient"] == "C-ALICE"
+        assert bob["notification_recipient"] == "C-BOB"
+
     def test_native_recipient_is_persisted(self, store):
         store.get_or_create("telegram:user:111:chat:-222", "telegram")
         store.set_notification_preference(
@@ -168,12 +334,145 @@ class TestNotificationPreference:
         assert session["notification_recipient"] == "-222"
 
 
+class TestNotificationDeliveries:
+    def test_reopen_preserves_stale_process_owned_pending_notification(
+        self,
+        tmp_path,
+    ):
+        db_path = str(tmp_path / "sessions.db")
+        seed = SessionStore(db_path=db_path)
+        seed.queue_notification(
+            "stale-notification",
+            "slack",
+            "C123",
+            "old process",
+            requester_id="alice",
+            process_id="process:old",
+        )
+        seed.close()
+
+        reopened = SessionStore(db_path=db_path)
+        status = reopened.get_notification_status("stale-notification")
+        assert status is not None
+        assert status["status"] == "pending"
+        reopened.close()
+
+    def test_missing_owner_is_rejected(self, store):
+        assert (
+            store.queue_notification(
+                "notification-no-owner",
+                "telegram",
+                "-222",
+                "must not queue",
+                requester_id="",
+                process_id="",
+            )
+            is False
+        )
+
+    def test_queue_is_duplicate_safe_and_persists_status(self, store):
+        queued = store.queue_notification(
+            "notification-1",
+            "telegram",
+            "-222",
+            "הודעה בעברית",
+        )
+        duplicate = store.queue_notification(
+            "notification-1",
+            "telegram",
+            "-222",
+            "הודעה בעברית",
+        )
+
+        assert queued is True
+        assert duplicate is False
+        assert (
+            store.mark_notification_status(
+                "notification-1",
+                "sent",
+            )
+            is True
+        )
+        status = store.get_notification_status("notification-1")
+        assert status["status"] == "sent"
+        assert status["attempts"] == 1
+
+    def test_failed_notification_is_due_for_bounded_retry(self, store):
+        assert store.queue_notification(
+            "notification-2",
+            "telegram",
+            "-222",
+            "retry",
+        )
+        assert store.mark_notification_status(
+            "notification-2",
+            "failed",
+            error="API unavailable",
+            retry_delay_seconds=1,
+        )
+        status = store.get_notification_status("notification-2")
+        assert status["status"] == "failed"
+        assert status["last_error"] == "API unavailable"
+
+    def test_restart_queue_excludes_sent_notifications(self, store):
+        store.queue_notification(
+            "notification-pending",
+            "telegram",
+            "-222",
+            "pending",
+        )
+        store.queue_notification(
+            "notification-sent",
+            "telegram",
+            "-222",
+            "sent",
+        )
+        store.mark_notification_status("notification-sent", "sent")
+
+        pending = store.get_pending_notifications()
+        assert [item["dedup_key"] for item in pending] == ["notification-pending"]
+
+
 class TestPendingResponse:
     def test_set_and_get(self, store):
         store.get_or_create("user1", "twilio")
         store.set_pending_response("user1", "twilio", "full long response text here")
         session = store.get_or_create("user1", "twilio")
         assert session["pending_response"] == "full long response text here"
+
+    def test_shared_native_sender_pending_is_owner_qualified(self, store):
+        store.set_pending_response(
+            "shared-sender",
+            "slack",
+            "alice pending",
+            requester_id="slack:user:alice",
+            owner_id="alice",
+        )
+        store.set_pending_response(
+            "shared-sender",
+            "slack",
+            "bob pending",
+            requester_id="slack:user:bob",
+            owner_id="bob",
+        )
+        assert (
+            store.get_pending_response(
+                "shared-sender",
+                "slack",
+                requester_id="slack:user:alice",
+                owner_id="alice",
+            )
+            == "alice pending"
+        )
+        assert (
+            store.get_pending_response(
+                "shared-sender",
+                "slack",
+                requester_id="slack:user:bob",
+                owner_id="bob",
+            )
+            == "bob pending"
+        )
 
     def test_clear_pending(self, store):
         store.get_or_create("user1", "twilio")

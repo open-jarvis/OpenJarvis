@@ -6,14 +6,18 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from openjarvis.agents._stubs import AgentContext
 from openjarvis.agents.proactive_agent import (
     _PROACTIVE_CRON_PROMPT,
+    ProactiveAgent,
     _build_notification_channel,
     register_cron,
 )
 from openjarvis.core.registry import ChannelRegistry
 from openjarvis.scheduler.scheduler import TaskScheduler
 from openjarvis.scheduler.store import SchedulerStore
+from openjarvis.tools.approval_store import ApprovalStore
+from openjarvis.tools.request_context import request_context
 
 
 @pytest.fixture()
@@ -93,6 +97,62 @@ class TestRegisterCron:
         assert current.id != legacy.id
         assert current.metadata["openjarvis_task_key"] == "proactive-daily"
         assert scheduler.list_tasks(status="cancelled")[0].id == legacy.id
+
+
+@pytest.mark.parametrize(
+    "requester_id",
+    ["rest:key:test", "process:worker-1", "household:shared", "shared:alice"],
+)
+def test_proactive_shared_requester_is_rejected_before_collection(
+    requester_id,
+):
+    engine = MagicMock()
+    store = ApprovalStore(":memory:")
+    agent = ProactiveAgent(
+        engine=engine,
+        model="test-model",
+        approval_store=store,
+    )
+    agent._executor = MagicMock()
+    result = agent.run(
+        context=AgentContext(metadata={"requester_id": requester_id}),
+    )
+    assert result.metadata["security_denied"] is True
+    agent._executor.execute.assert_not_called()
+    store.close()
+
+
+def test_proactive_run_falls_back_to_live_request_context():
+    from openjarvis.core.types import ToolResult
+
+    engine = MagicMock()
+    store = ApprovalStore(":memory:")
+    agent = ProactiveAgent(
+        engine=engine,
+        model="test-model",
+        approval_store=store,
+    )
+    agent._executor = MagicMock()
+    agent._executor.execute.return_value = ToolResult(
+        tool_name="digest_collect",
+        success=False,
+        content="",
+    )
+    with request_context(
+        requester_id="alice",
+        chat_id="chat-alice",
+        correlation_id="corr-live",
+        owner_id="alice",
+    ):
+        result = agent.run()
+
+    assert "Missing requester identity" not in result.content
+    collect_call = agent._executor.execute.call_args.args[0]
+    assert collect_call.requester_id == "alice"
+    assert collect_call.chat_id == "chat-alice"
+    assert collect_call.correlation_id == "corr-live"
+    assert collect_call.owner_id == "alice"
+    store.close()
 
 
 class TestNotificationChannel:

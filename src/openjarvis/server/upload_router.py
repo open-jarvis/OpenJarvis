@@ -7,7 +7,7 @@ import logging
 import uuid
 from typing import List, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 
 from openjarvis.connectors.store import KnowledgeStore
@@ -16,6 +16,101 @@ from openjarvis.core.config import DEFAULT_CONFIG_DIR
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1/connectors/upload", tags=["upload"])
+
+
+def _upload_namespace(request: Request, explicit_namespace: str = "") -> str:
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or ""
+    ).strip()
+    if requester_id:
+        try:
+            from openjarvis.tools.request_context import (
+                is_explicit_shared_namespace,
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                explicit_candidates = [
+                    str(explicit_namespace or "").strip(),
+                    str(
+                        getattr(
+                            getattr(request, "state", None),
+                            "explicit_shared_namespace",
+                            "",
+                        )
+                        or ""
+                    ).strip(),
+                    str(
+                        getattr(
+                            getattr(request, "state", None),
+                            "shared_namespace",
+                            "",
+                        )
+                        or ""
+                    ).strip(),
+                    str(
+                        getattr(
+                            getattr(request, "state", None),
+                            "namespace",
+                            "",
+                        )
+                        or ""
+                    ).strip(),
+                ]
+                try:
+                    headers = getattr(request, "headers", {}) or {}
+                    explicit_candidates.extend(
+                        [
+                            str(
+                                headers.get("X-OpenJarvis-Shared-Namespace") or ""
+                            ).strip(),
+                            str(headers.get("X-OpenJarvis-Namespace") or "").strip(),
+                        ]
+                    )
+                except Exception:
+                    pass
+                shared_namespace = next(
+                    (
+                        candidate
+                        for candidate in explicit_candidates
+                        if is_explicit_shared_namespace(
+                            candidate,
+                            requester_id=requester_id,
+                            owner_id=owner_id,
+                        )
+                    ),
+                    "",
+                )
+                if not shared_namespace:
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "Shared or synthetic principals cannot ingest "
+                            "personal knowledge without an explicit shared namespace"
+                        ),
+                    )
+                return shared_namespace
+        except HTTPException:
+            raise
+        except Exception:
+            if requester_id.startswith("rest:key:"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Shared API-key principals cannot ingest personal knowledge",
+                )
+        return requester_id
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    api_key = str(getattr(app_state, "api_key", "") or "").strip()
+    if api_key:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated requester identity is required",
+        )
+    return "rest:local"
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -115,6 +210,8 @@ def _get_store() -> KnowledgeStore:
 class PasteRequest(BaseModel):
     title: str = ""
     content: str
+    namespace: str = ""
+    shared_namespace: str = ""
 
 
 class IngestResponse(BaseModel):
@@ -128,7 +225,7 @@ class IngestResponse(BaseModel):
 
 
 @router.post("/ingest", response_model=IngestResponse)
-async def ingest_paste(body: PasteRequest) -> IngestResponse:
+async def ingest_paste(body: PasteRequest, request: Request) -> IngestResponse:
     """Ingest pasted text into the knowledge store."""
     text = body.content.strip()
     if not text:
@@ -137,6 +234,16 @@ async def ingest_paste(body: PasteRequest) -> IngestResponse:
     store = _get_store()
     doc_id = str(uuid.uuid4())
     chunks = _chunk_text(text)
+    namespace = _upload_namespace(
+        request,
+        explicit_namespace=body.shared_namespace or body.namespace,
+    )
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or requester_id
+    ).strip()
 
     for idx, chunk in enumerate(chunks):
         store.store(
@@ -146,6 +253,11 @@ async def ingest_paste(body: PasteRequest) -> IngestResponse:
             doc_id=doc_id,
             title=body.title or "Pasted text",
             chunk_index=idx,
+            metadata={
+                "_openjarvis_namespace": namespace,
+                "_openjarvis_requester_id": requester_id,
+                "_openjarvis_owner_id": owner_id,
+            },
         )
 
     logger.info("Ingested %d chunks from pasted text (doc_id=%s)", len(chunks), doc_id)
@@ -154,12 +266,25 @@ async def ingest_paste(body: PasteRequest) -> IngestResponse:
 
 @router.post("/ingest/files", response_model=IngestResponse)
 async def ingest_files(
+    request: Request,
     files: List[UploadFile] = File(...),
     title: Optional[str] = Form(None),
+    namespace: Optional[str] = Form(None),
+    shared_namespace: Optional[str] = Form(None),
 ) -> IngestResponse:
     """Ingest uploaded files into the knowledge store."""
     store = _get_store()
     total_chunks = 0
+    namespace = _upload_namespace(
+        request,
+        explicit_namespace=shared_namespace or namespace or "",
+    )
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or requester_id
+    ).strip()
 
     for upload in files:
         filename = upload.filename or "untitled"
@@ -205,6 +330,11 @@ async def ingest_files(
                 doc_id=doc_id,
                 title=doc_title,
                 chunk_index=idx,
+                metadata={
+                    "_openjarvis_namespace": namespace,
+                    "_openjarvis_requester_id": requester_id,
+                    "_openjarvis_owner_id": owner_id,
+                },
             )
 
         total_chunks += len(chunks)

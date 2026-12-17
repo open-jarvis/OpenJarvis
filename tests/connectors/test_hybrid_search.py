@@ -28,6 +28,31 @@ def _store_doc(
     )
 
 
+def test_thread_context_is_namespace_scoped() -> None:
+    store = KnowledgeStore(db_path=":memory:")
+    alice_id = store.store(
+        "Alice private sibling",
+        thread_id="shared-thread",
+        chunk_index=0,
+        metadata={"_openjarvis_namespace": "alice"},
+    )
+    store.store(
+        "Bob private sibling",
+        thread_id="shared-thread",
+        chunk_index=1,
+        metadata={"_openjarvis_namespace": "bob"},
+    )
+
+    search = HybridSearch(store)
+    context = search._thread_context(
+        "shared-thread",
+        alice_id,
+        namespace="alice",
+    )
+
+    assert [row["snippet"] for row in context] == ["Alice private sibling"]
+
+
 def test_next_calendar_events_returns_nearest_gcalendar_rows() -> None:
     """Generic upcoming-calendar queries should be chronological timelines."""
     store = KnowledgeStore(db_path=":memory:")

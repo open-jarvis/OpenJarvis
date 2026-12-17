@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
@@ -143,6 +144,30 @@ def create_webhook_router(
     """
     router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 
+    def _claim_provider_update(
+        active_bridge: Any,
+        channel_type: str,
+        update_id: str,
+    ) -> bool:
+        """Atomically claim a provider-native message ID where bridge storage exists."""
+        update_id = str(update_id or "").strip()
+        if not update_id:
+            return False
+        session_store = getattr(active_bridge, "_session_store", None)
+        claim_update = getattr(session_store, "claim_update", None)
+        if callable(claim_update):
+            try:
+                return bool(claim_update(channel_type, update_id))
+            except Exception:
+                logger.exception(
+                    "Failed to claim %s update receipt",
+                    channel_type,
+                )
+                return False
+        # Without persistent receipt storage, fail closed rather than allow
+        # replay or an unbounded in-memory fallback set.
+        return False
+
     # ----------------------------------------------------------
     # Twilio SMS
     # ----------------------------------------------------------
@@ -177,6 +202,16 @@ def create_webhook_router(
             "channel_bridge",
             None,
         )
+        message_sid = str(params.get("MessageSid", "") or "").strip()
+        if not _claim_provider_update(
+            active_bridge,
+            "twilio",
+            message_sid,
+        ):
+            return Response(
+                content="<Response></Response>",
+                media_type="application/xml",
+            )
 
         def _handle_twilio() -> None:
 
@@ -228,6 +263,12 @@ def create_webhook_router(
                     body,
                     "twilio",
                     max_length=1600,
+                    authorization_id=from_number,
+                    chat_id=from_number,
+                    requester_id=f"twilio:user:{from_number}",
+                    correlation_id=str(
+                        params.get("MessageSid") or signature or uuid.uuid4().hex
+                    ),
                 )
             else:
                 # Direct agent fallback
@@ -267,7 +308,18 @@ def create_webhook_router(
                             agent_id="server:webhook:twilio",
                             max_turns=5,
                         )
-                        result = agent.run(body)
+                        from openjarvis.tools.request_context import request_context
+
+                        with request_context(
+                            requester_id=f"twilio:user:{from_number}",
+                            chat_id=from_number,
+                            correlation_id=str(
+                                params.get("MessageSid")
+                                or signature
+                                or uuid.uuid4().hex
+                            ),
+                        ):
+                            result = agent.run(body)
                         response = result.content or ""
                 except Exception as _exc:
                     response = f"Error: {_exc}"
@@ -325,10 +377,26 @@ def create_webhook_router(
         handle = data.get("handle", {})
         sender = handle.get("address", "")
         text = data.get("text", "")
+        update_id = str(
+            payload.get("guid") or data.get("guid") or data.get("message_guid") or ""
+        ).strip()
+        active_bridge = bridge or getattr(
+            request.app.state,
+            "channel_bridge",
+            None,
+        )
+        if not active_bridge:
+            return Response("OK", status_code=200)
+        if not _claim_provider_update(
+            active_bridge,
+            "bluebubbles",
+            update_id,
+        ):
+            return Response("OK", status_code=200)
 
         task = asyncio.create_task(
             asyncio.to_thread(
-                bridge.handle_incoming,
+                active_bridge.handle_incoming,
                 sender,
                 text,
                 "bluebubbles",
@@ -395,6 +463,7 @@ def create_webhook_router(
                     text = message.get("text", {}).get("body", "")
                     if not sender or not text:
                         continue
+                    update_id = str(message.get("id", "") or "").strip()
 
                     if whatsapp_allowed_senders:
                         if not _whatsapp_sender_allowed(
@@ -413,6 +482,12 @@ def create_webhook_router(
                     )
                     if not active_bridge:
                         continue
+                    if not _claim_provider_update(
+                        active_bridge,
+                        "whatsapp",
+                        update_id,
+                    ):
+                        continue
 
                     def _handle_and_send(
                         sender_id: str = sender,
@@ -423,21 +498,39 @@ def create_webhook_router(
                             sender_id,
                             message_text,
                             "whatsapp",
+                            authorization_id=sender_id,
+                            chat_id=sender_id,
+                            requester_id=f"whatsapp:user:{sender_id}",
+                            correlation_id=str(update_id or uuid.uuid4().hex),
                         )
                         if not response:
                             return
+                        requester_id = f"whatsapp:user:{sender_id}"
+                        correlation_id = str(update_id or uuid.uuid4().hex)
+                        send_metadata = {
+                            "requester_id": requester_id,
+                            "chat_id": sender_id,
+                            "correlation_id": correlation_id,
+                            "owner_id": "rest:local",
+                        }
                         if hasattr(active, "send_to"):
                             active.send_to(
                                 "whatsapp",
                                 sender_id,
                                 response,
+                                requester_id=requester_id,
+                                chat_id=sender_id,
+                                correlation_id=correlation_id,
+                                owner_id="rest:local",
                             )
                         elif hasattr(active, "send"):
-                            active.send(sender_id, response)
+                            active.send(
+                                sender_id,
+                                response,
+                                metadata=send_metadata,
+                            )
 
-                    task = asyncio.create_task(
-                        asyncio.to_thread(_handle_and_send)
-                    )
+                    task = asyncio.create_task(asyncio.to_thread(_handle_and_send))
                     task.add_done_callback(_log_task_exception)
 
         return Response("OK", status_code=200)
@@ -449,9 +542,7 @@ def create_webhook_router(
     @router.post("/homeassistant")
     async def homeassistant_event(request: Request) -> Response:
         if not homeassistant_webhook_secret:
-            logger.error(
-                "Home Assistant webhook rejected: secret not configured."
-            )
+            logger.error("Home Assistant webhook rejected: secret not configured.")
             return Response(
                 "Webhook secret verification not configured",
                 status_code=403,
@@ -602,16 +693,44 @@ def create_webhook_router(
 
         message = format_homeassistant_event(payload)
         delivered = False
+        requester_id = str(
+            payload.get("requester_id") or payload.get("owner_id") or ""
+        ).strip()
+        owner_id = str(payload.get("owner_id") or requester_id or "").strip()
+        chat_id = str(payload.get("chat_id") or recipient).strip()
+        correlation_id = str(payload.get("correlation_id") or uuid.uuid4().hex).strip()
         if hasattr(active_bridge, "send_to"):
             delivered = active_bridge.send_to(
                 channel_type,
                 recipient,
                 message,
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
             )
         elif hasattr(active_bridge, "send"):
-            delivered = active_bridge.send(recipient, message)
+            delivered = active_bridge.send(
+                recipient,
+                message,
+                metadata={
+                    "requester_id": requester_id,
+                    "chat_id": chat_id,
+                    "correlation_id": correlation_id,
+                    "owner_id": owner_id,
+                },
+            )
         if not delivered and hasattr(active_bridge, "send"):
-            delivered = active_bridge.send(recipient, message)
+            delivered = active_bridge.send(
+                recipient,
+                message,
+                metadata={
+                    "requester_id": requester_id,
+                    "chat_id": chat_id,
+                    "correlation_id": correlation_id,
+                    "owner_id": owner_id,
+                },
+            )
 
         return Response(
             json.dumps({"delivered": bool(delivered)}),
@@ -645,6 +764,13 @@ def create_webhook_router(
 
         from_number = payload.get("from_number", "")
         content = payload.get("content", "")
+        update_id = str(
+            payload.get("message_id")
+            or payload.get("guid")
+            or payload.get("message_handle")
+            or payload.get("id")
+            or ""
+        ).strip()
 
         if not from_number or not content:
             return Response("OK", status_code=200)
@@ -656,6 +782,12 @@ def create_webhook_router(
 
         if not active_bridge:
             logger.warning("No channel bridge — cannot process SendBlue msg")
+            return Response("OK", status_code=200)
+        if not _claim_provider_update(
+            active_bridge,
+            "sendblue",
+            update_id,
+        ):
             return Response("OK", status_code=200)
 
         # Message queue tracking (per-sender)
@@ -671,6 +803,14 @@ def create_webhook_router(
             import threading
 
             lock = _sendblue_queues["_lock"]
+            requester_id = f"sendblue:user:{from_number}"
+            correlation_id = uuid.uuid4().hex
+            send_metadata = {
+                "requester_id": requester_id,
+                "chat_id": from_number,
+                "correlation_id": correlation_id,
+                "owner_id": "rest:local",
+            }
 
             # Track queue depth for this sender
             with lock:
@@ -685,11 +825,13 @@ def create_webhook_router(
                         from_number,
                         f"Message received! Message {position} in"
                         f" queue, will respond ASAP",
+                        metadata=send_metadata,
                     )
                 else:
                     reply_channel.send(
                         from_number,
                         "Message received! Working on it now...",
+                        metadata=send_metadata,
                     )
 
             # Periodic "still working" reminders every 60s
@@ -701,6 +843,7 @@ def create_webhook_router(
                         reply_channel.send(
                             from_number,
                             "Still working! Will reply ASAP",
+                            metadata=send_metadata,
                         )
 
             reminder = threading.Thread(target=_send_reminders, daemon=True)
@@ -708,7 +851,13 @@ def create_webhook_router(
 
             try:
                 response = active_bridge.handle_incoming(
-                    from_number, content, "sendblue"
+                    from_number,
+                    content,
+                    "sendblue",
+                    authorization_id=from_number,
+                    chat_id=from_number,
+                    requester_id=f"sendblue:user:{from_number}",
+                    correlation_id=correlation_id,
                 )
             finally:
                 done_event.set()
@@ -717,7 +866,11 @@ def create_webhook_router(
 
             # Format response for clean text message display
             if response and reply_channel:
-                reply_channel.send(from_number, _format_for_sms(response))
+                reply_channel.send(
+                    from_number,
+                    _format_for_sms(response),
+                    metadata=send_metadata,
+                )
 
         task = asyncio.create_task(asyncio.to_thread(_handle_and_reply))
         task.add_done_callback(_log_task_exception)

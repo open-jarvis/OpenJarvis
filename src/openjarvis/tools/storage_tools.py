@@ -15,6 +15,20 @@ from openjarvis.tools._stubs import BaseTool, ToolSpec
 from openjarvis.tools.storage._stubs import MemoryBackend
 
 
+def _memory_requester_namespace(tool_name: str) -> tuple[str | None, ToolResult | None]:
+    """Resolve and require the trusted requester namespace."""
+    try:
+        from openjarvis.tools.request_context import require_requester_id
+
+        return require_requester_id(), None
+    except Exception as exc:
+        return None, ToolResult(
+            tool_name=tool_name,
+            content=str(exc),
+            success=False,
+        )
+
+
 @ToolRegistry.register("memory_store")
 class MemoryStoreTool(BaseTool):
     """MCP-exposed tool: store content into memory backend."""
@@ -47,6 +61,9 @@ class MemoryStoreTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        namespace, identity_error = _memory_requester_namespace("memory_store")
+        if identity_error is not None:
+            return identity_error
         if self._backend is None:
             return ToolResult(
                 tool_name="memory_store",
@@ -64,6 +81,7 @@ class MemoryStoreTool(BaseTool):
             doc_id = self._backend.store(
                 content,
                 source=params.get("source", ""),
+                metadata={"_openjarvis_namespace": namespace},
             )
             return ToolResult(
                 tool_name="memory_store",
@@ -110,6 +128,9 @@ class MemoryRetrieveTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        namespace, identity_error = _memory_requester_namespace("memory_retrieve")
+        if identity_error is not None:
+            return identity_error
         if self._backend is None:
             return ToolResult(
                 tool_name="memory_retrieve",
@@ -125,7 +146,24 @@ class MemoryRetrieveTool(BaseTool):
             )
         try:
             top_k = int(params.get("top_k", 5))
-            results = self._backend.retrieve(query, top_k=top_k)
+            results = self._backend.retrieve(
+                query,
+                top_k=max(top_k * 10, top_k),
+                namespace=namespace,
+            )
+            results = [
+                result
+                for result in results
+                if str(
+                    (getattr(result, "metadata", {}) or {}).get(
+                        "_openjarvis_namespace",
+                        "",
+                    )
+                    or ""
+                ).strip()
+                == namespace
+            ]
+            results = results[: max(1, top_k)]
             if not results:
                 return ToolResult(
                     tool_name="memory_retrieve",
@@ -181,6 +219,9 @@ class MemorySearchTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        namespace, identity_error = _memory_requester_namespace("memory_search")
+        if identity_error is not None:
+            return identity_error
         if self._backend is None:
             return ToolResult(
                 tool_name="memory_search",
@@ -196,7 +237,24 @@ class MemorySearchTool(BaseTool):
             )
         try:
             top_k = int(params.get("top_k", 5))
-            results = self._backend.retrieve(query, top_k=top_k)
+            results = self._backend.retrieve(
+                query,
+                top_k=max(top_k * 10, top_k),
+                namespace=namespace,
+            )
+            results = [
+                result
+                for result in results
+                if str(
+                    (getattr(result, "metadata", {}) or {}).get(
+                        "_openjarvis_namespace",
+                        "",
+                    )
+                    or ""
+                ).strip()
+                == namespace
+            ]
+            results = results[: max(1, top_k)]
             if not results:
                 return ToolResult(
                     tool_name="memory_search",
@@ -258,6 +316,9 @@ class MemoryIndexTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        namespace, identity_error = _memory_requester_namespace("memory_index")
+        if identity_error is not None:
+            return identity_error
         if self._backend is None:
             return ToolResult(
                 tool_name="memory_index",
@@ -292,7 +353,11 @@ class MemoryIndexTool(BaseTool):
             chunks = ingest_path(Path(path), config=chunk_cfg)
             stored = 0
             for chunk in chunks:
-                self._backend.store(chunk.content, source=chunk.source)
+                self._backend.store(
+                    chunk.content,
+                    source=chunk.source,
+                    metadata={"_openjarvis_namespace": namespace},
+                )
                 stored += 1
             return ToolResult(
                 tool_name="memory_index",

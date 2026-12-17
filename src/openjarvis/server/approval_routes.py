@@ -74,9 +74,25 @@ def _requester_id_for_request(request: Request) -> str:
         or ""
     ).strip()
     if not requester_id:
+        app = getattr(request, "app", None)
+        app_state = getattr(app, "state", None)
+        api_key = str(getattr(app_state, "api_key", "") or "").strip()
+        if not api_key:
+            return "rest:local"
         raise HTTPException(
             status_code=403,
             detail="Authenticated requester identity is required",
+        )
+    try:
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        disallowed = is_shared_personal_principal(requester_id)
+    except Exception:
+        disallowed = requester_id.startswith("rest:key:")
+    if disallowed:
+        raise HTTPException(
+            status_code=403,
+            detail="Shared or synthetic principals cannot access personal approvals",
         )
     return requester_id
 
@@ -200,7 +216,7 @@ async def approve_action(action_id: str, request: Request) -> Dict[str, Any]:
             executor_fn=executor_fn,
         )
         tool.set_requester(requester_id)
-        result = tool.execute(action_ids=[action_id])
+        result = tool.execute(action_ids=[action_id], human_approval=True)
         metadata = result.metadata or {}
         if metadata.get("executed") == 1:
             return {"status": "executed", "id": action_id}

@@ -336,14 +336,15 @@ class NativeReActAgent(ToolUsingAgent):
                     else ""
                 ),
                 chat_id=(
-                    context.metadata.get("chat_id", "")
-                    if context is not None
-                    else ""
+                    context.metadata.get("chat_id", "") if context is not None else ""
                 ),
                 correlation_id=(
                     context.metadata.get("correlation_id", "")
                     if context is not None
                     else ""
+                ),
+                owner_id=(
+                    context.metadata.get("owner_id", "") if context is not None else ""
                 ),
             )
 

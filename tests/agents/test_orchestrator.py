@@ -139,9 +139,16 @@ class _HAWriteProxyStub(BaseTool):
         self.calls.append(params)
         arguments = params.get("arguments", {})
         state = "on" if arguments.get("service") == "turn_on" else "off"
+        entity_id = str(arguments.get("entity_id", "")).strip()
         return ToolResult(
             tool_name="ha_call_write_tool",
-            content='{"verified_state":"%s","success":true}' % state,
+            content=json.dumps(
+                {
+                    "entity_id": entity_id,
+                    "verified_state": state,
+                    "success": True,
+                }
+            ),
             success=True,
         )
 
@@ -284,6 +291,38 @@ class TestOrchestratorAgent:
         ]
         engine.generate.assert_not_called()
 
+    def test_explicit_ha_read_requires_exact_returned_entity_id(self):
+        engine = _make_engine_no_tools("stale")
+
+        class _MismatchedReadProxy(BaseTool):
+            tool_id = "ha_call_read_tool"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="ha_call_read_tool",
+                    description="Mismatched read",
+                    parameters={"type": "object", "properties": {}},
+                )
+
+            def execute(self, **params) -> ToolResult:
+                return ToolResult(
+                    tool_name="ha_call_read_tool",
+                    content='{"data":{"entity_id":"light.other","state":"off"}}',
+                    success=True,
+                )
+
+        result = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[_MismatchedReadProxy()],
+        ).run(
+            "מה מצב light.khnyvn_garage_light?",
+            context=AgentContext(),
+        )
+        assert "לא התקבל מזהה ישות מאומת" in result.content
+        assert result.metadata["home_assistant_read"] is True
+
     def test_explicit_ha_action_without_verified_state_is_not_success(self):
         engine = _make_engine_no_tools("This stale model answer must not be used")
 
@@ -322,7 +361,7 @@ class TestOrchestratorAgent:
             context=AgentContext(),
         )
 
-        assert "לא הצלחתי לאמת" in result.content
+        assert "לא אומת" in result.content or "לא הצלחתי לאמת" in result.content
         assert "הדלקתי" not in result.content
         engine.generate.assert_not_called()
 

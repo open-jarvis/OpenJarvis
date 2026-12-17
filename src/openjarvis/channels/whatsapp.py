@@ -41,17 +41,20 @@ class WhatsAppChannel(BaseChannel):
         *,
         phone_number_id: str = "",
         allowed_senders: str = "",
-        require_authorized_senders: bool = False,
+        require_authorized_senders: bool = True,
         bus: Optional[EventBus] = None,
     ) -> None:
         self._token = access_token or os.environ.get("WHATSAPP_ACCESS_TOKEN", "")
-        self._phone_number_id = phone_number_id or os.environ.get(
-            "WHATSAPP_PHONE_NUMBER_ID",
-            "",
+        phone_number_id = str(
+            phone_number_id or os.environ.get("WHATSAPP_PHONE_NUMBER_ID", "") or ""
+        ).strip()
+        self._phone_number_id = (
+            phone_number_id
+            if phone_number_id.isascii() and phone_number_id.isdigit()
+            else ""
         )
-        self._allowed_senders = (
-            allowed_senders
-            or os.environ.get("WHATSAPP_ALLOWED_SENDERS", "")
+        self._allowed_senders = allowed_senders or os.environ.get(
+            "WHATSAPP_ALLOWED_SENDERS", ""
         )
         self._require_authorized_senders = require_authorized_senders
         self._bus = bus
@@ -64,6 +67,10 @@ class WhatsAppChannel(BaseChannel):
         """Mark as connected (send-only — no persistent connection)."""
         if not self._token:
             logger.warning("No WhatsApp access token configured")
+            self._status = ChannelStatus.ERROR
+            return
+        if not self._phone_number_id:
+            logger.warning("No WhatsApp phone number ID configured")
             self._status = ChannelStatus.ERROR
             return
         self._status = ChannelStatus.CONNECTED
@@ -85,6 +92,9 @@ class WhatsAppChannel(BaseChannel):
         """Send a message via the WhatsApp Cloud API."""
         if not self._token:
             logger.warning("Cannot send: no WhatsApp access token")
+            return False
+        if not self._phone_number_id:
+            logger.warning("Cannot send: no WhatsApp phone number ID")
             return False
 
         try:

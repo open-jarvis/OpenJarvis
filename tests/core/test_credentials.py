@@ -1,6 +1,7 @@
 """Tests for credential persistence module."""
 
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,6 +9,7 @@ from openjarvis.core.credentials import (
     TOOL_CREDENTIALS,
     delete_credential,
     get_credential_status,
+    get_tool_credential,
     inject_credentials,
     load_credentials,
     save_credential,
@@ -109,7 +111,7 @@ def test_restore_environ_preserves_legitimate_ambient_key(cred_path):
     _restore_credential_environ(baseline)
 
     save_credential("web_search", "TAVILY_API_KEY", "tvly-test", path=cred_path)
-    assert os.environ["TAVILY_API_KEY"] == "tvly-test"
+    assert os.environ["TAVILY_API_KEY"] == "tvly-legitimate-ambient"
 
     _restore_credential_environ(baseline)
     assert os.environ["TAVILY_API_KEY"] == "tvly-legitimate-ambient"
@@ -149,6 +151,32 @@ def test_file_permissions(cred_path):
     assert mode == "0o600"
 
 
+def test_empty_environment_value_falls_back_to_saved_credential(cred_path, monkeypatch):
+    save_credential("web_search", "TAVILY_API_KEY", "tvly-file", path=cred_path)
+    monkeypatch.setenv("TAVILY_API_KEY", "   ")
+
+    inject_credentials(path=cred_path)
+
+    assert os.environ["TAVILY_API_KEY"] == "tvly-file"
+
+
+def test_environment_credential_overrides_saved_file(cred_path, monkeypatch):
+    save_credential("web_search", "TAVILY_API_KEY", "tvly-file", path=cred_path)
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-env")
+
+    inject_credentials(path=cred_path)
+
+    assert os.environ["TAVILY_API_KEY"] == "tvly-env"
+    assert (
+        get_tool_credential(
+            "web_search",
+            "TAVILY_API_KEY",
+            path=cred_path,
+        )
+        == "tvly-env"
+    )
+
+
 def test_inject_credentials_restores_saved_value(cred_path):
     save_credential("web_search", "TAVILY_API_KEY", "tvly-persisted", path=cred_path)
     os.environ.pop("TAVILY_API_KEY", None)
@@ -156,6 +184,57 @@ def test_inject_credentials_restores_saved_value(cred_path):
     inject_credentials(path=cred_path)
 
     assert os.environ["TAVILY_API_KEY"] == "tvly-persisted"
+
+
+def test_inject_credentials_environment_over_file(cred_path, monkeypatch):
+    cred_path.write_text(
+        '[web_search]\nTAVILY_API_KEY = "tvly-file"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-env")
+
+    inject_credentials(path=cred_path)
+
+    assert os.environ["TAVILY_API_KEY"] == "tvly-env"
+
+
+def test_inject_credentials_empty_environment_uses_file(cred_path, monkeypatch):
+    cred_path.write_text(
+        '[web_search]\nTAVILY_API_KEY = "tvly-file"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TAVILY_API_KEY", "")
+
+    inject_credentials(path=cred_path)
+
+    assert os.environ["TAVILY_API_KEY"] == "tvly-file"
+
+
+def test_server_api_key_precedence(monkeypatch):
+    from openjarvis.core.credentials import resolve_server_api_key
+
+    config = SimpleNamespace(
+        server=SimpleNamespace(
+            auth=SimpleNamespace(api_key="config-key"),
+        )
+    )
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "env-key")
+    assert resolve_server_api_key("argument-key", config=config) == "argument-key"
+    assert resolve_server_api_key("", config=config) == "env-key"
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "")
+    assert resolve_server_api_key("", config=config) == "config-key"
+
+
+def test_explicit_empty_config_does_not_fallback_to_default(monkeypatch):
+    from openjarvis.core.credentials import resolve_server_api_key
+
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "")
+    config = SimpleNamespace(
+        server=SimpleNamespace(
+            auth=SimpleNamespace(api_key=""),
+        )
+    )
+    assert resolve_server_api_key("", config=config) == ""
 
 
 def test_delete_credential_removes_file_value_and_env(cred_path):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from pathlib import Path
 
@@ -12,6 +13,17 @@ from openjarvis.core.types import StepType, Trace, TraceStep
 from openjarvis.traces.store import TraceStore
 
 
+def test_shared_principal_trace_is_not_persisted(tmp_path: Path) -> None:
+    store = TraceStore(tmp_path / "traces.db")
+    store.save(
+        _make_trace(
+            requester_id="rest:key:shared",
+            owner_id="rest:key:shared",
+        )
+    )
+    assert store.count() == 0
+
+
 def _make_trace(
     query: str = "test query",
     agent: str = "orchestrator",
@@ -20,6 +32,8 @@ def _make_trace(
     outcome: str | None = None,
     feedback: float | None = None,
     num_steps: int = 2,
+    owner_id: str = "rest:local",
+    requester_id: str = "rest:local",
 ) -> Trace:
     """Helper to create a trace with steps."""
     now = time.time()
@@ -47,6 +61,8 @@ def _make_trace(
         total_tokens=100,
         total_latency_seconds=1.0,
         steps=steps,
+        owner_id=owner_id,
+        requester_id=requester_id,
     )
     return trace
 
@@ -95,6 +111,40 @@ class TestTraceStore:
     def test_get_nonexistent(self, tmp_path: Path) -> None:
         store = TraceStore(tmp_path / "test.db")
         assert store.get("nonexistent") is None
+        store.close()
+
+    def test_get_rejects_cross_owner(self, tmp_path: Path) -> None:
+        store = TraceStore(tmp_path / "test.db")
+        trace = _make_trace(owner_id="alice", requester_id="alice")
+        store.save(trace)
+        assert store.get(trace.trace_id, owner_id="alice") is not None
+        assert store.get(trace.trace_id, owner_id="bob") is None
+        store.close()
+
+    def test_update_feedback_scoped_rejects_cross_owner(self, tmp_path: Path) -> None:
+        store = TraceStore(tmp_path / "test.db")
+        trace = _make_trace(owner_id="alice", requester_id="alice")
+        store.save(trace)
+
+        assert not store.update_feedback(
+            trace.trace_id,
+            0.9,
+            owner_id="bob",
+            requester_id="bob",
+        )
+        untouched = store.get(trace.trace_id)
+        assert untouched is not None
+        assert untouched.feedback is None
+
+        assert store.update_feedback(
+            trace.trace_id,
+            0.9,
+            owner_id="alice",
+            requester_id="alice",
+        )
+        updated = store.get(trace.trace_id, owner_id="alice", requester_id="alice")
+        assert updated is not None
+        assert updated.feedback == pytest.approx(0.9)
         store.close()
 
     def test_count(self, tmp_path: Path) -> None:
@@ -149,6 +199,16 @@ class TestTraceStore:
         traces = store.list_traces(model="llama3:70b")
         assert len(traces) == 1
         assert traces[0].model == "llama3:70b"
+        store.close()
+
+    def test_list_traces_filter_owner(self, tmp_path: Path) -> None:
+        store = TraceStore(tmp_path / "test.db")
+        alice = _make_trace(query="alice", owner_id="alice", requester_id="alice")
+        bob = _make_trace(query="bob", owner_id="bob", requester_id="bob")
+        store.save(alice)
+        store.save(bob)
+        traces = store.list_traces(owner_id="alice")
+        assert [trace.trace_id for trace in traces] == [alice.trace_id]
         store.close()
 
     def test_list_traces_filter_outcome(self, tmp_path: Path) -> None:
@@ -294,3 +354,70 @@ class TestTraceStore:
         assert reopened.get(repaired.trace_id) is not None
         assert reopened.count() == 1
         reopened.close()
+
+    def test_legacy_db_migrates_owner_and_requester(self, tmp_path: Path) -> None:
+        db_path = tmp_path / "legacy.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """\
+CREATE TABLE traces (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id             TEXT    NOT NULL UNIQUE,
+    query                TEXT    NOT NULL DEFAULT '',
+    agent                TEXT    NOT NULL DEFAULT '',
+    model                TEXT    NOT NULL DEFAULT '',
+    engine               TEXT    NOT NULL DEFAULT '',
+    result               TEXT    NOT NULL DEFAULT '',
+    outcome              TEXT,
+    feedback             REAL,
+    started_at           REAL    NOT NULL DEFAULT 0.0,
+    ended_at             REAL    NOT NULL DEFAULT 0.0,
+    total_tokens         INTEGER NOT NULL DEFAULT 0,
+    total_latency_seconds REAL   NOT NULL DEFAULT 0.0,
+    metadata             TEXT    NOT NULL DEFAULT '{}',
+    messages             TEXT    NOT NULL DEFAULT '[]'
+)
+"""
+        )
+        conn.execute(
+            """\
+CREATE TABLE trace_steps (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id         TEXT    NOT NULL,
+    step_index       INTEGER NOT NULL,
+    step_type        TEXT    NOT NULL,
+    timestamp        REAL    NOT NULL DEFAULT 0.0,
+    duration_seconds REAL    NOT NULL DEFAULT 0.0,
+    input            TEXT    NOT NULL DEFAULT '{}',
+    output           TEXT    NOT NULL DEFAULT '{}',
+    metadata         TEXT    NOT NULL DEFAULT '{}'
+)
+"""
+        )
+        conn.execute(
+            "INSERT INTO traces (trace_id, query, agent, result) "
+            "VALUES ('legacy-trace', 'q', 'a', 'r')"
+        )
+        conn.commit()
+        conn.close()
+
+        store = TraceStore(db_path)
+        trace = store.get("legacy-trace")
+        assert trace is not None
+        assert trace.owner_id == "rest:local"
+        assert trace.requester_id == "rest:local"
+        assert store.update_feedback(
+            "legacy-trace",
+            0.7,
+            owner_id="rest:local",
+            requester_id="rest:local",
+        )
+        updated = store.get(
+            "legacy-trace",
+            owner_id="rest:local",
+            requester_id="rest:local",
+        )
+        assert updated is not None
+        assert updated.feedback == pytest.approx(0.7)
+        assert store.list_traces(owner_id="rest:local")
+        store.close()

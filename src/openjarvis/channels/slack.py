@@ -42,10 +42,42 @@ class SlackChannel(BaseChannel):
         *,
         app_token: str = "",
         bus: Optional[EventBus] = None,
+        allowed_user_ids: str = "",
+        allowed_channel_ids: str = "",
+        allowed_dm_ids: str = "",
+        allowed_group_ids: str = "",
     ) -> None:
         self._token = bot_token or os.environ.get("SLACK_BOT_TOKEN", "")
         self._app_token = app_token or os.environ.get("SLACK_APP_TOKEN", "")
         self._bus = bus
+        self._allowed_users = {
+            str(value).strip()
+            for value in str(
+                allowed_user_ids or os.environ.get("SLACK_ALLOWED_USER_IDS", "")
+            ).split(",")
+            if str(value).strip()
+        }
+        self._allowed_channels = {
+            str(value).strip()
+            for value in str(
+                allowed_channel_ids or os.environ.get("SLACK_ALLOWED_CHANNEL_IDS", "")
+            ).split(",")
+            if str(value).strip()
+        }
+        self._allowed_dms = {
+            str(value).strip()
+            for value in str(
+                allowed_dm_ids or os.environ.get("SLACK_ALLOWED_DM_IDS", "")
+            ).split(",")
+            if str(value).strip()
+        }
+        self._allowed_groups = {
+            str(value).strip()
+            for value in str(
+                allowed_group_ids or os.environ.get("SLACK_ALLOWED_GROUP_IDS", "")
+            ).split(",")
+            if str(value).strip()
+        }
         self._handlers: List[ChannelHandler] = []
         self._status = ChannelStatus.DISCONNECTED
         self._listener_thread: Optional[threading.Thread] = None
@@ -69,6 +101,19 @@ class SlackChannel(BaseChannel):
             if not self._app_token:
                 logger.info("No app token for Socket Mode; send-only mode")
                 self._status = ChannelStatus.CONNECTED
+                return
+            if not any(
+                (
+                    self._allowed_users,
+                    self._allowed_channels,
+                    self._allowed_dms,
+                    self._allowed_groups,
+                )
+            ):
+                logger.error(
+                    "Slack Socket Mode requires an explicit user/channel allowlist"
+                )
+                self._status = ChannelStatus.ERROR
                 return
 
             self._listener_thread = threading.Thread(
@@ -173,12 +218,61 @@ class SlackChannel(BaseChannel):
                 if req.type == "events_api":
                     event = req.payload.get("event", {})
                     if event.get("type") == "message" and "subtype" not in event:
+                        channel_id = str(event.get("channel") or "").strip()
+                        sender_id = str(event.get("user") or "").strip()
+                        chat_type = str(event.get("channel_type") or "").strip()
+                        if not chat_type:
+                            chat_type = "dm" if channel_id.startswith("D") else "group"
+                        if not sender_id:
+                            client_obj.send_socket_mode_response(
+                                SocketModeResponse(envelope_id=req.envelope_id)
+                            )
+                            return
+                        if self._allowed_users and sender_id not in self._allowed_users:
+                            client_obj.send_socket_mode_response(
+                                SocketModeResponse(envelope_id=req.envelope_id)
+                            )
+                            return
+                        if (
+                            self._allowed_channels
+                            and channel_id not in self._allowed_channels
+                        ):
+                            client_obj.send_socket_mode_response(
+                                SocketModeResponse(envelope_id=req.envelope_id)
+                            )
+                            return
+                        if chat_type in {"dm", "direct", "im"}:
+                            if (
+                                self._allowed_dms
+                                and channel_id not in self._allowed_dms
+                            ):
+                                client_obj.send_socket_mode_response(
+                                    SocketModeResponse(envelope_id=req.envelope_id)
+                                )
+                                return
+                        elif chat_type in {"group", "channel", "mpim"}:
+                            if (
+                                self._allowed_groups
+                                and channel_id not in self._allowed_groups
+                            ):
+                                client_obj.send_socket_mode_response(
+                                    SocketModeResponse(envelope_id=req.envelope_id)
+                                )
+                                return
+                        else:
+                            client_obj.send_socket_mode_response(
+                                SocketModeResponse(envelope_id=req.envelope_id)
+                            )
                         cm = ChannelMessage(
                             channel="slack",
                             sender=event.get("user", ""),
                             content=event.get("text", ""),
                             message_id=event.get("ts", ""),
-                            conversation_id=event.get("channel", ""),
+                            conversation_id=channel_id,
+                            metadata={
+                                "chat_type": chat_type,
+                                "sender": str(event.get("user") or "").strip(),
+                            },
                         )
                         for handler in self._handlers:
                             try:

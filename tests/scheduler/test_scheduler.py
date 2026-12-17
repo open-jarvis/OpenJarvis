@@ -66,6 +66,62 @@ class TestScheduledTask:
 # -- TaskScheduler create/list -----------------------------------------------
 
 
+class TestRequesterOwnership:
+    def test_owner_becomes_authoritative_scheduled_identity(self, scheduler):
+        task = scheduler.create_task(
+            prompt="Owner only",
+            schedule_type="once",
+            schedule_value="2030-01-01T00:00:00+00:00",
+            requester_id="bob",
+            owner_id="alice",
+            chat_id="-111",
+            correlation_id="alice-correlation",
+        )
+        assert task.requester_id == "alice"
+        assert task.owner_id == "alice"
+
+    def test_alice_bob_task_mutations_are_isolated(self, scheduler):
+        alice_task = scheduler.create_task(
+            prompt="Alice only",
+            schedule_type="once",
+            schedule_value="2030-01-01T00:00:00+00:00",
+            requester_id="alice",
+            chat_id="-111",
+            correlation_id="alice-correlation",
+        )
+        bob_task = scheduler.create_task(
+            prompt="Bob only",
+            schedule_type="once",
+            schedule_value="2030-01-01T00:00:00+00:00",
+            requester_id="bob",
+            chat_id="-222",
+            correlation_id="bob-correlation",
+        )
+
+        assert [
+            t.id
+            for t in scheduler.list_tasks(
+                requester_id="alice",
+            )
+        ] == [alice_task.id]
+        assert [
+            t.id
+            for t in scheduler.list_tasks(
+                requester_id="bob",
+            )
+        ] == [bob_task.id]
+
+        with pytest.raises(KeyError):
+            scheduler.pause_task(alice_task.id, requester_id="bob")
+        with pytest.raises(KeyError):
+            scheduler.resume_task(bob_task.id, requester_id="alice")
+        with pytest.raises(KeyError):
+            scheduler.cancel_task(alice_task.id, requester_id="bob")
+
+        scheduler.pause_task(alice_task.id, requester_id="alice")
+        assert scheduler.list_tasks(requester_id="alice")[0].status == "paused"
+
+
 class TestCreateAndList:
     def test_create_task(self, scheduler):
         task = scheduler.create_task(

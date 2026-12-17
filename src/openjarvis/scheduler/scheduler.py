@@ -18,6 +18,17 @@ logger = logging.getLogger(__name__)
 SCHEDULER_TASK_START = "scheduler_task_start"
 SCHEDULER_TASK_END = "scheduler_task_end"
 
+_CONTEXT_METADATA_KEYS = {
+    "_openjarvis_requester_id",
+    "_openjarvis_owner_id",
+    "_openjarvis_chat_id",
+    "_openjarvis_correlation_id",
+    "requester_id",
+    "owner_id",
+    "chat_id",
+    "correlation_id",
+}
+
 
 @dataclass(slots=True)
 class ScheduledTask:
@@ -34,6 +45,71 @@ class ScheduledTask:
     agent: str = "simple"
     tools: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
+    requester_id: str = ""
+    owner_id: str = ""
+    chat_id: str = ""
+    correlation_id: str = ""
+
+    def __post_init__(self) -> None:
+        """Keep transient execution identity outside task metadata."""
+        metadata = dict(self.metadata or {})
+        if not str(self.owner_id or "").strip():
+            self.owner_id = str(
+                metadata.get("_openjarvis_owner_id") or metadata.get("owner_id") or ""
+            ).strip()
+        if not str(self.requester_id or "").strip():
+            self.requester_id = ""
+        if not str(self.chat_id or "").strip():
+            self.chat_id = str(
+                metadata.get("_openjarvis_chat_id") or metadata.get("chat_id") or ""
+            ).strip()
+        if not str(self.correlation_id or "").strip():
+            self.correlation_id = str(
+                metadata.get("_openjarvis_correlation_id")
+                or metadata.get("correlation_id")
+                or ""
+            ).strip()
+        self.requester_id = str(self.requester_id or "").strip()
+        self.chat_id = str(self.chat_id or "").strip()
+        self.correlation_id = str(self.correlation_id or "").strip()
+        self.owner_id = str(self.owner_id or "").strip()
+        if not self.owner_id and self.requester_id:
+            self.owner_id = self.requester_id
+        if not self.owner_id:
+            self.owner_id = "rest:local"
+        if self.owner_id:
+            self.requester_id = self.owner_id
+        if not self.requester_id:
+            self.requester_id = "rest:local"
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if (
+                self.requester_id and is_shared_personal_principal(self.requester_id)
+            ) or (self.owner_id and is_shared_personal_principal(self.owner_id)):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot own personal scheduled tasks"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            if self.requester_id.startswith("rest:key:") or (
+                self.owner_id and self.owner_id.startswith("rest:key:")
+            ):
+                raise PermissionError(
+                    "Shared API-key principals cannot own personal scheduled tasks"
+                )
+        if not self.chat_id:
+            self.chat_id = f"rest:{self.requester_id}"
+        if not self.correlation_id:
+            self.correlation_id = uuid.uuid4().hex
+        self.metadata = {
+            key: value
+            for key, value in metadata.items()
+            if key not in _CONTEXT_METADATA_KEYS
+        }
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to a plain dict for store persistence."""
@@ -48,7 +124,15 @@ class ScheduledTask:
             "last_run": self.last_run,
             "agent": self.agent,
             "tools": self.tools,
-            "metadata": self.metadata,
+            "metadata": {
+                key: value
+                for key, value in (self.metadata or {}).items()
+                if key not in _CONTEXT_METADATA_KEYS
+            },
+            "requester_id": str(self.requester_id or "").strip(),
+            "owner_id": str(self.owner_id or "").strip(),
+            "chat_id": str(self.chat_id or "").strip(),
+            "correlation_id": str(self.correlation_id or "").strip(),
         }
 
     @classmethod
@@ -66,6 +150,10 @@ class ScheduledTask:
             agent=d.get("agent", "simple"),
             tools=d.get("tools", ""),
             metadata=d.get("metadata", {}),
+            requester_id=d.get("requester_id", ""),
+            owner_id=d.get("owner_id", ""),
+            chat_id=d.get("chat_id", ""),
+            correlation_id=d.get("correlation_id", ""),
         )
 
 
@@ -134,6 +222,65 @@ class TaskScheduler:
         **kwargs: Any,
     ) -> ScheduledTask:
         """Create and persist a new scheduled task."""
+        try:
+            from openjarvis.tools.request_context import get_owner_id, get_requester_id
+
+            context_requester_id = get_requester_id()
+            context_owner_id = get_owner_id()
+        except Exception:
+            context_requester_id = ""
+            context_owner_id = ""
+        metadata = dict(kwargs.get("metadata", {}) or {})
+        legacy_chat_id = str(
+            metadata.get("_openjarvis_chat_id") or metadata.get("chat_id") or ""
+        ).strip()
+        legacy_correlation_id = str(
+            metadata.get("_openjarvis_correlation_id")
+            or metadata.get("correlation_id")
+            or ""
+        ).strip()
+        if "requester_id" in kwargs:
+            requester_id = str(kwargs.get("requester_id") or "").strip()
+        else:
+            requester_id = context_requester_id or "rest:local"
+        if "owner_id" in kwargs:
+            owner_id = str(kwargs.get("owner_id") or "").strip()
+        else:
+            owner_id = context_owner_id or requester_id
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            shared_principal = is_shared_personal_principal(requester_id)
+            owner_shared_principal = is_shared_personal_principal(owner_id)
+        except Exception:
+            shared_principal = requester_id.startswith("rest:key:")
+            owner_shared_principal = owner_id.startswith("rest:key:")
+        if shared_principal or owner_shared_principal:
+            raise PermissionError(
+                "Shared API-key principals cannot create personal scheduled tasks"
+            )
+        if not owner_id:
+            owner_id = requester_id or "rest:local"
+        if not requester_id:
+            requester_id = owner_id or "rest:local"
+        if owner_id:
+            requester_id = owner_id
+        if "chat_id" in kwargs:
+            chat_id = str(kwargs.get("chat_id") or "").strip()
+        else:
+            chat_id = legacy_chat_id
+        if "correlation_id" in kwargs:
+            correlation_id = str(kwargs.get("correlation_id") or "").strip()
+        else:
+            correlation_id = legacy_correlation_id
+        if requester_id and not chat_id:
+            chat_id = f"rest:{requester_id}"
+        if requester_id and not correlation_id:
+            correlation_id = uuid.uuid4().hex
+        for key in _CONTEXT_METADATA_KEYS:
+            metadata.pop(key, None)
         task = ScheduledTask(
             id=uuid.uuid4().hex[:16],
             prompt=prompt,
@@ -142,33 +289,141 @@ class TaskScheduler:
             agent=kwargs.get("agent", "simple"),
             tools=kwargs.get("tools", ""),
             context_mode=kwargs.get("context_mode", "isolated"),
-            metadata=kwargs.get("metadata", {}),
+            metadata=metadata,
+            requester_id=requester_id,
+            owner_id=owner_id,
+            chat_id=chat_id,
+            correlation_id=correlation_id,
         )
         task.next_run = self._compute_next_run(task)
         with self._lock:
             self._store.save_task(task.to_dict())
         return task
 
-    def list_tasks(self, *, status: Optional[str] = None) -> List[ScheduledTask]:
+    def list_tasks(
+        self,
+        *,
+        status: Optional[str] = None,
+        requester_id: str = "",
+    ) -> List[ScheduledTask]:
         """Return tasks, optionally filtered by *status*."""
+        if not requester_id:
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                requester_id = get_requester_id()
+            except Exception:
+                requester_id = ""
+        requester_id = str(requester_id or "").strip()
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                return []
+        except Exception:
+            if requester_id.startswith("rest:key:"):
+                return []
         with self._lock:
             rows = self._store.list_tasks(status=status)
-        return [ScheduledTask.from_dict(r) for r in rows]
+        tasks: List[ScheduledTask] = []
+        for row in rows:
+            try:
+                row_requester = str(row.get("requester_id") or "").strip()
+                if not row_requester:
+                    # Owner-less legacy rows are stale and must never become
+                    # cross-principal scheduled tasks.
+                    continue
+                tasks.append(ScheduledTask.from_dict(row))
+            except PermissionError:
+                # Shared-key legacy rows are not personal tasks and must
+                # never become listable or executable identities.
+                continue
+        if requester_id:
+            tasks = [
+                task
+                for task in tasks
+                if str(task.requester_id or "").strip() == requester_id
+            ]
+        return tasks
 
-    def pause_task(self, task_id: str) -> None:
+    def pause_task(self, task_id: str, *, requester_id: str = "") -> None:
         """Pause an active task."""
+        if not requester_id:
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                requester_id = get_requester_id()
+            except Exception:
+                requester_id = ""
+        requester_id = str(requester_id or "").strip() or "rest:local"
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot mutate "
+                    "personal scheduled tasks"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            if requester_id.startswith("rest:key:"):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal scheduled tasks"
+                )
         with self._lock:
             d = self._store.get_task(task_id)
             if d is None:
                 raise KeyError(f"Task not found: {task_id}")
+            d_requester = str(d.get("requester_id") or "").strip()
+            if not d_requester:
+                raise KeyError(f"Task not found: {task_id}")
+            task = ScheduledTask.from_dict(d)
+            if str(task.requester_id or "").strip() != requester_id:
+                raise KeyError(f"Task not found: {task_id}")
             d["status"] = "paused"
             self._store.update_task(d)
 
-    def resume_task(self, task_id: str) -> None:
+    def resume_task(self, task_id: str, *, requester_id: str = "") -> None:
         """Resume a paused task."""
+        if not requester_id:
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                requester_id = get_requester_id()
+            except Exception:
+                requester_id = ""
+        requester_id = str(requester_id or "").strip() or "rest:local"
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot mutate "
+                    "personal scheduled tasks"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            if requester_id.startswith("rest:key:"):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal scheduled tasks"
+                )
         with self._lock:
             d = self._store.get_task(task_id)
             if d is None:
+                raise KeyError(f"Task not found: {task_id}")
+            d_requester = str(d.get("requester_id") or "").strip()
+            if not d_requester:
+                raise KeyError(f"Task not found: {task_id}")
+            task = ScheduledTask.from_dict(d)
+            if str(task.requester_id or "").strip() != requester_id:
                 raise KeyError(f"Task not found: {task_id}")
             d["status"] = "active"
             # Recompute next_run from now
@@ -176,11 +431,42 @@ class TaskScheduler:
             task.next_run = self._compute_next_run(task)
             self._store.update_task(task.to_dict())
 
-    def cancel_task(self, task_id: str) -> None:
+    def cancel_task(self, task_id: str, *, requester_id: str = "") -> None:
         """Cancel a task (sets status to cancelled)."""
+        if not requester_id:
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                requester_id = get_requester_id()
+            except Exception:
+                requester_id = ""
+        requester_id = str(requester_id or "").strip() or "rest:local"
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot mutate "
+                    "personal scheduled tasks"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            if requester_id.startswith("rest:key:"):
+                raise PermissionError(
+                    "Shared API-key principals cannot mutate personal scheduled tasks"
+                )
         with self._lock:
             d = self._store.get_task(task_id)
             if d is None:
+                raise KeyError(f"Task not found: {task_id}")
+            d_requester = str(d.get("requester_id") or "").strip()
+            if not d_requester:
+                raise KeyError(f"Task not found: {task_id}")
+            task = ScheduledTask.from_dict(d)
+            if str(task.requester_id or "").strip() != requester_id:
                 raise KeyError(f"Task not found: {task_id}")
             d["status"] = "cancelled"
             d["next_run"] = None
@@ -196,6 +482,29 @@ class TaskScheduler:
                 with self._lock:
                     due = self._store.get_due_tasks(now)
                 for task_dict in due:
+                    stored_requester = str(task_dict.get("requester_id") or "").strip()
+                    stored_owner = str(task_dict.get("owner_id") or "").strip()
+                    try:
+                        from openjarvis.tools.request_context import (
+                            is_shared_personal_principal,
+                        )
+
+                        if (
+                            not stored_requester
+                            or is_shared_personal_principal(stored_requester)
+                            or (
+                                stored_owner
+                                and is_shared_personal_principal(stored_owner)
+                            )
+                        ):
+                            continue
+                    except Exception:
+                        if (
+                            not stored_requester
+                            or stored_requester.startswith("rest:key:")
+                            or (stored_owner and stored_owner.startswith("rest:key:"))
+                        ):
+                            continue
                     task = ScheduledTask.from_dict(task_dict)
                     self._execute_task(task)
             except Exception:
@@ -205,12 +514,62 @@ class TaskScheduler:
     def _execute_task(self, task: ScheduledTask) -> None:
         """Execute a single due task and log the result."""
         started_at = _now_iso()
+        meta = task.metadata or {}
+        requester_id = str(
+            getattr(task, "requester_id", "")
+            or meta.get("_openjarvis_requester_id")
+            or meta.get("requester_id")
+            or ""
+        ).strip()
+        chat_id = str(
+            getattr(task, "chat_id", "")
+            or meta.get("_openjarvis_chat_id")
+            or meta.get("chat_id")
+            or ""
+        ).strip()
+        correlation_id = str(
+            getattr(task, "correlation_id", "")
+            or meta.get("_openjarvis_correlation_id")
+            or meta.get("correlation_id")
+            or ""
+        ).strip()
+        owner_id = str(
+            getattr(task, "owner_id", "")
+            or meta.get("_openjarvis_owner_id")
+            or meta.get("owner_id")
+            or requester_id
+            or ""
+        ).strip()
+        if not requester_id:
+            requester_id = owner_id or "rest:local"
+        if not owner_id:
+            owner_id = requester_id or "rest:local"
+        if not chat_id:
+            chat_id = f"rest:{requester_id}"
+        if not correlation_id:
+            correlation_id = uuid.uuid4().hex
+        task.requester_id = requester_id
+        task.owner_id = owner_id
+        task.chat_id = chat_id
+        task.correlation_id = correlation_id
+        meta = dict(meta or {})
+        meta["_openjarvis_requester_id"] = requester_id
+        meta["_openjarvis_owner_id"] = owner_id
+        meta["_openjarvis_chat_id"] = chat_id
+        meta["_openjarvis_correlation_id"] = correlation_id
 
         # Publish start event
         if self._bus is not None:
             self._bus.publish(
                 SCHEDULER_TASK_START,
-                {"task_id": task.id, "prompt": task.prompt},
+                {
+                    "task_id": task.id,
+                    "prompt": task.prompt,
+                    "requester_id": requester_id,
+                    "owner_id": owner_id,
+                    "chat_id": chat_id,
+                    "correlation_id": correlation_id,
+                },
             )
 
         success = False
@@ -218,6 +577,26 @@ class TaskScheduler:
         error_text = ""
 
         try:
+            if not requester_id:
+                raise RuntimeError(
+                    "Scheduled task is missing authenticated requester identity"
+                )
+            try:
+                from openjarvis.tools.request_context import (
+                    is_shared_personal_principal,
+                )
+
+                if is_shared_personal_principal(requester_id) or (
+                    owner_id and is_shared_personal_principal(owner_id)
+                ):
+                    raise PermissionError(
+                        "Shared or synthetic principals cannot execute "
+                        "personal scheduled tasks"
+                    )
+            except PermissionError:
+                raise
+            except Exception:
+                pass
             if self._system is not None:
                 raw_tools = (
                     task.tools
@@ -230,15 +609,26 @@ class TaskScheduler:
                 ask_kwargs: Dict[str, Any] = {
                     "agent": task.agent,
                     "tools": tools_list if tools_list else None,
+                    "requester_id": requester_id,
+                    "owner_id": owner_id,
+                    "chat_id": chat_id or f"rest:{requester_id}",
+                    "correlation_id": correlation_id,
                 }
-                meta = task.metadata or {}
                 if meta.get("operator_id"):
                     ask_kwargs["system_prompt"] = meta.get("system_prompt", "")
                     ask_kwargs["operator_id"] = meta["operator_id"]
-                result_text = self._system.ask(
-                    task.prompt,
-                    **ask_kwargs,
-                )
+                from openjarvis.tools.request_context import request_context
+
+                with request_context(
+                    requester_id=requester_id,
+                    chat_id=chat_id or f"rest:{requester_id}",
+                    correlation_id=correlation_id,
+                    owner_id=owner_id,
+                ):
+                    result_text = self._system.ask(
+                        task.prompt,
+                        **ask_kwargs,
+                    )
             else:
                 result_text = f"[dry-run] Would execute: {task.prompt}"
             success = True
@@ -278,6 +668,10 @@ class TaskScheduler:
                     "success": success,
                     "result": result_text,
                     "error": error_text,
+                    "requester_id": requester_id,
+                    "owner_id": owner_id,
+                    "chat_id": chat_id,
+                    "correlation_id": correlation_id,
                 },
             )
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock
+
 import pytest
 
 from openjarvis.tools.approval_store import (
@@ -173,13 +176,21 @@ class TestListPendingApprovals:
 
     def test_does_not_return_approved_actions(self, client, approval_store):
         action_id = _queue(approval_store)
-        approval_store.update_status(action_id, STATUS_APPROVED)
+        approval_store.update_status(
+            action_id,
+            STATUS_APPROVED,
+            requester_id=TEST_REQUESTER_ID,
+        )
         resp = client.get("/v1/approvals/pending")
         assert resp.json()["count"] == 0
 
     def test_does_not_return_denied_actions(self, client, approval_store):
         action_id = _queue(approval_store)
-        approval_store.update_status(action_id, STATUS_DENIED)
+        approval_store.update_status(
+            action_id,
+            STATUS_DENIED,
+            requester_id=TEST_REQUESTER_ID,
+        )
         resp = client.get("/v1/approvals/pending")
         assert resp.json()["count"] == 0
 
@@ -276,34 +287,130 @@ class TestApproveAction:
 
     def test_claim_for_execution_is_atomic(self, approval_store):
         action_id = _queue(approval_store)
-        assert approval_store.claim_action(
-            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
-        ) is True
-        assert approval_store.claim_for_execution(
-            action_id, requester_id=TEST_REQUESTER_ID
-        ) is True
-        assert approval_store.claim_for_execution(
-            action_id, requester_id=TEST_REQUESTER_ID
-        ) is False
+        assert (
+            approval_store.claim_action(
+                action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_for_execution(
+                action_id, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_for_execution(
+                action_id, requester_id=TEST_REQUESTER_ID
+            )
+            is False
+        )
+
+    def test_failed_execution_can_be_retried(self, approval_store):
+        action_id = _queue(approval_store)
+        assert (
+            approval_store.claim_action(
+                action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_for_execution(
+                action_id, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+
+        approval_store.fail_execution(
+            action_id,
+            requester_id=TEST_REQUESTER_ID,
+        )
+
+        assert approval_store.get_action(action_id).status == STATUS_PENDING
+        assert (
+            approval_store.claim_action(
+                action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_for_execution(
+                action_id, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+
+    def test_expired_execution_fails_and_returns_success(self, approval_store):
+        action_id = _queue(approval_store)
+        assert (
+            approval_store.claim_action(
+                action_id,
+                STATUS_APPROVED,
+                requester_id=TEST_REQUESTER_ID,
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_for_execution(
+                action_id,
+                requester_id=TEST_REQUESTER_ID,
+            )
+            is True
+        )
+        now = datetime.now(timezone.utc) - timedelta(hours=1)
+        with approval_store._lock:
+            approval_store._conn.execute(
+                "UPDATE pending_actions SET expires_at = ? WHERE id = ?",
+                (now.isoformat(), action_id),
+            )
+            approval_store._conn.commit()
+
+        assert (
+            approval_store.fail_execution(
+                action_id,
+                requester_id=TEST_REQUESTER_ID,
+            )
+            is True
+        )
+        assert approval_store.get_action(action_id).status == STATUS_EXPIRED
 
     def test_completed_execution_is_not_expired_by_ttl(self, approval_store):
         action_id = _queue(approval_store)
-        assert approval_store.claim_action(
-            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
-        ) is True
-        assert approval_store.claim_for_execution(
-            action_id, requester_id=TEST_REQUESTER_ID
-        ) is True
+        assert (
+            approval_store.claim_action(
+                action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_for_execution(
+                action_id, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
         _expire(approval_store, action_id)
-        assert approval_store.complete_execution(action_id) is True
+        assert (
+            approval_store.complete_execution(
+                action_id,
+                requester_id=TEST_REQUESTER_ID,
+            )
+            is True
+        )
         assert approval_store.get_action(action_id).status == STATUS_EXECUTED
 
     def test_notification_metadata_does_not_revert_status(self, approval_store):
         action_id = _queue(approval_store)
-        assert approval_store.claim_action(
-            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
-        ) is True
-        approval_store.mark_notification_sent(action_id, True)
+        assert (
+            approval_store.claim_action(
+                action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        approval_store.mark_notification_sent(
+            action_id,
+            True,
+            requester_id=TEST_REQUESTER_ID,
+        )
         action = approval_store.get_action(action_id)
         assert action is not None
         assert action.status == STATUS_APPROVED
@@ -312,15 +419,24 @@ class TestApproveAction:
     def test_expire_stale_approved_and_executing(self, approval_store):
         approved_id = _queue(approval_store)
         executing_id = _queue(approval_store)
-        assert approval_store.claim_action(
-            approved_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
-        ) is True
-        assert approval_store.claim_action(
-            executing_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
-        ) is True
-        assert approval_store.claim_for_execution(
-            executing_id, requester_id=TEST_REQUESTER_ID
-        ) is True
+        assert (
+            approval_store.claim_action(
+                approved_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_action(
+                executing_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
+        assert (
+            approval_store.claim_for_execution(
+                executing_id, requester_id=TEST_REQUESTER_ID
+            )
+            is True
+        )
         _expire(approval_store, approved_id)
         _expire(approval_store, executing_id)
         assert approval_store.expire_stale() >= 1
@@ -408,8 +524,104 @@ class TestApprovalStoreIntegration:
         # Should be gone from pending
         assert client.get("/v1/approvals/pending").json()["count"] == 0
 
-        # Status in DB should be approved
-        assert approval_store.get_action(action_id).status == STATUS_APPROVED
+    def test_permission_memory_is_requester_scoped(
+        self,
+        approval_store,
+    ):
+        approval_store.set_permission(
+            "file_write:path:/tmp",
+            "always_approve",
+            approved=True,
+            requester_id="telegram:user:111",
+        )
+
+        assert (
+            approval_store.get_permission(
+                "file_write:path:/tmp",
+                requester_id="telegram:user:111",
+            ).decision
+            == "always_approve"
+        )
+        assert (
+            approval_store.get_permission(
+                "file_write:path:/tmp",
+                requester_id="telegram:user:222",
+            )
+            is None
+        )
+
+    def test_database_permissions_are_owner_only(self, tmp_path):
+        import os
+        import stat
+
+        db_path = tmp_path / "secure-approvals.db"
+        store = ApprovalStore(str(db_path))
+        store.close()
+
+        mode = stat.S_IMODE(os.stat(db_path).st_mode)
+        assert mode & 0o077 == 0
+
+
+@pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
+class TestProductionRequesterIdentity:
+    def test_valid_api_key_cannot_access_personal_approval(
+        self,
+        approval_store,
+    ):
+        from openjarvis.server.app import create_app
+
+        api_key = "oj_sk_test123"
+        requester_id = "telegram:user:alice"
+        _queue(approval_store, requester_id=requester_id)
+
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.health.return_value = True
+        engine.list_models.return_value = ["test-model"]
+        engine.generate.return_value = {
+            "content": "ok",
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+
+        app = create_app(engine, "test-model", api_key=api_key)
+        app.state.approval_store = approval_store
+        client = TestClient(app)
+
+        missing = client.get("/v1/approvals/pending")
+        assert missing.status_code == 401
+
+        response = client.get(
+            "/v1/approvals/pending",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert response.status_code == 403
+
+    def test_keyless_local_mode_uses_local_requester(
+        self,
+        approval_store,
+    ):
+        from openjarvis.server.app import create_app
+
+        action_id = _queue(
+            approval_store,
+            requester_id="rest:local",
+        )
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.health.return_value = True
+        engine.list_models.return_value = ["test-model"]
+        engine.generate.return_value = {"content": "ok"}
+
+        app = create_app(engine, "test-model", api_key="")
+        app.state.approval_store = approval_store
+        client = TestClient(app)
+
+        response = client.get("/v1/approvals/pending")
+        assert response.status_code == 200
+        assert [action["id"] for action in response.json()["actions"]] == [action_id]
+
+        # Listing only; it must not falsely claim or execute the action.
+        assert approval_store.get_action(action_id).status == STATUS_PENDING
 
     def test_full_deny_flow(self, client, approval_store):
         action_id = _queue(

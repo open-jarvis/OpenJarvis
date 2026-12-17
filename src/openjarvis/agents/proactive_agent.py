@@ -38,6 +38,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -145,7 +148,39 @@ User context is provided below — use it to tailor decisions to their patterns.
 
 
 def _load_md_file(path: Path) -> str:
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    try:
+        if path.is_symlink():
+            return ""
+        absolute = path if path.is_absolute() else Path.cwd() / path
+        absolute = Path(os.path.abspath(str(absolute)))
+        current = Path("/")
+        for index, part in enumerate(absolute.parts[1:]):
+            current = current / part
+            try:
+                mode = os.lstat(current).st_mode
+            except FileNotFoundError:
+                return ""
+            if stat.S_ISLNK(mode):
+                return ""
+            if index < len(absolute.parts[1:]) - 1 and not stat.S_ISDIR(mode):
+                return ""
+        if not path.is_file():
+            return ""
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return ""
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                fd = -1
+                return handle.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except (OSError, UnicodeDecodeError):
+        return ""
 
 
 def _extract_json_block(text: str) -> Optional[List[Dict[str, Any]]]:
@@ -336,7 +371,6 @@ class ProactiveAgent(ToolUsingAgent):
             ExecutePendingActionsTool,
             GetPendingActionsTool,
             QueueActionTool,
-            RecordDecisionTool,
         )
 
         proactive_tools = [
@@ -346,11 +380,18 @@ class ProactiveAgent(ToolUsingAgent):
             CheckPermissionTool(store=store),
             QueueActionTool(store=store),
             GetPendingActionsTool(store=store),
-            RecordDecisionTool(store=store),
         ]
 
         # Merge with any tools passed by the caller
         caller_tools: List[Any] = kwargs.pop("tools", None) or []
+        # Approval decisions and executions are human/REST/channel actions,
+        # never model-callable tool capabilities in the proactive agent.
+        caller_tools = [
+            tool
+            for tool in caller_tools
+            if getattr(getattr(tool, "spec", None), "name", "")
+            not in {"record_decision", "execute_pending_actions"}
+        ]
         kwargs["tools"] = proactive_tools + caller_tools
 
         # The agent emits a JSON array of proposals — one entry per actionable
@@ -363,8 +404,12 @@ class ProactiveAgent(ToolUsingAgent):
 
         super().__init__(*args, **kwargs)
 
-    def _get_already_seen_ids(self, store: ApprovalStore) -> Set[str]:
-        return store.get_seen_ids()
+    def _get_already_seen_ids(
+        self,
+        store: ApprovalStore,
+        requester_id: str,
+    ) -> Set[str]:
+        return store.get_seen_ids(requester_id=requester_id)
 
     def _store(self) -> ApprovalStore:
         if self._approval_store is None:
@@ -399,12 +444,42 @@ class ProactiveAgent(ToolUsingAgent):
         store = self._store()
         store.expire_stale()
         requester_id = ""
+        chat_id = ""
+        correlation_id = ""
+        owner_id = ""
         if context is not None:
             requester_id = str(
-                context.metadata.get("requester_id", "")
+                context.requester_id or context.metadata.get("requester_id", "") or ""
             ).strip()
+            chat_id = str(context.chat_id or "").strip()
+            correlation_id = str(context.correlation_id or "").strip()
+            owner_id = str(context.owner_id or "").strip()
         if not requester_id:
             requester_id = str(kwargs.get("requester_id", "")).strip()
+        if not chat_id:
+            chat_id = str(kwargs.get("chat_id", "")).strip()
+        if not correlation_id:
+            correlation_id = str(kwargs.get("correlation_id", "")).strip()
+        if not owner_id:
+            owner_id = str(kwargs.get("owner_id", "")).strip()
+        try:
+            from openjarvis.tools.request_context import (
+                get_chat_id,
+                get_correlation_id,
+                get_owner_id,
+                get_requester_id,
+            )
+
+            if not requester_id:
+                requester_id = get_requester_id()
+            if not chat_id:
+                chat_id = get_chat_id()
+            if not correlation_id:
+                correlation_id = get_correlation_id()
+            if not owner_id:
+                owner_id = get_owner_id()
+        except Exception:
+            pass
         if not requester_id:
             return AgentResult(
                 content="Missing requester identity.",
@@ -412,10 +487,38 @@ class ProactiveAgent(ToolUsingAgent):
                 turns=1,
                 metadata={"error": True, "security_denied": True},
             )
+        try:
+            from openjarvis.tools.request_context import is_shared_personal_principal
+
+            if is_shared_personal_principal(requester_id):
+                return AgentResult(
+                    content="Shared or synthetic identities cannot collect personal data.",
+                    tool_results=[],
+                    turns=1,
+                    metadata={"error": True, "security_denied": True},
+                )
+        except Exception:
+            normalized = requester_id.lower()
+            if (
+                normalized.startswith("rest:key:")
+                or normalized.startswith("process:")
+                or normalized.startswith("daemon:")
+                or normalized.startswith("worker:")
+                or normalized.startswith("synthetic:")
+                or normalized.startswith(
+                    ("shared:", "household:", "rest:shared:", "namespace:shared:")
+                )
+            ):
+                return AgentResult(
+                    content="Shared or synthetic identities cannot collect personal data.",
+                    tool_results=[],
+                    turns=1,
+                    metadata={"error": True, "security_denied": True},
+                )
 
         # --- Step 1: Collect data — only items user hasn't acted on ---
         sources = ["gmail", "imessage", "gcalendar", "slack", "google_tasks"]
-        seen_ids = self._get_already_seen_ids(store)
+        seen_ids = self._get_already_seen_ids(store, requester_id)
         collect_call = ToolCall(
             id="proactive-collect-1",
             name="digest_collect",
@@ -428,8 +531,9 @@ class ProactiveAgent(ToolUsingAgent):
                 }
             ),
             requester_id=requester_id,
-            chat_id=str(kwargs.get("chat_id", "")),
-            correlation_id=str(kwargs.get("correlation_id", "")),
+            chat_id=chat_id,
+            correlation_id=correlation_id,
+            owner_id=owner_id,
         )
         collect_result = self._executor.execute(collect_call)
         if not collect_result.success or not collect_result.content.strip():
@@ -461,18 +565,41 @@ class ProactiveAgent(ToolUsingAgent):
         # whole agent.  Best-effort; never fail the run because of logging.
         try:
             from openjarvis.core.config import DEFAULT_CONFIG_DIR
+            from openjarvis.security.file_utils import secure_mkdir
 
             log_dir = DEFAULT_CONFIG_DIR / "logs"
-            log_dir.mkdir(parents=True, exist_ok=True)
+            if log_dir.is_symlink():
+                raise RuntimeError("Refusing symlinked proactive log directory")
+            secure_mkdir(log_dir, mode=0o700)
             log_path = log_dir / "proactive_debug.log"
-            with log_path.open("a", encoding="utf-8") as f:
-                f.write(f"\n===== {datetime.now().isoformat()} =====\n")
-                f.write(f"--- digest ({len(collect_result.content)} chars) ---\n")
-                f.write(collect_result.content + "\n")
-                f.write(f"--- llm raw ({len(raw_full)} chars) ---\n")
-                f.write(raw_full + "\n")
-                f.write(f"--- parsed proposals: {len(proposed)} ---\n")
-                f.write(json.dumps(proposed, indent=2, default=str) + "\n")
+            if log_path.is_symlink():
+                raise RuntimeError("Refusing symlinked proactive debug log")
+            if log_path.exists() and log_path.stat().st_size >= 1024 * 1024:
+                rotated = log_dir / "proactive_debug.log.1"
+                if rotated.is_symlink():
+                    rotated.unlink()
+                os.replace(log_path, rotated)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(log_path, flags, 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise RuntimeError("Proactive debug log is not a regular file")
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    fd = -1
+                    f.write(f"\n===== {datetime.now().isoformat()} =====\n")
+                    f.write(f"--- digest ({len(collect_result.content)} chars) ---\n")
+                    f.write(collect_result.content + "\n")
+                    f.write(f"--- llm raw ({len(raw_full)} chars) ---\n")
+                    f.write(raw_full + "\n")
+                    f.write(f"--- parsed proposals: {len(proposed)} ---\n")
+                    f.write(json.dumps(proposed, indent=2, default=str) + "\n")
+            finally:
+                if fd >= 0:
+                    os.close(fd)
         except Exception:
             pass
 
@@ -495,7 +622,10 @@ class ProactiveAgent(ToolUsingAgent):
                 "calendar_decline",
                 "calendar_accept",
             )
-            if action_type.startswith("homeassistant_") or action_type in mutating_action_types:
+            if (
+                action_type.startswith("homeassistant_")
+                or action_type in mutating_action_types
+            ):
                 tier = TIER_HIGH
             permission_key = item.get("permission_key", f"{action_type}:default")
             description = item.get("description", "")
@@ -523,9 +653,7 @@ class ProactiveAgent(ToolUsingAgent):
             )
 
             if tier == TIER_TRIVIAL or (
-                tier != TIER_HIGH
-                and rule
-                and rule.decision == DECISION_ALWAYS_APPROVE
+                tier != TIER_HIGH and rule and rule.decision == DECISION_ALWAYS_APPROVE
             ):
                 if store.claim_action(
                     action.id,
@@ -546,8 +674,9 @@ class ProactiveAgent(ToolUsingAgent):
                 name="execute_pending_actions",
                 arguments=json.dumps({"action_ids": auto_approve_ids}),
                 requester_id=requester_id,
-                chat_id=str(kwargs.get("chat_id", "")),
-                correlation_id=str(kwargs.get("correlation_id", "")),
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
             )
             exec_result = self._executor.execute(exec_call)
             if exec_result.success and exec_result.content:
@@ -561,8 +690,7 @@ class ProactiveAgent(ToolUsingAgent):
 
         if notification and self._notification_destination:
             notification_channel_type = (
-                self._notification_channel_id.partition(":")[0]
-                or "telegram"
+                self._notification_channel_id.partition(":")[0] or "telegram"
             )
             send_call = ToolCall(
                 id="proactive-notify-1",
@@ -575,8 +703,9 @@ class ProactiveAgent(ToolUsingAgent):
                     }
                 ),
                 requester_id=requester_id,
-                chat_id=str(kwargs.get("chat_id", "")),
-                correlation_id=str(kwargs.get("correlation_id", "")),
+                chat_id=chat_id or self._notification_destination,
+                correlation_id=correlation_id or f"proactive:{uuid.uuid4().hex}",
+                owner_id=owner_id,
             )
             send_result = self._executor.execute(send_call)
             delivered = False
@@ -586,7 +715,11 @@ class ProactiveAgent(ToolUsingAgent):
                 delivered = bool(send_result.get("success", False))
             if delivered:
                 for action in pending_actions:
-                    store.mark_notification_sent(action.id, True)
+                    store.mark_notification_sent(
+                        action.id,
+                        True,
+                        requester_id=requester_id,
+                    )
 
         self._emit_turn_end(turns=1)
         return AgentResult(

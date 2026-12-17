@@ -244,6 +244,7 @@ class TwoStageRetriever:
         author: str = "",
         since: str = "",
         until: str = "",
+        namespace: str = "",
     ) -> List[RetrievalResult]:
         """Run the two-stage retrieval pipeline.
 
@@ -269,6 +270,7 @@ class TwoStageRetriever:
         List[RetrievalResult]
             Up to *top_k* results, reranked when a reranker is configured.
         """
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
         # Determine Stage-1 recall size
         stage1_k = max(self._recall_k, top_k * 3)
 
@@ -284,6 +286,8 @@ class TwoStageRetriever:
             filter_kwargs["since"] = since
         if until:
             filter_kwargs["until"] = until
+        if namespace:
+            filter_kwargs["namespace"] = namespace
 
         # Stage 1: BM25 recall
         candidates = self._store.retrieve(query, top_k=stage1_k, **filter_kwargs)

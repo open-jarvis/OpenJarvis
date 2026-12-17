@@ -17,6 +17,7 @@ from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 _DEFAULT_MAX_CHUNKS = 200
 _DEFAULT_BATCH_SIZE = 20
+_MAX_MAX_CHUNKS = 200
 
 
 @ToolRegistry.register("scan_chunks")
@@ -24,6 +25,7 @@ class ScanChunksTool(BaseTool):
     """Semantic grep — feeds chunks to the LM to find information BM25 misses."""
 
     tool_id = "scan_chunks"
+    is_local = False
 
     def __init__(
         self,
@@ -83,6 +85,17 @@ class ScanChunksTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        try:
+            from openjarvis.tools.request_context import require_requester_id
+
+            namespace = require_requester_id()
+        except Exception as exc:
+            return ToolResult(
+                tool_name="scan_chunks",
+                content=str(exc),
+                success=False,
+            )
+
         if self._store is None or self._engine is None:
             return ToolResult(
                 tool_name="scan_chunks",
@@ -102,11 +115,35 @@ class ScanChunksTool(BaseTool):
         doc_type: str = params.get("doc_type", "")
         since: str = params.get("since", "")
         until: str = params.get("until", "")
-        max_chunks: int = int(params.get("max_chunks", _DEFAULT_MAX_CHUNKS))
+        raw_max_chunks = params.get("max_chunks", _DEFAULT_MAX_CHUNKS)
+        if isinstance(raw_max_chunks, bool):
+            return ToolResult(
+                tool_name="scan_chunks",
+                content="Invalid max_chunks: expected an integer.",
+                success=False,
+            )
+        try:
+            max_chunks = int(raw_max_chunks)
+        except (TypeError, ValueError, OverflowError):
+            return ToolResult(
+                tool_name="scan_chunks",
+                content="Invalid max_chunks: expected an integer.",
+                success=False,
+            )
+        if max_chunks < 1 or max_chunks > _MAX_MAX_CHUNKS:
+            return ToolResult(
+                tool_name="scan_chunks",
+                content=f"Invalid max_chunks: expected 1-{_MAX_MAX_CHUNKS}.",
+                success=False,
+            )
         batch_size: int = _DEFAULT_BATCH_SIZE
 
         where_clauses: List[str] = []
         sql_params: List[Any] = []
+
+        where_clauses.append("json_extract(metadata, '$._openjarvis_namespace') = ?")
+        sql_params.append(namespace)
+        where_clauses.append("deleted_at IS NULL")
 
         if source:
             where_clauses.append("source = ?")

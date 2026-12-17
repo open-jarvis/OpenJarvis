@@ -88,6 +88,105 @@ def client_with_agent():
 # ---------------------------------------------------------------------------
 
 
+class TestInferenceErrorResponses:
+    def test_timeout_maps_to_gateway_timeout(self):
+        from openjarvis.engine._base import EngineConnectionError
+
+        engine = _make_engine()
+        engine.generate.side_effect = EngineConnectionError("Ollama request timed out")
+        app = create_app(
+            engine,
+            "test-model",
+            config=_test_config(),
+        )
+        client = TestClient(app)
+
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+        assert resp.status_code == 504
+        assert "timed out" in resp.json()["detail"].lower()
+
+    def test_empty_response_maps_to_bad_gateway(self):
+        engine = _make_engine(content="")
+        app = create_app(
+            engine,
+            "test-model",
+            config=_test_config(),
+        )
+        client = TestClient(app)
+
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+        )
+        assert resp.status_code == 502
+        assert "unavailable" in resp.json()["detail"].lower()
+
+    def test_empty_stream_is_explicit_error(self):
+        engine = _make_engine()
+
+        async def empty_stream(*args, **kwargs):
+            if False:
+                yield ""
+
+        engine.stream = empty_stream
+        app = create_app(
+            engine,
+            "test-model",
+            config=_test_config(),
+        )
+        client = TestClient(app)
+
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+        )
+        assert resp.status_code == 200
+        assert '"finish_reason":"error"' in resp.text
+        assert "returned no content" in resp.text
+
+    def test_stream_exception_is_sanitized(self):
+        from openjarvis.engine._base import EngineConnectionError
+
+        engine = _make_engine()
+
+        async def broken_stream(*args, **kwargs):
+            raise EngineConnectionError("Ollama host contains secret-token-value")
+            yield ""
+
+        engine.stream = broken_stream
+        app = create_app(
+            engine,
+            "test-model",
+            config=_test_config(),
+        )
+        client = TestClient(app)
+
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+        )
+        assert resp.status_code == 200
+        assert "secret-token-value" not in resp.text
+        assert '"finish_reason":"error"' in resp.text
+
+
 class _SpyMemoryService:
     """Minimal stand-in capturing memory submissions."""
 
@@ -1885,6 +1984,51 @@ class TestTraceRecording:
         assert trace.query == "stream please"
         # _make_engine streams "Hello", " ", "world".
         assert trace.result == "Hello world"
+
+    def test_streaming_agent_trace_preserves_distinct_owner_and_requester(
+        self,
+        tmp_path,
+    ):
+        import asyncio
+
+        from openjarvis.core.events import EventBus
+        from openjarvis.server.models import ChatCompletionRequest, ChatMessage
+        from openjarvis.server.routes import _handle_agent_stream
+        from openjarvis.traces.store import TraceStore
+
+        agent = _make_agent(content="stream traced reply")
+        store = TraceStore(tmp_path / "stream-traces.db")
+        req = ChatCompletionRequest(
+            model="test-model",
+            messages=[ChatMessage(role="user", content="stream owner please")],
+            stream=True,
+        )
+        assert store.count() == 0
+
+        async def _run_stream() -> None:
+            response = await _handle_agent_stream(
+                agent,
+                "test-model",
+                req,
+                trace_store=store,
+                bus=EventBus(record_history=False),
+                requester_id="telegram:user:alice",
+                owner_id="alice",
+                chat_id="-222",
+                correlation_id="corr-owner-requester",
+            )
+            async for _ in response.body_iterator:
+                pass
+
+        try:
+            asyncio.run(_run_stream())
+            assert store.count() == 1
+            trace = store.list_traces(limit=1)[0]
+            assert trace.owner_id == "alice"
+            assert trace.requester_id == "telegram:user:alice"
+            assert trace.owner_id != trace.requester_id
+        finally:
+            store.close()
 
 
 class TestLocalEngineStreaming:

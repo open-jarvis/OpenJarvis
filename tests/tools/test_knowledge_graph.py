@@ -28,6 +28,73 @@ class TestKnowledgeGraph:
         assert result.properties["field"] == "AI"
         kg.close()
 
+    def test_entity_and_relation_namespaces_are_isolated(self, tmp_path):
+        kg = self._make_kg(tmp_path)
+        kg.add_entity(
+            Entity(
+                entity_id="shared",
+                entity_type="concept",
+                name="Alice",
+                namespace="alice",
+            )
+        )
+        kg.add_entity(
+            Entity(
+                entity_id="shared",
+                entity_type="concept",
+                name="Bob",
+                namespace="bob",
+            )
+        )
+        assert kg.get_entity("shared", namespace="alice").name == "Alice"
+        assert kg.get_entity("shared", namespace="bob").name == "Bob"
+        assert kg.get_entity("shared", namespace="carol") is None
+        kg.add_entity(
+            Entity(
+                entity_id="alice-target",
+                entity_type="concept",
+                name="Alice target",
+                namespace="alice",
+            )
+        )
+        kg.add_entity(
+            Entity(
+                entity_id="bob-target",
+                entity_type="concept",
+                name="Bob target",
+                namespace="bob",
+            )
+        )
+        kg.add_relation(
+            Relation(
+                source_id="shared",
+                target_id="alice-target",
+                relation_type="alice-only",
+                namespace="alice",
+            )
+        )
+        kg.add_relation(
+            Relation(
+                source_id="shared",
+                target_id="bob-target",
+                relation_type="bob-only",
+                namespace="bob",
+            )
+        )
+        alice_neighbors = kg.neighbors(
+            "shared",
+            direction="out",
+            namespace="alice",
+        )
+        bob_neighbors = kg.neighbors(
+            "shared",
+            direction="out",
+            namespace="bob",
+        )
+        assert [entity.name for entity in alice_neighbors] == ["Alice target"]
+        assert [entity.name for entity in bob_neighbors] == ["Bob target"]
+        kg.close()
+
     def test_entity_not_found(self, tmp_path):
         kg = self._make_kg(tmp_path)
         assert kg.get_entity("nonexistent") is None

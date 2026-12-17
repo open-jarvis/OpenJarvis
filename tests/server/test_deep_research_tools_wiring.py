@@ -224,6 +224,9 @@ async def test_server_deep_research_merges_and_executes_all_tool_sources(
         bus=None,
         app_state=app_state,
         on_complete=on_complete,
+        requester_id="rest:key:test",
+        chat_id="rest:rest:key:test",
+        correlation_id="test-correlation",
     )
 
     body_parts: list[str] = []

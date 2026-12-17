@@ -49,6 +49,36 @@ def test_store_and_retrieve(tmp_path: Path):
     backend.close()
 
 
+def test_namespace_isolates_document_retrieval(tmp_path: Path):
+    backend = _make_backend(tmp_path)
+    backend.store(
+        "Blue Beetle belongs to Alice",
+        metadata={"_openjarvis_namespace": "rest:key:alice"},
+    )
+    backend.store(
+        "Red Porsche belongs to Bob",
+        metadata={"_openjarvis_namespace": "rest:key:bob"},
+    )
+
+    alice = backend.retrieve(
+        "Beetle",
+        namespace="rest:key:alice",
+    )
+    bob = backend.retrieve(
+        "Porsche",
+        namespace="rest:key:bob",
+    )
+    alice_cross_search = backend.retrieve(
+        "Porsche",
+        namespace="rest:key:alice",
+    )
+
+    assert [result.content for result in alice] == ["Blue Beetle belongs to Alice"]
+    assert [result.content for result in bob] == ["Red Porsche belongs to Bob"]
+    assert alice_cross_search == []
+    backend.close()
+
+
 def test_retrieve_ranking_by_relevance(tmp_path: Path):
     backend = _make_backend(tmp_path)
     backend.store("machine learning and deep learning")

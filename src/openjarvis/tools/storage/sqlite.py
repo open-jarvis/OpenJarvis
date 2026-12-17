@@ -91,8 +91,14 @@ class SQLiteMemory(MemoryBackend):
         *,
         source: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        namespace: str = "",
     ) -> str:
         """Persist *content* and return a unique document id."""
+        namespace = str(namespace or "").strip()
+        metadata = dict(metadata or {})
+        metadata_namespace = str(metadata.get("_openjarvis_namespace") or "").strip()
+        namespace = namespace or metadata_namespace or "rest:local"
+        metadata["_openjarvis_namespace"] = namespace
         if self._rust_impl is not None:
             meta_json = json.dumps(metadata) if metadata else None
             bus = get_event_bus()
@@ -146,11 +152,22 @@ class SQLiteMemory(MemoryBackend):
         self,
         source: str,
         documents: List[tuple[str, Optional[Dict[str, Any]]]],
+        *,
+        namespace: str = "rest:local",
     ) -> List[str]:
         """Atomically replace all documents associated with *source*."""
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
         if self._rust_impl is not None:
             payload = [
-                (content, json.dumps(metadata) if metadata else None)
+                (
+                    content,
+                    json.dumps(
+                        {
+                            **dict(metadata or {}),
+                            "_openjarvis_namespace": namespace,
+                        }
+                    ),
+                )
                 for content, metadata in documents
             ]
             doc_ids = self._rust_impl.replace_source(source, payload)
@@ -170,27 +187,56 @@ class SQLiteMemory(MemoryBackend):
 
         with self._conn:
             rows = self._conn.execute(
-                "SELECT rowid FROM documents WHERE source = ?",
+                "SELECT rowid, id, metadata FROM documents WHERE source = ?",
                 (source,),
             ).fetchall()
             if _check_fts5(self._conn):
                 for row in rows:
+                    try:
+                        metadata = json.loads(row["metadata"] or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        metadata = {}
+                    row_namespace = str(
+                        metadata.get("_openjarvis_namespace") or ""
+                    ).strip()
+                    if row_namespace != namespace and not (
+                        namespace == "rest:local"
+                        and row_namespace in {"", "rest:local"}
+                    ):
+                        continue
                     self._conn.execute(
                         "DELETE FROM documents_fts WHERE rowid = ?",
                         (row["rowid"],),
                     )
-            self._conn.execute("DELETE FROM documents WHERE source = ?", (source,))
+            for row in rows:
+                try:
+                    metadata = json.loads(row["metadata"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    metadata = {}
+                row_namespace = str(metadata.get("_openjarvis_namespace") or "").strip()
+                if row_namespace == namespace or (
+                    namespace == "rest:local" and row_namespace in {"", "rest:local"}
+                ):
+                    self._conn.execute(
+                        "DELETE FROM documents WHERE id = ?", (row["id"],)
+                    )
 
         payload = [
-            (content, json.dumps(metadata) if metadata else None)
+            (
+                content,
+                json.dumps(
+                    {
+                        **dict(metadata or {}),
+                        "_openjarvis_namespace": namespace,
+                    }
+                ),
+            )
             for content, metadata in documents
         ]
         doc_ids = []
         for content, meta_json in payload:
             metadata_value = json.loads(meta_json) if meta_json else None
-            doc_ids.append(
-                self.store(content, source=source, metadata=metadata_value)
-            )
+            doc_ids.append(self.store(content, source=source, metadata=metadata_value))
         return doc_ids
 
     def retrieve(
@@ -203,12 +249,42 @@ class SQLiteMemory(MemoryBackend):
         """Search via FTS5, with a LIKE fallback for limited SQLite builds."""
         if not query.strip():
             return []
+        namespace = (
+            str(kwargs.get("namespace", "") or "rest:local").strip() or "rest:local"
+        )
+        candidate_limit = max(1, int(top_k)) * 10
         if self._rust_impl is not None:
             from openjarvis._rust_bridge import retrieval_results_from_json
 
             results = retrieval_results_from_json(
-                self._rust_impl.retrieve(query, top_k),
+                self._rust_impl.retrieve(query, candidate_limit),
             )
+            if namespace:
+                results = [
+                    result
+                    for result in results
+                    if (
+                        str(
+                            (getattr(result, "metadata", {}) or {}).get(
+                                "_openjarvis_namespace",
+                                "",
+                            )
+                            or ""
+                        ).strip()
+                        == namespace
+                        or (
+                            namespace == "rest:local"
+                            and not str(
+                                (getattr(result, "metadata", {}) or {}).get(
+                                    "_openjarvis_namespace",
+                                    "",
+                                )
+                                or ""
+                            ).strip()
+                        )
+                    )
+                ]
+            results = results[: max(1, int(top_k))]
             bus = get_event_bus()
             bus.publish(
                 EventType.MEMORY_RETRIEVE,
@@ -237,7 +313,7 @@ class SQLiteMemory(MemoryBackend):
                     ORDER BY rank
                     LIMIT ?
                     """,
-                    (fts_query, max(1, top_k)),
+                    (fts_query, candidate_limit),
                 ).fetchall()
         if not rows:
             tokens = re.findall(r"\w+", query, flags=re.UNICODE)
@@ -247,7 +323,7 @@ class SQLiteMemory(MemoryBackend):
                 for token in tokens[:12]:
                     clauses.append("(content LIKE ? OR source LIKE ?)")
                     params.extend((f"%{token}%", f"%{token}%"))
-                params.append(max(1, top_k))
+                params.append(candidate_limit)
                 rows = self._conn.execute(
                     """
                     SELECT id, content, source, metadata, 0.0 AS rank
@@ -261,14 +337,24 @@ class SQLiteMemory(MemoryBackend):
         results = []
         for row in rows:
             rank = float(row["rank"] or 0.0)
+            metadata = json.loads(row["metadata"] or "{}")
+            if namespace:
+                row_namespace = str(
+                    metadata.get("_openjarvis_namespace", "") or ""
+                ).strip()
+                if row_namespace != namespace and not (
+                    namespace == "rest:local" and not row_namespace
+                ):
+                    continue
             results.append(
                 RetrievalResult(
                     content=row["content"],
                     score=max(0.0, min(1.0, 1.0 / (1.0 + abs(rank)))),
                     source=row["source"] or "",
-                    metadata=json.loads(row["metadata"] or "{}"),
+                    metadata=metadata,
                 )
             )
+        results = results[: max(1, int(top_k))]
         bus = get_event_bus()
         bus.publish(
             EventType.MEMORY_RETRIEVE,
@@ -280,17 +366,34 @@ class SQLiteMemory(MemoryBackend):
         )
         return results
 
-    def delete(self, doc_id: str) -> bool:
+    def delete(
+        self,
+        doc_id: str,
+        *,
+        namespace: str = "rest:local",
+    ) -> bool:
         """Delete a document by id."""
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
         if self._rust_impl is not None:
+            if namespace != "rest:local":
+                return False
             return self._rust_impl.delete(doc_id)
         if self._conn is None:
             raise RuntimeError("SQLite memory connection is not initialized")
         row = self._conn.execute(
-            "SELECT rowid FROM documents WHERE id = ?",
+            "SELECT rowid, metadata FROM documents WHERE id = ?",
             (doc_id,),
         ).fetchone()
         if row is None:
+            return False
+        try:
+            metadata = json.loads(row["metadata"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            metadata = {}
+        row_namespace = str(metadata.get("_openjarvis_namespace") or "").strip()
+        if row_namespace != namespace and not (
+            namespace == "rest:local" and not row_namespace
+        ):
             return False
         with self._conn:
             if _check_fts5(self._conn):
@@ -301,25 +404,70 @@ class SQLiteMemory(MemoryBackend):
             self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
         return True
 
-    def clear(self) -> None:
+    def clear(self, *, namespace: str = "rest:local") -> None:
         """Remove all stored documents."""
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
         if self._rust_impl is not None:
+            if namespace != "rest:local":
+                return
             return self._rust_impl.clear()
         if self._conn is None:
             raise RuntimeError("SQLite memory connection is not initialized")
         with self._conn:
+            rows = self._conn.execute(
+                "SELECT rowid, id, metadata FROM documents"
+            ).fetchall()
             if _check_fts5(self._conn):
-                self._conn.execute("DELETE FROM documents_fts")
-            self._conn.execute("DELETE FROM documents")
+                for row in rows:
+                    try:
+                        metadata = json.loads(row["metadata"] or "{}")
+                    except (json.JSONDecodeError, TypeError):
+                        metadata = {}
+                    row_namespace = str(
+                        metadata.get("_openjarvis_namespace") or ""
+                    ).strip()
+                    if row_namespace == namespace or (
+                        namespace == "rest:local" and not row_namespace
+                    ):
+                        self._conn.execute(
+                            "DELETE FROM documents_fts WHERE rowid = ?",
+                            (row["rowid"],),
+                        )
+            for row in rows:
+                try:
+                    metadata = json.loads(row["metadata"] or "{}")
+                except (json.JSONDecodeError, TypeError):
+                    metadata = {}
+                row_namespace = str(metadata.get("_openjarvis_namespace") or "").strip()
+                if row_namespace == namespace or (
+                    namespace == "rest:local" and not row_namespace
+                ):
+                    self._conn.execute(
+                        "DELETE FROM documents WHERE id = ?", (row["id"],)
+                    )
 
-    def count(self) -> int:
+    def count(self, *, namespace: str = "rest:local") -> int:
         """Return the number of stored documents."""
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
         if self._rust_impl is not None:
+            if namespace != "rest:local":
+                return 0
             return self._rust_impl.count()
         if self._conn is None:
             raise RuntimeError("SQLite memory connection is not initialized")
-        row = self._conn.execute("SELECT COUNT(*) AS count FROM documents").fetchone()
-        return int(row["count"] if row else 0)
+        rows = self._conn.execute("SELECT metadata FROM documents").fetchall()
+        count = 0
+        for row in rows:
+            try:
+                metadata = json.loads(row["metadata"] or "{}")
+            except (json.JSONDecodeError, TypeError):
+                metadata = {}
+            row_namespace = str(metadata.get("_openjarvis_namespace") or "").strip()
+            if row_namespace == namespace or (
+                namespace == "rest:local" and not row_namespace
+            ):
+                count += 1
+        return count
 
     def close(self) -> None:
         """Close the database connection."""

@@ -40,6 +40,127 @@ def executor(manager, event_bus):
 
 
 class TestExecutorBasic:
+    def test_tick_passes_owner_into_request_context_and_agent_context(
+        self,
+        executor,
+        manager,
+    ):
+        agent = manager.create_agent(
+            name="owned",
+            agent_type="simple",
+            owner_id="alice",
+        )
+        observed = {}
+
+        def fake_invoke(_agent):
+            from openjarvis.tools.request_context import get_owner_id
+
+            observed["owner_id"] = get_owner_id()
+            observed["pending"] = manager.get_pending_messages(
+                agent["id"],
+                requester_id="alice",
+            )
+            return AgentResult(content="Owner isolated")
+
+        manager.send_message(
+            agent["id"],
+            "Alice instruction",
+            requester_id="alice",
+            chat_id="-111",
+            correlation_id="alice-correlation",
+        )
+        with patch.object(executor, "_invoke_agent", side_effect=fake_invoke):
+            executor.execute_tick(
+                agent["id"],
+                requester_id="alice",
+                chat_id="-111",
+                correlation_id="alice-correlation",
+                owner_id="alice",
+            )
+
+        assert observed["owner_id"] == "alice"
+        assert observed["pending"][0]["owner_id"] == "alice"
+
+    def test_immediate_tick_isolated_by_requester(
+        self,
+        executor,
+        manager,
+    ):
+        agent = manager.create_agent(name="isolated", agent_type="simple")
+        alice = manager.send_message(
+            agent["id"],
+            "Alice secret",
+            mode="immediate",
+            requester_id="alice",
+            chat_id="-111",
+            correlation_id="alice-correlation",
+        )
+        bob = manager.send_message(
+            agent["id"],
+            "Bob secret",
+            mode="queued",
+            requester_id="bob",
+            chat_id="-222",
+            correlation_id="bob-correlation",
+        )
+
+        observed = {}
+
+        def fake_invoke(_agent):
+            from openjarvis.tools.request_context import (
+                get_chat_id,
+                get_correlation_id,
+                get_requester_id,
+            )
+
+            observed["requester_id"] = get_requester_id()
+            observed["chat_id"] = get_chat_id()
+            observed["correlation_id"] = get_correlation_id()
+            observed["pending"] = manager.get_pending_messages(
+                agent["id"],
+                requester_id="alice",
+            )
+            return AgentResult(content="Alice only")
+
+        with patch.object(executor, "_invoke_agent", side_effect=fake_invoke):
+            executor.execute_tick(
+                agent["id"],
+                requester_id="alice",
+                chat_id="-111",
+                correlation_id="alice-correlation",
+            )
+
+        assert observed["requester_id"] == "alice"
+        assert observed["chat_id"] == "-111"
+        assert observed["correlation_id"] == "alice-correlation"
+        assert [item["id"] for item in observed["pending"]] == [alice["id"]]
+        bob_pending = manager.get_pending_messages(
+            agent["id"],
+            requester_id="bob",
+        )
+        assert bob_pending[0]["id"] == bob["id"]
+
+    def test_tick_with_missing_pending_requester_fails_closed(
+        self,
+        executor,
+        manager,
+    ):
+        agent = manager.create_agent(name="no-identity", agent_type="simple")
+        manager.send_message(
+            agent["id"],
+            "No owner",
+            mode="immediate",
+            requester_id="",
+            chat_id="",
+            correlation_id="",
+        )
+
+        with patch.object(executor, "_invoke_agent") as invoke:
+            executor.execute_tick(agent["id"])
+
+        invoke.assert_not_called()
+        assert manager.get_agent(agent["id"])["status"] == "error"
+
     def test_execute_tick_publishes_start_end_events(
         self, executor, manager, event_bus
     ):

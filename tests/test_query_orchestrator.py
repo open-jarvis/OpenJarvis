@@ -93,6 +93,35 @@ class TestHomeAssistantReadRouting:
         assert result["engine"] == "home_assistant"
         assert result["tool_results"][0]["success"] is True
 
+    def test_exact_read_rejects_wrong_state_for_entity_domain(self):
+        engine = _FakeEngine({"content": "stale model answer"})
+
+        class _FakeReadProxy:
+            spec = SimpleNamespace(name="ha_call_read_tool")
+
+            def execute(self, **params):
+                return ToolResult(
+                    tool_name="ha_call_read_tool",
+                    success=True,
+                    content=(
+                        '{"data":{"entity_id":"lock.front_door","state":"garbage"}}'
+                    ),
+                )
+
+        system = _FakeSystem(
+            engine=engine,
+            agent_name="none",
+            tools=[_FakeReadProxy()],
+        )
+        result = QueryOrchestrator(system).ask(
+            "מה מצב lock.front_door?",
+            context=False,
+        )
+
+        assert engine.calls == []
+        assert "מצב מאומת" in result["content"]
+        assert result["tool_results"][0]["success"] is False
+
     def test_context_wrapper_does_not_retrigger_previous_entity_read(self):
         engine = _FakeEngine({"content": "answer to the current question"})
         calls: Dict[str, Any] = {}
@@ -115,7 +144,8 @@ class TestHomeAssistantReadRouting:
         )
         wrapped = (
             "Previous conversation:\n"
-            "assistant: המצב הנוכחי של **switch.mtbkh_channel_1_switch** הוא **off**.\n\n"
+            "assistant: המצב הנוכחי של **switch.mtbkh_channel_1_switch** "
+            "הוא **off**.\n\n"
             "Current message: מה זה השדה הזה"
         )
         result = QueryOrchestrator(system).ask(wrapped, context=False)

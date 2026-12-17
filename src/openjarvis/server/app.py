@@ -8,7 +8,7 @@ import pathlib
 import threading
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -199,6 +199,21 @@ def create_app(
     config:
         Optional JarvisConfig for other settings.
     """
+    # Resolve the effective credential before any middleware or application
+    # state is configured.  This keeps programmatic factory calls consistent
+    # with the environment-backed server entrypoint.
+    from openjarvis.core.credentials import (
+        inject_credentials,
+        resolve_server_api_key,
+    )
+
+    inject_credentials()
+
+    api_key = resolve_server_api_key(
+        api_key,
+        config=config,
+    )
+
     original_engine = engine
     security_enabled = config is not None and getattr(
         getattr(config, "security", None), "enabled", False
@@ -261,6 +276,28 @@ def create_app(
     # combined with allow_credentials=True would let any website call the API
     # in the user's authenticated context.
     _env_origins = os.environ.get("OPENJARVIS_CORS_ORIGINS", "").strip()
+    _env_allowed_hosts = os.environ.get(
+        "OPENJARVIS_ALLOWED_HOSTS",
+        "",
+    ).strip()
+    env_allowed_hosts: set[str] = set()
+    if _env_allowed_hosts:
+        from urllib.parse import urlsplit
+
+        for raw_host in _env_allowed_hosts.split(","):
+            value = raw_host.strip()
+            if not value:
+                continue
+            parsed = urlsplit(value if "://" in value else f"//{value}")
+            host_name = str(parsed.hostname or "").strip().lower()
+            if host_name:
+                env_allowed_hosts.add(host_name)
+            if parsed.scheme and parsed.netloc:
+                _env_origins = (
+                    f"{_env_origins},{parsed.scheme}://{parsed.netloc}"
+                    if _env_origins
+                    else f"{parsed.scheme}://{parsed.netloc}"
+                )
     if cors_origins is not None:
         _origins = cors_origins
     elif _env_origins:
@@ -282,6 +319,33 @@ def create_app(
         ]
     # Defense in depth: a literal "*" with credentials is unsafe. Refuse it.
     _origins = [o for o in _origins if o != "*"]
+    app.state.cors_origins = list(
+        dict.fromkeys(
+            [
+                *_origins,
+                "http://localhost:8000",
+                "http://127.0.0.1:8000",
+                "https://localhost:8000",
+                "https://127.0.0.1:8000",
+            ]
+        )
+    )
+    allowed_hosts = {
+        "localhost",
+        "127.0.0.1",
+        "::1",
+        "testserver",
+    }
+    allowed_hosts.update(env_allowed_hosts)
+    try:
+        configured_host = str(
+            getattr(getattr(config, "server", None), "host", "") or ""
+        ).strip()
+        if configured_host and configured_host not in {"0.0.0.0", "::", "*"}:
+            allowed_hosts.add(configured_host.lower().rstrip("."))
+    except Exception:
+        pass
+    app.state.allowed_hosts = sorted(allowed_hosts)
     # Store dependencies in app state
     app.state.engine = engine
     app.state.model = model
@@ -293,6 +357,7 @@ def create_app(
     )
     app.state.channel_bridge = channel_bridge
     app.state.config = config
+    app.state.oauth_states = {}
     app.state._memory_backend_lock = threading.Lock()
     app.state.memory_backend = memory_backend
     app.state._owns_memory_backend = bool(own_memory_backend)
@@ -340,6 +405,33 @@ def create_app(
             except Exception:
                 logger.debug("Channel bridge shutdown failed", exc_info=True)
 
+        # Stop standalone iMessage/Slack listener processes gracefully on
+        # server shutdown.  Their pid files identify the explicit child PIDs,
+        # never the server process itself.
+        try:
+            from openjarvis.channels.imessage_daemon import stop_daemon as stop_imessage
+
+            stop_imessage()
+        except Exception:
+            logger.debug("iMessage daemon shutdown failed", exc_info=True)
+        try:
+            from openjarvis.channels.slack_daemon import stop_daemon as stop_slack
+
+            stop_slack()
+        except Exception:
+            logger.debug("Slack daemon shutdown failed", exc_info=True)
+
+        # Stop and join the memory extraction runtime before any inference,
+        # MCP, store, or channel resource is closed.
+        memory_service = getattr(app.state, "memory_service", None)
+        if memory_service is not None:
+            stop_memory_service = getattr(memory_service, "stop", None)
+            if callable(stop_memory_service):
+                try:
+                    stop_memory_service()
+                except Exception:
+                    logger.debug("Memory service shutdown failed", exc_info=True)
+
         def _join_workers(timeout: float) -> None:
             deadline = time.monotonic() + timeout
             for thread in managed_workers:
@@ -370,6 +462,16 @@ def create_app(
                 scheduler_drained = False
                 logger.debug("Agent scheduler shutdown failed", exc_info=True)
 
+        general_scheduler = getattr(app.state, "scheduler", None)
+        if general_scheduler is not None:
+            try:
+                stop_scheduler = getattr(general_scheduler, "stop", None)
+                if callable(stop_scheduler):
+                    stop_scheduler()
+            except Exception:
+                scheduler_drained = False
+                logger.debug("Task scheduler shutdown failed", exc_info=True)
+
         # Give normal work a brief chance to finish before cancellation.
         _join_workers(timeout=_MANAGED_SHUTDOWN_GRACE_SECONDS)
         with app.state._mcp_clients_lock:
@@ -397,27 +499,55 @@ def create_app(
         if alive:
             logger.warning("Managed workers did not stop during shutdown: %s", alive)
 
-        close_bridge_session_store = getattr(
-            channel_bridge,
-            "close_session_store",
-            None,
-        )
-        if callable(close_bridge_session_store):
-            try:
-                close_bridge_session_store()
-            except Exception:
-                logger.debug(
-                    "Channel bridge session-store close failed",
-                    exc_info=True,
-                )
+        runtime_drained = scheduler_drained and not alive
+        if runtime_drained:
+            agent_manager = getattr(app.state, "agent_manager", None)
+            close_agent_manager = getattr(agent_manager, "close", None)
+            if callable(close_agent_manager):
+                try:
+                    close_agent_manager()
+                except Exception:
+                    logger.debug("Managed agent store close failed", exc_info=True)
 
-        engine = getattr(app.state, "engine", None)
-        close_engine = getattr(engine, "close", None)
-        if callable(close_engine):
-            try:
-                close_engine()
-            except Exception:
-                logger.debug("Inference engine close failed", exc_info=True)
+        runtime_drained = scheduler_drained and not alive
+        if runtime_drained:
+            close_bridge_session_store = getattr(
+                channel_bridge,
+                "close_session_store",
+                None,
+            )
+            if callable(close_bridge_session_store):
+                try:
+                    close_bridge_session_store()
+                except Exception:
+                    logger.debug(
+                        "Channel bridge session-store close failed",
+                        exc_info=True,
+                    )
+
+            scheduler_store = getattr(app.state, "scheduler_store", None)
+            close_scheduler_store = getattr(scheduler_store, "close", None)
+            if callable(close_scheduler_store):
+                try:
+                    close_scheduler_store()
+                except Exception:
+                    logger.debug(
+                        "Task scheduler store close failed",
+                        exc_info=True,
+                    )
+
+            engine = getattr(app.state, "engine", None)
+            close_engine = getattr(engine, "close", None)
+            if callable(close_engine):
+                try:
+                    close_engine()
+                except Exception:
+                    logger.debug("Inference engine close failed", exc_info=True)
+        else:
+            logger.warning(
+                "Skipping engine and channel session-store cleanup because "
+                "managed runtime consumers did not stop"
+            )
 
         # A backend created by ``serve`` or lazily by a managed route belongs
         # to this app process. Close it only after every tracked consumer has
@@ -485,21 +615,11 @@ def create_app(
     async def _shutdown_analytics() -> None:
         stop_analytics(app)
 
-    # Stop the background memory service cleanly when the server shuts down.
-    if memory_service is not None:
-
-        @app.on_event("shutdown")
-        async def _shutdown_memory_service() -> None:
-            svc = getattr(app.state, "memory_service", None)
-            if svc is not None:
-                try:
-                    svc.stop()
-                except Exception:
-                    pass
-
     app.include_router(router)
-    app.include_router(chat_ui_router)
-    app.include_router(dashboard_router)
+    static_dir = pathlib.Path(__file__).parent / "static"
+    if not static_dir.is_dir():
+        app.include_router(chat_ui_router)
+        app.include_router(dashboard_router)
     app.include_router(comparison_router)
     app.include_router(create_connectors_router())
     app.include_router(create_digest_router())
@@ -526,14 +646,16 @@ def create_app(
 
     app.add_middleware(TimezoneMiddleware)
 
-    # API key authentication middleware
-    if api_key:
-        try:
-            from openjarvis.server.auth_middleware import AuthMiddleware
+    # API key authentication middleware.  It is always installed so keyless
+    # loopback deployments receive a trusted ``rest:local`` principal while
+    # environment-only API-key deployments are authenticated consistently.
+    from openjarvis.server.auth_middleware import (
+        AuthMiddleware,
+        OriginGuardMiddleware,
+    )
 
-            app.add_middleware(AuthMiddleware, api_key=api_key)
-        except Exception as exc:
-            logger.debug("Auth middleware init skipped: %s", exc)
+    app.add_middleware(OriginGuardMiddleware)
+    app.add_middleware(AuthMiddleware, api_key=api_key)
 
     # Register CORS last so it is the outermost middleware. In addition to
     # handling preflights, this ensures browser clients can read 401 responses
@@ -594,7 +716,6 @@ def create_app(
             logger.debug("Webhook routes init skipped: %s", exc)
 
     # Serve static frontend assets if the static/ directory exists
-    static_dir = pathlib.Path(__file__).parent / "static"
     if static_dir.is_dir():
         assets_dir = static_dir / "assets"
         if assets_dir.is_dir():
@@ -607,6 +728,29 @@ def create_app(
         @app.get("/{full_path:path}")
         async def spa_catch_all(full_path: str):
             """Serve static files directly, fall back to index.html for SPA routes."""
+            reserved_prefixes = (
+                "v1",
+                "v1/",
+                "api",
+                "api/",
+                "metrics",
+                "metrics/",
+                "health",
+                "health/",
+                "webhooks",
+                "webhooks/",
+                "docs",
+                "openapi.json",
+                "redoc",
+            )
+            normalized_path = str(full_path or "").strip("/")
+            if normalized_path == "metrics" or normalized_path.startswith(
+                reserved_prefixes
+            ):
+                raise HTTPException(
+                    status_code=404,
+                    detail="API route not found",
+                )
             if full_path:
                 candidate = (static_dir / full_path).resolve()
                 # Path traversal prevention

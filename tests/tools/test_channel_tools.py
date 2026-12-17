@@ -17,6 +17,18 @@ from openjarvis.tools.channel_tools import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _channel_request_context():
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        yield
+
+
 class _MockChannel(BaseChannel):
     """In-memory channel implementation for testing."""
 
@@ -39,6 +51,7 @@ class _MockChannel(BaseChannel):
                 "channel": channel,
                 "content": content,
                 "conversation_id": conversation_id,
+                "metadata": metadata,
             }
         )
         return True
@@ -51,6 +64,34 @@ class _MockChannel(BaseChannel):
 
     def on_message(self, handler) -> None:
         self._handlers.append(handler)
+
+
+class _OwnerAwareChannel(_MockChannel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.last_send_to: dict | None = None
+
+    def send_to(
+        self,
+        channel,
+        recipient,
+        content,
+        *,
+        conversation_id="",
+        requester_id="",
+        chat_id="",
+        correlation_id="",
+        owner_id="",
+    ) -> bool:
+        self.last_send_to = {
+            "channel": channel,
+            "recipient": recipient,
+            "requester_id": requester_id,
+            "chat_id": chat_id,
+            "correlation_id": correlation_id,
+            "owner_id": owner_id,
+        }
+        return owner_id == requester_id
 
 
 class _FailingChannel(_MockChannel):
@@ -86,6 +127,116 @@ class TestChannelSendTool:
         assert "channel" in tool.spec.parameters["required"]
         assert "content" in tool.spec.parameters["required"]
 
+    def test_shared_api_principal_cannot_send_personal_telegram(self, channel):
+        from openjarvis.tools.request_context import request_context
+
+        tool = ChannelSendTool(channel)
+        with request_context(
+            requester_id="rest:key:alice-bob-shared",
+            chat_id="-222",
+            correlation_id="shared-correlation",
+        ):
+            result = tool.execute(
+                channel="telegram",
+                recipient="-222",
+                content="Hello!",
+            )
+        assert result.success is False
+        assert "Shared API-key" in result.content
+
+    def test_synthetic_principal_cannot_send_personal_telegram(self, channel):
+        from openjarvis.tools.request_context import request_context
+
+        tool = ChannelSendTool(channel)
+        with request_context(
+            requester_id="synthetic:daemon",
+            chat_id="-222",
+            correlation_id="synthetic-correlation",
+        ):
+            result = tool.execute(
+                channel="telegram",
+                recipient="-222",
+                content="Hello!",
+            )
+        assert result.success is False
+        assert "Synthetic" in result.content
+
+    def test_bridged_generic_send_passes_owner_context(self):
+        from openjarvis.tools.request_context import request_context
+
+        owner_aware = _OwnerAwareChannel()
+        tool = ChannelSendTool(owner_aware)
+        with request_context(
+            requester_id="alice",
+            chat_id="C123",
+            correlation_id="correlation-1",
+            owner_id="alice",
+        ):
+            result = tool.execute(
+                channel="slack",
+                recipient="C123",
+                content="Hello!",
+            )
+        assert result.success is True
+        assert owner_aware.last_send_to["owner_id"] == "alice"
+        assert owner_aware.last_send_to["requester_id"] == "alice"
+
+    def test_direct_generic_send_passes_request_context_metadata(self):
+        from openjarvis.tools.request_context import request_context
+
+        direct = _MockChannel()
+        tool = ChannelSendTool(direct)
+        with request_context(
+            requester_id="rest:local",
+            chat_id="C123",
+            correlation_id="correlation-local",
+            owner_id="rest:local",
+        ):
+            result = tool.execute(
+                channel="slack",
+                recipient="C123",
+                content="Hello!",
+            )
+        assert result.success is True
+        assert direct._sent[0]["metadata"]["requester_id"] == "rest:local"
+        assert direct._sent[0]["metadata"]["chat_id"] == "C123"
+        assert direct._sent[0]["metadata"]["correlation_id"] == "correlation-local"
+        assert direct._sent[0]["metadata"]["owner_id"] == "rest:local"
+
+    def test_household_principal_cannot_send_personal_channel(self):
+        from openjarvis.tools.request_context import request_context
+
+        tool = ChannelSendTool(_MockChannel())
+        with request_context(
+            requester_id="household:shared",
+            chat_id="C123",
+            correlation_id="shared-correlation",
+        ):
+            result = tool.execute(
+                channel="slack",
+                recipient="C123",
+                content="Hello!",
+            )
+        assert result.success is False
+
+    def test_owner_mismatch_is_rejected_by_owner_aware_bridge(self):
+        from openjarvis.tools.request_context import request_context
+
+        owner_aware = _OwnerAwareChannel()
+        tool = ChannelSendTool(owner_aware)
+        with request_context(
+            requester_id="alice",
+            owner_id="bob",
+            chat_id="C123",
+            correlation_id="correlation-mismatch",
+        ):
+            result = tool.execute(
+                channel="slack",
+                recipient="C123",
+                content="Hello!",
+            )
+        assert result.success is False
+
     def test_send_success(self, channel):
         tool = ChannelSendTool(channel)
         result = tool.execute(channel="chat-123", content="Hello!")
@@ -120,6 +271,21 @@ class TestChannelSendTool:
         tool = ChannelSendTool(channel)
         result = tool.execute(channel="chat-123")
         assert result.success is False
+
+    def test_missing_requester_identity_fails_closed(self, channel):
+        from openjarvis.tools.request_context import request_context
+
+        with request_context(
+            requester_id="",
+            chat_id="",
+            correlation_id="",
+        ):
+            result = ChannelSendTool(channel).execute(
+                channel="chat-123",
+                content="Must not send",
+            )
+        assert result.success is False
+        assert len(channel._sent) == 0
 
     def test_send_failure(self):
         tool = ChannelSendTool(_FailingChannel())

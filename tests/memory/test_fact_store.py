@@ -56,6 +56,23 @@ def _set_trust_in_process(
     store.set_trust(0, TRUST_TRUSTED)
 
 
+def test_alice_bob_fact_namespaces_are_isolated(tmp_path):
+    store = LocalFactStore(tmp_path / "facts.jsonl")
+    assert store.add("Alice secret", namespace="alice") is True
+    assert store.add("Bob secret", namespace="bob") is True
+
+    assert [fact.text for fact in store.list(namespace="alice")] == [
+        "Alice secret",
+    ]
+    assert [fact.text for fact in store.list(namespace="bob")] == [
+        "Bob secret",
+    ]
+    assert store.clear(namespace="alice") == 1
+    assert [fact.text for fact in store.list(namespace="bob")] == [
+        "Bob secret",
+    ]
+
+
 def test_add_and_list(tmp_path):
     store = LocalFactStore(tmp_path / "facts.jsonl")
     assert store.add("User prefers concise answers") is True

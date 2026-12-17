@@ -16,6 +16,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
 from openjarvis.agents.deep_research import DeepResearchAgent
 from openjarvis.connectors._stubs import Document
 from openjarvis.connectors.pipeline import IngestionPipeline
@@ -38,6 +40,7 @@ _K8S_DOCS = [
         ),
         title="K8s migration proposal",
         author="sarah",
+        metadata={"_openjarvis_namespace": "rest:local"},
     ),
     Document(
         doc_id="gmail-001",
@@ -49,6 +52,7 @@ _K8S_DOCS = [
         ),
         title="Cost analysis for K8s migration",
         author="mike",
+        metadata={"_openjarvis_namespace": "rest:local"},
     ),
     Document(
         doc_id="gdrive-001",
@@ -60,6 +64,7 @@ _K8S_DOCS = [
         ),
         title="K8s Migration Proposal v2",
         author="sarah",
+        metadata={"_openjarvis_namespace": "rest:local"},
     ),
     Document(
         doc_id="gcalendar-001",
@@ -71,6 +76,7 @@ _K8S_DOCS = [
         ),
         title="Infrastructure Sync",
         author="",
+        metadata={"_openjarvis_namespace": "rest:local"},
     ),
     Document(
         doc_id="granola-001",
@@ -83,8 +89,21 @@ _K8S_DOCS = [
         ),
         title="Infra meeting notes",
         author="sarah",
+        metadata={"_openjarvis_namespace": "rest:local"},
     ),
 ]
+
+
+@pytest.fixture(autouse=True)
+def _local_requester_context():
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        yield
 
 
 def _make_engine_response(content, tool_calls=None):

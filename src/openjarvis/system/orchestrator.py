@@ -32,6 +32,43 @@ class QueryOrchestrator:
             return {}
         return parsed if isinstance(parsed, dict) else {}
 
+    @staticmethod
+    def _strict_payload_value(
+        payload: Dict[str, Any],
+        keys: tuple[str, ...],
+    ) -> str:
+        candidates: list[str] = []
+
+        def visit(value: Any) -> None:
+            if isinstance(value, dict):
+                for key in keys:
+                    item = value.get(key)
+                    if item is not None:
+                        raw = str(item)
+                        normalized = raw.strip()
+                        if normalized:
+                            candidates.append(normalized)
+                for nested_key in (
+                    "data",
+                    "result",
+                    "entity",
+                    "state",
+                    "attributes",
+                ):
+                    if nested_key in value:
+                        visit(value.get(nested_key))
+            elif isinstance(value, list):
+                for item in value:
+                    visit(item)
+
+        visit(payload)
+        if not candidates:
+            return ""
+        unique = {candidate for candidate in candidates}
+        if len(unique) != 1:
+            return ""
+        return next(iter(unique))
+
     def _find_mcp_tool(self, name: str) -> Optional[BaseTool]:
         s = self._system
         candidates: List[Any] = []
@@ -56,7 +93,7 @@ class QueryOrchestrator:
 
         entity_match = re.search(
             r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
-            r"cover|fan|media_player|alarm_control_panel)\.[a-zA-Z0-9_-]+\b",
+            r"cover|fan|lock|media_player|alarm_control_panel)\.[a-zA-Z0-9_-]+\b",
             current_query,
         )
         entity_id = entity_match.group(0) if entity_match else ""
@@ -148,8 +185,7 @@ class QueryOrchestrator:
             if not isinstance(entities, list) or len(entities) != 1:
                 return {
                     "content": (
-                        "לא הצלחתי לזהות ישות יחידה במדויק. "
-                        "אפשר לציין את שם המכשיר."
+                        "לא הצלחתי לזהות ישות יחידה במדויק. אפשר לציין את שם המכשיר."
                     ),
                     "usage": {},
                     "model": "home-assistant-deterministic-read",
@@ -205,7 +241,29 @@ class QueryOrchestrator:
         data = payload.get("data", payload)
         if not isinstance(data, dict):
             return None
-        state = str(data.get("state", "") or "")
+        returned_entity_id = self._strict_payload_value(
+            payload,
+            ("entity_id", "verified_entity_id"),
+        )
+        if not returned_entity_id or returned_entity_id != entity_id:
+            return {
+                "content": f"לא התקבל מזהה ישות מאומת עבור {entity_id}.",
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": False,
+                        "content": state_result.content,
+                    }
+                ],
+                "turns": 1,
+            }
+        state = self._strict_payload_value(
+            payload,
+            ("state", "verified_state"),
+        )
         if not state:
             return {
                 "content": "לא התקבל מצב מאומת מהמכשיר.",
@@ -221,10 +279,82 @@ class QueryOrchestrator:
                 ],
                 "turns": 1,
             }
+        normalized_state = str(state).strip().lower()
+        if (
+            not str(state).strip()
+            or str(state).strip() != str(state)
+            or str(state) != str(state).lower()
+        ):
+            return {
+                "content": "לא התקבל מצב מאומת מהמכשיר.",
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": False,
+                        "content": state_result.content,
+                    }
+                ],
+                "turns": 1,
+            }
+        entity_domain = str(entity_id or "").split(".", 1)[0].strip().lower()
+        expected_states = {
+            "lock": {"locked", "unlocked", "jammed", "locking", "unlocking"},
+            "light": {"on", "off"},
+            "switch": {"on", "off"},
+            "fan": {"on", "off"},
+            "climate": {
+                "off",
+                "heat",
+                "cool",
+                "heat_cool",
+                "auto",
+                "dry",
+                "fan_only",
+            },
+            "media_player": {
+                "off",
+                "on",
+                "idle",
+                "playing",
+                "paused",
+                "standby",
+            },
+            "automation": {"on", "off"},
+            "script": {"on", "off"},
+            "cover": {"open", "closed", "opening", "closing"},
+            "alarm_control_panel": {
+                "disarmed",
+                "armed_home",
+                "armed_away",
+                "armed_night",
+                "armed_vacation",
+                "arming",
+                "disarming",
+                "pending",
+                "triggered",
+            },
+        }
+        allowed_states = expected_states.get(entity_domain)
+        if allowed_states is not None and normalized_state not in allowed_states:
+            return {
+                "content": f"לא התקבל מצב מאומת חוקי עבור {entity_id}.",
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": False,
+                        "content": state_result.content,
+                    }
+                ],
+                "turns": 1,
+            }
         friendly_name = str(
-            data.get("friendly_name")
-            or data.get("entity_id")
-            or entity_id
+            data.get("friendly_name") or data.get("entity_id") or entity_id
         )
         return {
             "content": f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
@@ -252,6 +382,7 @@ class QueryOrchestrator:
         requester_id: str = "",
         chat_id: str = "",
         correlation_id: str = "",
+        owner_id: str = "",
         agent: Optional[str] = None,
         tools: Optional[List[str]] = None,
         system_prompt: Optional[str] = None,
@@ -262,10 +393,21 @@ class QueryOrchestrator:
         s = self._system
         from openjarvis.tools.request_context import request_context
 
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            requester_id = "rest:local"
+        chat_id = str(chat_id or "").strip()
+        if not chat_id:
+            chat_id = f"rest:{requester_id}"
+        correlation_id = str(correlation_id or "").strip()
+        owner_id = str(owner_id or "").strip() or requester_id
+        is_shared = requester_id.startswith("rest:key:")
+
         with request_context(
             requester_id=requester_id,
             chat_id=chat_id,
             correlation_id=correlation_id,
+            owner_id=owner_id,
         ):
             if temperature is None:
                 temperature = s.config.intelligence.temperature
@@ -291,13 +433,21 @@ class QueryOrchestrator:
                         min_score=s.config.memory.context_min_score,
                         max_context_tokens=s.config.memory.context_max_tokens,
                     )
-                    facts = load_configured_facts(s.config)
+                    facts = (
+                        load_configured_facts(
+                            s.config,
+                            namespace=requester_id,
+                        )
+                        if requester_id and not is_shared
+                        else []
+                    )
                     messages = inject_context(
                         query,
                         messages,
                         s.memory_backend,
                         config=ctx_cfg,
                         facts=facts,
+                        namespace=requester_id,
                     )
                 except Exception as exc:
                     logger.warning("Failed to inject memory context: %s", exc)
@@ -322,6 +472,7 @@ class QueryOrchestrator:
                     requester_id=requester_id,
                     chat_id=chat_id,
                     correlation_id=correlation_id,
+                    owner_id=owner_id,
                 )
 
             direct_messages = list(prior_messages or [])
@@ -379,9 +530,7 @@ class QueryOrchestrator:
                         ),
                     )
                     content += str(continuation.get("content", "") or "")
-                    finish_reason = str(
-                        continuation.get("finish_reason") or ""
-                    ).lower()
+                    finish_reason = str(continuation.get("finish_reason") or "").lower()
                     if finish_reason != "length":
                         break
             return {
@@ -423,6 +572,7 @@ class QueryOrchestrator:
         requester_id=None,
         chat_id=None,
         correlation_id=None,
+        owner_id=None,
     ) -> Dict[str, Any]:
         """Run through an agent."""
         from openjarvis.agents._stubs import AgentContext
@@ -446,6 +596,7 @@ class QueryOrchestrator:
                 "requester_id": requester_id or "",
                 "chat_id": chat_id or "",
                 "correlation_id": correlation_id or "",
+                "owner_id": owner_id or requester_id or "",
             }
         )
 

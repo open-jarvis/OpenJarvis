@@ -157,7 +157,12 @@ def test_slack_daemon_wires_security(monkeypatch, tmp_path):
         lambda **kwargs: [],
     )
 
-    slack_daemon.run_slack_daemon("bot", "app", "test-model")
+    slack_daemon.run_slack_daemon(
+        "bot",
+        "app",
+        "test-model",
+        allowed_user_ids="U1",
+    )
 
     assert captured["engine"] is wrapped_engine
     assert captured["capability_policy"] is policy

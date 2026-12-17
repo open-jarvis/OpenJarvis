@@ -330,6 +330,38 @@ def test_app_shutdown_stops_scheduler_before_closing_shared_mcp_clients() -> Non
         _start_managed_worker(app.state, lambda: None, name="too-late-worker")
 
 
+def test_app_shutdown_stops_memory_service_before_mcp_and_engine() -> None:
+    from fastapi.testclient import TestClient
+
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.server.app import create_app
+
+    events: list[str] = []
+    memory_service = MagicMock()
+    memory_service.stop.side_effect = lambda: events.append("memory-stop")
+    mcp_client = MagicMock()
+    mcp_client.close.side_effect = lambda: events.append("mcp-close")
+    engine = MagicMock()
+    engine.close.side_effect = lambda: events.append("engine-close")
+
+    config = JarvisConfig()
+    config.analytics.enabled = False
+    config.traces.enabled = False
+    app = create_app(
+        engine,
+        "test-model",
+        config=config,
+        memory_service=memory_service,
+        mcp_clients=[mcp_client],
+    )
+    with TestClient(app):
+        pass
+
+    memory_service.stop.assert_called_once_with()
+    assert events.index("memory-stop") < events.index("mcp-close")
+    assert events.index("mcp-close") < events.index("engine-close")
+
+
 def test_shutdown_interrupts_mcp_client_during_lazy_initialization() -> None:
     """A client is registered before initialize() can block on transport I/O."""
 
@@ -488,6 +520,52 @@ def test_app_shutdown_keeps_owned_memory_open_for_live_worker(monkeypatch) -> No
         release_worker.set()
         worker.join(timeout=2)
         shutdown_thread.join(timeout=2)
+
+
+def test_app_shutdown_keeps_engine_and_session_store_open_for_live_worker(
+    monkeypatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.server import app as app_module
+    from openjarvis.server.agent_manager_routes import _start_managed_worker
+
+    monkeypatch.setattr(app_module, "_MANAGED_SHUTDOWN_GRACE_SECONDS", 0.01)
+    monkeypatch.setattr(app_module, "_MANAGED_SHUTDOWN_DRAIN_SECONDS", 0.01)
+
+    release_worker = threading.Event()
+    worker_started = threading.Event()
+    engine = MagicMock()
+    channel_bridge = MagicMock()
+    config = JarvisConfig()
+    config.analytics.enabled = False
+    config.traces.enabled = False
+    app = app_module.create_app(
+        engine,
+        "test-model",
+        config=config,
+        channel_bridge=channel_bridge,
+    )
+
+    def _straggler():
+        worker_started.set()
+        release_worker.wait(timeout=2)
+
+    worker = _start_managed_worker(
+        app.state,
+        _straggler,
+        name="engine-session-straggler",
+    )
+    assert worker_started.wait(timeout=2)
+    try:
+        with TestClient(app):
+            pass
+        engine.close.assert_not_called()
+        channel_bridge.close_session_store.assert_not_called()
+    finally:
+        release_worker.set()
+        worker.join(timeout=2)
 
 
 def test_app_shutdown_leaves_borrowed_memory_backend_open() -> None:

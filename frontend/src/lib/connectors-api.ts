@@ -1,4 +1,4 @@
-import { apiFetch, getBase } from './api';
+import { apiFetch } from './api';
 import type { ConnectorInfo, SyncStatus, ConnectRequest, ConnectResponse } from '../types/connectors';
 
 // ---------------------------------------------------------------------------
@@ -42,10 +42,22 @@ export async function connectSource(id: string, req: ConnectRequest): Promise<Co
 /** Open the server-side OAuth consent flow in a popup and resolve once the
  *  connector reports connected (or reject on timeout). Reused for any OAuth
  *  connector whose /connect returned `oauth_required` (issue #512). */
-export function startServerOAuth(id: string, oauthStartPath?: string): Promise<void> {
+export async function startServerOAuth(id: string, oauthStartPath?: string): Promise<void> {
   const path = oauthStartPath || `/v1/connectors/${encodeURIComponent(id)}/oauth/start`;
-  window.open(`${getBase()}${path}`, '_blank', 'width=600,height=700');
-  return new Promise((resolve, reject) => {
+  const response = await apiFetch(`${path}?format=json`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!response.ok) {
+    const err = await response.json().catch(() => ({ detail: response.statusText }));
+    throw new Error(err.detail || `Failed to start OAuth: ${response.status}`);
+  }
+  const data = await response.json();
+  const authorizationUrl = String(data.authorization_url || '');
+  if (!authorizationUrl) {
+    throw new Error('OAuth provider did not return an authorization URL');
+  }
+  window.open(authorizationUrl, '_blank', 'width=600,height=700');
+  return await new Promise((resolve, reject) => {
     const interval = setInterval(async () => {
       try {
         const info = await getConnector(id);

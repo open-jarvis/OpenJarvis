@@ -439,37 +439,59 @@ class GCalendarConnector(BaseConnector):
 
     def accept_event(self, event_id: str, calendar_id: str = "primary") -> None:
         """Accept a calendar invite by setting responseStatus to 'accepted'."""
-        token = self._get_token()
-        user_email = _gcal_api_user_email(token)
-        event = _gcal_api_event_get(token, calendar_id, event_id)
-        attendees = event.get("attendees", [])
-        updated = []
-        found = False
-        for att in attendees:
-            if att.get("self") or (user_email and att.get("email") == user_email):
-                att = {**att, "responseStatus": "accepted"}
-                found = True
-            updated.append(att)
-        if not found and user_email:
-            updated.append({"email": user_email, "responseStatus": "accepted"})
-        _gcal_api_event_patch(token, calendar_id, event_id, {"attendees": updated})
+
+        def operation(token: str) -> Dict[str, Any]:
+            user_email = _gcal_api_user_email(token)
+            event = _gcal_api_event_get(token, calendar_id, event_id)
+            attendees = event.get("attendees", [])
+            updated = []
+            found = False
+            for att in attendees:
+                if att.get("self") or (user_email and att.get("email") == user_email):
+                    att = {**att, "responseStatus": "accepted"}
+                    found = True
+                updated.append(att)
+            if not found and user_email:
+                updated.append({"email": user_email, "responseStatus": "accepted"})
+            return _gcal_api_event_patch(
+                token,
+                calendar_id,
+                event_id,
+                {"attendees": updated},
+            )
+
+        call_with_refresh(
+            operation,
+            self._credentials_path,
+        )
 
     def decline_event(self, event_id: str, calendar_id: str = "primary") -> None:
         """Decline a calendar invite by setting responseStatus to 'declined'."""
-        token = self._get_token()
-        user_email = _gcal_api_user_email(token)
-        event = _gcal_api_event_get(token, calendar_id, event_id)
-        attendees = event.get("attendees", [])
-        updated = []
-        found = False
-        for att in attendees:
-            if att.get("self") or (user_email and att.get("email") == user_email):
-                att = {**att, "responseStatus": "declined"}
-                found = True
-            updated.append(att)
-        if not found and user_email:
-            updated.append({"email": user_email, "responseStatus": "declined"})
-        _gcal_api_event_patch(token, calendar_id, event_id, {"attendees": updated})
+
+        def operation(token: str) -> Dict[str, Any]:
+            user_email = _gcal_api_user_email(token)
+            event = _gcal_api_event_get(token, calendar_id, event_id)
+            attendees = event.get("attendees", [])
+            updated = []
+            found = False
+            for att in attendees:
+                if att.get("self") or (user_email and att.get("email") == user_email):
+                    att = {**att, "responseStatus": "declined"}
+                    found = True
+                updated.append(att)
+            if not found and user_email:
+                updated.append({"email": user_email, "responseStatus": "declined"})
+            return _gcal_api_event_patch(
+                token,
+                calendar_id,
+                event_id,
+                {"attendees": updated},
+            )
+
+        call_with_refresh(
+            operation,
+            self._credentials_path,
+        )
 
     def sync_status(self) -> SyncStatus:
         """Return sync progress from the most recent :meth:`sync` call."""

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import MagicMock
 
@@ -17,7 +18,7 @@ from openjarvis.channels._stubs import (
     ChannelMessage,
     ChannelStatus,
 )
-from openjarvis.core.events import EventBus
+from openjarvis.core.events import EventBus, EventType
 from openjarvis.server.channel_bridge import ChannelBridge
 from openjarvis.server.session_store import SessionStore
 from openjarvis.tools.approval_store import TIER_HIGH, ApprovalStore
@@ -89,6 +90,8 @@ def bridge(store, bus, mock_system):
         session_store=store,
         bus=bus,
         system=mock_system,
+        allowed_senders={"telegram": "user1"},
+        require_authorized_senders={"telegram": True},
     )
     return b
 
@@ -117,6 +120,34 @@ class TestBackwardCompatible:
         assert result is True
         fake = bridge._channels["fake"]
         assert fake.sent[-1]["content"] == "hello"
+
+    def test_send_native_telegram_recipient_routes_to_telegram(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            allowed_chat_ids={"telegram": "-222"},
+        )
+        assert bridge.send("-222", "hello") is True
+        assert fake.sent[-1]["channel"] == "-222"
+
+    def test_send_native_telegram_recipient_fails_without_allowlist(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        assert bridge.send("-222", "blocked") is False
 
 
 class TestCommandParsing:
@@ -157,6 +188,8 @@ class TestCommandParsing:
             bus=bus,
             system=mock_system,
             approval_store=approval_store,
+            allowed_senders={"telegram": "user1"},
+            require_authorized_senders={"telegram": True},
         )
         reply = bridge.handle_incoming("user1", "/pending", "telegram")
         assert action.id in reply
@@ -278,7 +311,9 @@ class TestChatRouting:
                 {
                     "tool_name": "ha_call_write_tool",
                     "success": True,
-                    "content": '{"state":"on"}',
+                    "content": (
+                        '{"entity_id":"switch.mtbkh_channel_1_switch","state":"on"}'
+                    ),
                 }
             ],
         }
@@ -299,43 +334,49 @@ class TestChatRouting:
         self,
         bridge,
     ):
-        alias_query = (
-            "service=turn_on entity_id=switch.test "
-            "return_response=true"
+        alias_query = "service=turn_on entity_id=switch.test return_response=true"
+        assert (
+            bridge._alias_action_verified(
+                alias_query,
+                [
+                    {
+                        "tool_name": "ha_call_read_tool",
+                        "success": True,
+                        "content": '{"state":"on"}',
+                    }
+                ],
+            )
+            is False
         )
-        assert bridge._alias_action_verified(
-            alias_query,
-            [
-                {
-                    "tool_name": "ha_call_read_tool",
-                    "success": True,
-                    "content": '{"state":"on"}',
-                }
-            ],
-        ) is False
-        assert bridge._alias_action_verified(
-            alias_query,
-            [
-                {
-                    "tool_name": "ha_call_write_tool",
-                    "success": True,
-                    "content": '{"verified_state":"on"}',
-                }
-            ],
-        ) is True
-        assert bridge._general_ha_tool_results_verified(
-            [
-                {
-                    "tool_name": "ha_call_write_tool",
-                    "success": True,
-                    "arguments": {
-                        "service": "turn_off",
-                        "entity_id": "light.test",
-                    },
-                    "content": '{"state":"on"}',
-                }
-            ]
-        ) is False
+        assert (
+            bridge._alias_action_verified(
+                alias_query,
+                [
+                    {
+                        "tool_name": "ha_call_write_tool",
+                        "success": True,
+                        "content": '{"entity_id":"switch.test","verified_state":"on"}',
+                    }
+                ],
+            )
+            is True
+        )
+        assert (
+            bridge._general_ha_tool_results_verified(
+                [
+                    {
+                        "tool_name": "ha_call_write_tool",
+                        "success": True,
+                        "arguments": {
+                            "service": "turn_off",
+                            "entity_id": "light.test",
+                        },
+                        "content": '{"state":"on"}',
+                    }
+                ]
+            )
+            is False
+        )
 
     def test_alias_does_not_claim_success_without_verified_state(
         self,
@@ -363,12 +404,7 @@ class TestChatRouting:
         bridge,
         mock_system,
     ):
-        assert (
-            bridge._resolve_smart_home_alias_query(
-                "אל תדליק את האור מעל הדלת"
-            )
-            == ""
-        )
+        assert bridge._resolve_smart_home_alias_query("אל תדליק את האור מעל הדלת") == ""
 
     def test_missing_telegram_sender_is_rejected(
         self,
@@ -382,6 +418,8 @@ class TestChatRouting:
             session_store=store,
             bus=bus,
             system=mock_system,
+            allowed_senders={"telegram": "111"},
+            require_authorized_senders={"telegram": True},
         )
 
         bridge._on_channel_message(
@@ -408,6 +446,8 @@ class TestChatRouting:
             session_store=store,
             bus=bus,
             system=mock_system,
+            allowed_senders={"telegram": "111"},
+            require_authorized_senders={"telegram": True},
         )
         update = ChannelMessage(
             channel="telegram",
@@ -422,6 +462,141 @@ class TestChatRouting:
         bridge._on_channel_message(update)
 
         assert mock_system.ask.call_count == 1
+
+    def test_private_chat_fail_closed_without_allowlist(
+        self,
+        store,
+        bus,
+    ):
+        bridge = ChannelBridge(
+            channels={"telegram": FakeChannel()},
+            session_store=store,
+            bus=bus,
+        )
+        assert not bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="111",
+            chat_type="private",
+        )
+
+    def test_private_chat_authorization_modes(
+        self,
+        store,
+        bus,
+    ):
+        chat_bridge = ChannelBridge(
+            channels={"telegram": FakeChannel()},
+            session_store=store,
+            bus=bus,
+            allowed_chat_ids={"telegram": "111"},
+        )
+        assert chat_bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="111",
+            chat_type="private",
+        )
+        assert not chat_bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="222",
+            chat_type="private",
+        )
+
+        user_bridge = ChannelBridge(
+            channels={"telegram": FakeChannel()},
+            session_store=store,
+            bus=bus,
+            allowed_user_ids={"telegram": "111"},
+        )
+        assert user_bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="-222",
+            chat_type="private",
+        )
+        assert not user_bridge._sender_allowed(
+            "222",
+            "telegram",
+            chat_id="-222",
+            chat_type="private",
+        )
+
+        both_bridge = ChannelBridge(
+            channels={"telegram": FakeChannel()},
+            session_store=store,
+            bus=bus,
+            allowed_chat_ids={"telegram": "-222"},
+            allowed_user_ids={"telegram": "111"},
+        )
+        assert both_bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="-222",
+            chat_type="private",
+        )
+        assert not both_bridge._sender_allowed(
+            "222",
+            "telegram",
+            chat_id="-222",
+            chat_type="private",
+        )
+        assert not both_bridge._sender_allowed(
+            "111",
+            "telegram",
+            chat_id="-333",
+            chat_type="private",
+        )
+
+    def test_private_chat_inbound_authorization_before_agent_execution(
+        self,
+        store,
+        bus,
+        mock_system,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            system=mock_system,
+            allowed_chat_ids={"telegram": "-222"},
+            allowed_user_ids={"telegram": "111"},
+        )
+
+        bridge._on_channel_message(
+            ChannelMessage(
+                channel="telegram",
+                sender="111",
+                content="authorized",
+                message_id="55",
+                conversation_id="-222",
+                metadata={"chat_type": "private", "update_id": "private-55"},
+            )
+        )
+        bridge._on_channel_message(
+            ChannelMessage(
+                channel="telegram",
+                sender="222",
+                content="blocked sender",
+                message_id="56",
+                conversation_id="-222",
+                metadata={"chat_type": "private", "update_id": "private-56"},
+            )
+        )
+        bridge._on_channel_message(
+            ChannelMessage(
+                channel="telegram",
+                sender="111",
+                content="blocked chat",
+                message_id="57",
+                conversation_id="-333",
+                metadata={"chat_type": "private", "update_id": "private-57"},
+            )
+        )
+
+        mock_system.ask.assert_called_once()
 
     def test_group_chat_requires_explicit_sender_allowlist(
         self,
@@ -449,6 +624,41 @@ class TestChatRouting:
             chat_id="-222",
             chat_type="group",
         )
+        assert not bridge._sender_allowed(
+            "222",
+            "telegram",
+            chat_id="-222",
+            chat_type="group",
+        )
+
+    def test_authorized_group_reply_uses_group_chat_destination(
+        self,
+        store,
+        bus,
+        mock_system,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            system=mock_system,
+            allowed_user_ids={"telegram": "111"},
+        )
+
+        bridge._on_channel_message(
+            ChannelMessage(
+                channel="telegram",
+                sender="111",
+                content="hello",
+                message_id="55",
+                conversation_id="-222",
+                metadata={"chat_type": "group", "update_id": "group-55"},
+            )
+        )
+
+        mock_system.ask.assert_called_once()
+        assert fake.sent[-1]["channel"] == "-222"
 
     def test_telegram_allowlist_rejects_unlisted_sender(
         self,
@@ -469,8 +679,7 @@ class TestChatRouting:
         assert bridge.handle_incoming("222", "hello", "telegram") == ""
         mock_system.ask.assert_not_called()
         assert (
-            bridge.handle_incoming("111", "hello", "telegram")
-            == "Hello from Jarvis!"
+            bridge.handle_incoming("111", "hello", "telegram") == "Hello from Jarvis!"
         )
 
     def test_telegram_sender_and_chat_are_separated(
@@ -507,6 +716,156 @@ class TestChatRouting:
         )
         assert session["conversation_history"]
 
+    def test_send_to_rejects_mismatched_owner_and_chat(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        sender = "telegram:user:alice:chat:-222"
+        store.get_or_create(
+            sender,
+            "telegram",
+            requester_id="telegram:user:alice",
+            owner_id="alice",
+        )
+        store.set_notification_preference(
+            sender,
+            "telegram",
+            "telegram",
+            recipient="-222",
+            requester_id="telegram:user:alice",
+            owner_id="alice",
+        )
+
+        assert (
+            bridge.send_to(
+                "telegram",
+                "-222",
+                "mismatch",
+                requester_id="telegram:user:alice",
+                chat_id="-222",
+                owner_id="bob",
+            )
+            is False
+        )
+        assert (
+            bridge.send_to(
+                "telegram",
+                "-222",
+                "wrong chat",
+                requester_id="telegram:user:alice",
+                chat_id="-333",
+                owner_id="alice",
+            )
+            is False
+        )
+        assert fake.sent == []
+
+    def test_send_to_rejects_unlisted_telegram_recipient(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            allowed_chat_ids={"telegram": "-222"},
+        )
+
+        assert bridge.send_to("telegram", "-222", "allowed") is True
+        assert bridge.send_to("telegram", "-333", "blocked") is False
+        assert len(fake.sent) == 1
+        assert fake.sent[0]["channel"] == "-222"
+
+    def test_send_to_fails_closed_without_telegram_allowlist(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+
+        assert bridge.send_to("telegram", "-222", "blocked") is False
+        assert fake.sent == []
+
+    def test_send_to_accepts_explicit_user_recipient(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            allowed_user_ids={"telegram": "111"},
+        )
+
+        assert bridge.send_to("telegram", "111", "allowed") is True
+        assert bridge.send_to("telegram", "222", "blocked") is False
+        assert len(fake.sent) == 1
+
+    def test_send_to_preserves_explicit_telegram_session(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        store.get_or_create(
+            "telegram:user:111:chat:-222",
+            "telegram",
+        )
+        store.set_notification_preference(
+            "telegram:user:111:chat:-222",
+            "telegram",
+            "telegram",
+            recipient="-222",
+        )
+
+        assert bridge.send_to("telegram", "-222", "session reply") is True
+        assert bridge.send_to("telegram", "-333", "blocked") is False
+
+    def test_send_to_ownerless_non_telegram_requires_persisted_target(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"fake": fake},
+            session_store=store,
+            bus=bus,
+        )
+        store.get_or_create("legacy-target", "fake")
+        store.set_notification_preference(
+            "legacy-target",
+            "fake",
+            "fake",
+            recipient="legacy-target",
+        )
+
+        assert bridge.send_to("fake", "legacy-target", "allowed") is True
+        assert bridge.send_to("fake", "not-persisted", "blocked") is False
+        assert len(fake.sent) == 1
+        assert fake.sent[0]["channel"] == "legacy-target"
+
 
 class TestResponseFormatting:
     def test_truncates_long_sms_response(self, bridge, mock_system):
@@ -525,3 +884,224 @@ class TestResponseFormatting:
         reply = bridge.handle_incoming("user1", "hi", "fake")
         assert reply == "short answer"
         assert "/more" not in reply
+
+
+class TestNotificationDelivery:
+    def test_pending_notification_is_revalidated_for_owner_chat_recipient(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        sender = "telegram:user:alice:chat:-222"
+        store.get_or_create(
+            sender,
+            "telegram",
+            requester_id="telegram:user:alice",
+            owner_id="alice",
+        )
+        store.set_notification_preference(
+            sender,
+            "telegram",
+            "telegram",
+            recipient="-222",
+            requester_id="telegram:user:alice",
+            owner_id="alice",
+        )
+
+        assert bridge._notification_recipient_is_persisted(
+            "telegram",
+            "-222",
+            requester_id="telegram:user:alice",
+            owner_id="alice",
+            chat_id="-222",
+        )
+        assert not bridge._notification_recipient_is_persisted(
+            "telegram",
+            "-222",
+            requester_id="telegram:user:alice",
+            owner_id="bob",
+            chat_id="-222",
+        )
+        assert not bridge._notification_recipient_is_persisted(
+            "telegram",
+            "-222",
+            requester_id="telegram:user:alice",
+            owner_id="alice",
+            chat_id="-333",
+        )
+
+    def test_composite_telegram_notification_recipient_is_normalized(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        sender = "telegram:owner:alice:sender:telegram:user:111:chat:-222"
+        store.get_or_create(
+            sender,
+            "telegram",
+            requester_id="telegram:user:111",
+            owner_id="alice",
+        )
+        store.set_notification_preference(
+            sender,
+            "telegram",
+            "telegram",
+            recipient="-222",
+            requester_id="telegram:user:111",
+            owner_id="alice",
+        )
+
+        assert bridge._notification_recipient_is_persisted(
+            "telegram",
+            "telegram:owner:alice:sender:telegram:user:111:chat:-222",
+            requester_id="telegram:user:111",
+            owner_id="alice",
+            chat_id="telegram:user:111:chat:-222",
+        )
+
+    def test_notification_matches_requester_and_chat(
+        self,
+        store,
+        bus,
+    ):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        alice = "telegram:user:alice:chat:-222"
+        bob = "telegram:user:bob:chat:-333"
+        store.get_or_create(alice, "telegram")
+        store.set_notification_preference(
+            alice,
+            "telegram",
+            "telegram",
+            recipient="-222",
+            requester_id="telegram:user:alice",
+        )
+        store.get_or_create(bob, "telegram")
+        store.set_notification_preference(
+            bob,
+            "telegram",
+            "telegram",
+            recipient="-333",
+            requester_id="telegram:user:bob",
+        )
+        event = SimpleNamespace(
+            event_type=EventType.SCHEDULER_TASK_END,
+            data={
+                "name": "Alice only",
+                "success": True,
+                "requester_id": "telegram:user:alice",
+                "chat_id": "-222",
+            },
+        )
+
+        bridge._on_notification_event(event)
+
+        assert len(fake.sent) == 1
+        assert fake.sent[0]["channel"] == "-222"
+
+    def test_duplicate_event_is_delivered_once(self, store, bus):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        sender = "telegram:user:111:chat:-222"
+        store.get_or_create(sender, "telegram")
+        store.set_notification_preference(
+            sender,
+            "telegram",
+            "telegram",
+            recipient="-222",
+            requester_id="telegram:user:111",
+        )
+        event = SimpleNamespace(
+            event_type=EventType.SCHEDULER_TASK_END,
+            data={
+                "name": "digest",
+                "success": True,
+                "requester_id": "telegram:user:111",
+                "chat_id": "-222",
+            },
+        )
+
+        bridge._on_notification_event(event)
+        bridge._on_notification_event(event)
+
+        assert len(fake.sent) == 1
+        assert "digest" in fake.sent[0]["content"]
+
+    def test_failed_delivery_is_recorded_not_claimed_sent(self, store, bus):
+        fake = FakeChannel()
+        fake.send = MagicMock(return_value=False)
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+            allowed_chat_ids={"telegram": "-222"},
+        )
+        assert store.queue_notification(
+            "notification-failure",
+            "telegram",
+            "-222",
+            "retry me",
+        )
+
+        assert (
+            bridge._send_notification(
+                "telegram",
+                "-222",
+                "retry me",
+                dedup_key="notification-failure",
+            )
+            is False
+        )
+        status = store.get_notification_status("notification-failure")
+        assert status["status"] == "failed"
+        assert status["attempts"] == 1
+
+    def test_hebrew_notification_formatting_is_preserved(self, store, bus):
+        fake = FakeChannel()
+        bridge = ChannelBridge(
+            channels={"telegram": fake},
+            session_store=store,
+            bus=bus,
+        )
+        sender = "telegram:user:111:chat:-222"
+        store.get_or_create(sender, "telegram")
+        store.set_notification_preference(
+            sender,
+            "telegram",
+            "telegram",
+            recipient="-222",
+            requester_id="telegram:user:111",
+        )
+        event = SimpleNamespace(
+            event_type=EventType.AGENT_TICK_ERROR,
+            data={
+                "agent_name": "Jarvis",
+                "error": "שגיאה נסיונית",
+                "requester_id": "telegram:user:111",
+                "chat_id": "-222",
+            },
+        )
+
+        bridge._on_notification_event(event)
+
+        assert "שגיאה נסיונית" in fake.sent[0]["content"]

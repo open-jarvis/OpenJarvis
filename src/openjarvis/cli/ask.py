@@ -7,6 +7,7 @@ import json as json_mod
 import logging
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from threading import Lock
 
@@ -202,7 +203,14 @@ def _run_research(
     )
 
     started = time.monotonic()
-    result = agent.run(query_text)
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id=uuid.uuid4().hex,
+    ):
+        result = agent.run(query_text)
     elapsed = time.monotonic() - started
 
     logger.debug(
@@ -291,7 +299,7 @@ def _get_memory_facts(config):
     try:
         from openjarvis.memory import load_configured_facts
 
-        return load_configured_facts(config)
+        return load_configured_facts(config, namespace="rest:local")
     except Exception as exc:
         logger.debug("Automatic memory facts unavailable (optional): %s", exc)
         return []
@@ -575,6 +583,7 @@ def _run_agent(
                     backend,
                     config=ctx_cfg,
                     facts=facts,
+                    namespace="rest:local",
                 )
                 for msg in context_messages:
                     ctx.conversation.add(msg)
@@ -591,14 +600,21 @@ def _run_agent(
             logger.warning("Failed to initialize TraceStore: %s", exc)
 
     try:
-        if trace_store is not None:
-            from openjarvis.traces.collector import TraceCollector
+        from openjarvis.tools.request_context import request_context
 
-            return TraceCollector(agent, store=trace_store, bus=bus).run(
-                query_text,
-                context=ctx,
-            )
-        return agent.run(query_text, context=ctx)
+        with request_context(
+            requester_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id=uuid.uuid4().hex,
+        ):
+            if trace_store is not None:
+                from openjarvis.traces.collector import TraceCollector
+
+                return TraceCollector(agent, store=trace_store, bus=bus).run(
+                    query_text,
+                    context=ctx,
+                )
+            return agent.run(query_text, context=ctx)
     finally:
         if trace_store is not None:
             trace_store.close()
@@ -852,6 +868,18 @@ def ask(
     router_policy: str | None = None,
 ) -> None:
     """Ask Jarvis a question."""
+    from openjarvis.core.credentials import inject_credentials
+
+    inject_credentials()
+    from openjarvis.tools.request_context import (
+        set_chat_id,
+        set_correlation_id,
+        set_requester_id,
+    )
+
+    set_requester_id("rest:local")
+    set_chat_id("rest:rest:local")
+    set_correlation_id(uuid.uuid4().hex)
     quiet = (ctx.obj or {}).get("quiet", False) or output_json
     print_banner(quiet=quiet)
     console = Console(stderr=True)
@@ -1221,6 +1249,7 @@ def ask(
                     backend,
                     config=ctx_cfg,
                     facts=facts,
+                    namespace="rest:local",
                 )
         except Exception as exc:
             logger.debug("Failed to inject memory context: %s", exc)
@@ -1236,13 +1265,20 @@ def ask(
 
     # Generate (InstrumentedEngine handles telemetry + energy recording)
     try:
-        with console.status("[bold green]Generating...[/bold green]"):
-            result = engine.generate(
-                messages,
-                model=model_name,
-                temperature=temperature,
-                max_tokens=max_tokens,
-            )
+        from openjarvis.tools.request_context import request_context
+
+        with request_context(
+            requester_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id=uuid.uuid4().hex,
+        ):
+            with console.status("[bold green]Generating...[/bold green]"):
+                result = engine.generate(
+                    messages,
+                    model=model_name,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
     except EngineContextLengthError as exc:
         # Not a reachability problem — pointing the user at server/host
         # config (hint_no_engine) would be misleading here.

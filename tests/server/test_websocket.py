@@ -11,6 +11,7 @@ import pytest
 fastapi = pytest.importorskip("fastapi")
 from fastapi import FastAPI  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
+from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
 from openjarvis.server.api_routes import include_all_routes  # noqa: E402
 
@@ -71,6 +72,17 @@ def _make_generate_only_engine(content="Hello world"):
 
 class TestWebSocketStreaming:
     """Tests for WS /v1/chat/stream endpoint."""
+
+    def test_shared_api_key_chat_websocket_is_rejected(self):
+        app = _make_app()
+        app.state.api_key = "shared-key"
+        client = TestClient(app)
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/v1/chat/stream",
+                headers={"Authorization": "Bearer shared-key"},
+            ) as ws:
+                ws.receive_text()
 
     def test_basic_streaming_exchange(self):
         """A valid message should produce chunk messages followed by a done."""

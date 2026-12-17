@@ -16,6 +16,7 @@ from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 _MAX_ROWS = 50
+_MAX_PROGRESS_STEPS = 100
 
 # Write keywords are matched on word boundaries (mirroring db_query.py) so that
 # a read-only SELECT is not rejected just because a column/alias/literal happens
@@ -44,6 +45,7 @@ class KnowledgeSQLTool(BaseTool):
     """Run read-only SQL against the knowledge store for aggregation queries."""
 
     tool_id = "knowledge_sql"
+    is_local = False
 
     def __init__(self, store: Optional[KnowledgeStore] = None) -> None:
         self._store = store
@@ -77,6 +79,17 @@ class KnowledgeSQLTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        try:
+            from openjarvis.tools.request_context import require_requester_id
+
+            namespace = require_requester_id()
+        except Exception as exc:
+            return ToolResult(
+                tool_name="knowledge_sql",
+                content=str(exc),
+                success=False,
+            )
+
         if self._store is None:
             # Built with no arguments (the server, ``jarvis ask`` and the SDK
             # instantiate registry tools that way): use the default store,
@@ -108,7 +121,15 @@ class KnowledgeSQLTool(BaseTool):
                 success=False,
             )
 
-        forbidden = _FORBIDDEN_RE.search(_STRING_LITERAL_RE.sub("''", query))
+        unquoted_query = _STRING_LITERAL_RE.sub("''", query)
+        if "--" in unquoted_query or "/*" in unquoted_query or "*/" in unquoted_query:
+            return ToolResult(
+                tool_name="knowledge_sql",
+                content="SQL comments are not allowed.",
+                success=False,
+            )
+
+        forbidden = _FORBIDDEN_RE.search(unquoted_query)
         if forbidden:
             return ToolResult(
                 tool_name="knowledge_sql",
@@ -119,8 +140,60 @@ class KnowledgeSQLTool(BaseTool):
                 success=False,
             )
 
+        # Never execute a caller-authored SQL statement against the full
+        # knowledge table.  Shadow knowledge_chunks with a CTE containing only
+        # rows for the trusted requester namespace.
+        qualified_schema = re.search(
+            r"""(?ix)
+            (
+                ["`\[]?(?:main|temp)["`\]]?\s*\.
+                |
+                \.\s*["`\[]?(?:knowledge_chunks|knowledge_fts
+                    |sqlite_master|sqlite_temp_master)["`\]]?
+            )
+            """,
+            unquoted_query,
+        )
+        if qualified_schema:
+            return ToolResult(
+                tool_name="knowledge_sql",
+                content="Qualified knowledge table access is not allowed.",
+                success=False,
+            )
+        if re.search(
+            r"\b(knowledge_fts|sqlite_master|sqlite_temp_master|pragma_table_\w+)\b",
+            query,
+            re.IGNORECASE,
+        ):
+            return ToolResult(
+                tool_name="knowledge_sql",
+                content="Only requester-scoped knowledge_chunks queries are allowed.",
+                success=False,
+            )
+        scoped_query = (
+            "WITH knowledge_chunks AS (\n"
+            "    SELECT * FROM main.knowledge_chunks\n"
+            "    WHERE json_extract(metadata, '$._openjarvis_namespace') = ?\n"
+            "      AND deleted_at IS NULL\n"
+            ")\n" + query
+        )
+
         try:
-            rows = self._store._conn.execute(query).fetchmany(_MAX_ROWS)
+            progress_steps = 0
+
+            def _stop_expensive_query() -> int:
+                nonlocal progress_steps
+                progress_steps += 1
+                return 1 if progress_steps > _MAX_PROGRESS_STEPS else 0
+
+            self._store._conn.set_progress_handler(_stop_expensive_query, 1000)
+            try:
+                rows = self._store._conn.execute(
+                    scoped_query,
+                    (namespace,),
+                ).fetchmany(_MAX_ROWS)
+            finally:
+                self._store._conn.set_progress_handler(None, 0)
         except sqlite3.Error as exc:
             return ToolResult(
                 tool_name="knowledge_sql",

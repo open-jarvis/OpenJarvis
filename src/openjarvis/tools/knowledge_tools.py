@@ -10,6 +10,44 @@ from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 
+def _knowledge_namespace() -> str:
+    """Resolve a personal namespace or an owner-authorized household namespace."""
+    from openjarvis.tools.request_context import (
+        SHARED_HOUSEHOLD_REQUESTER_ID,
+        get_owner_id,
+        get_requester_id,
+        get_shared_namespace,
+        is_explicit_shared_namespace,
+        is_shared_personal_principal,
+        require_requester_id,
+    )
+
+    requester_id = get_requester_id()
+    owner_id = get_owner_id()
+    if requester_id and is_shared_personal_principal(requester_id):
+        explicit_shared_namespace = get_shared_namespace()
+        if is_explicit_shared_namespace(
+            SHARED_HOUSEHOLD_REQUESTER_ID,
+            requester_id=requester_id,
+            owner_id=owner_id,
+            allowed_shared_namespaces=(
+                (explicit_shared_namespace,) if explicit_shared_namespace else None
+            ),
+        ):
+            return SHARED_HOUSEHOLD_REQUESTER_ID
+        raise RuntimeError(
+            "Shared or synthetic principals cannot access personal knowledge graph data"
+        )
+    return require_requester_id()
+
+
+def _knowledge_owner() -> str:
+    """Resolve the trusted owner for graph operations."""
+    from openjarvis.tools.request_context import get_owner_id, get_requester_id
+
+    return get_owner_id() or get_requester_id() or "rest:local"
+
+
 @ToolRegistry.register("kg_add_entity")
 class KGAddEntityTool(BaseTool):
     """Add an entity to the knowledge graph."""
@@ -64,11 +102,22 @@ class KGAddEntityTool(BaseTool):
             )
         from openjarvis.tools.storage.knowledge_graph import Entity
 
+        try:
+            namespace = _knowledge_namespace()
+        except Exception as exc:
+            return ToolResult(
+                tool_name="kg_add_entity",
+                content=str(exc),
+                success=False,
+            )
+
         entity = Entity(
             entity_id=params["entity_id"],
             entity_type=params["entity_type"],
             name=params["name"],
             properties=params.get("properties", {}),
+            namespace=namespace,
+            owner_id=_knowledge_owner(),
         )
         self._backend.add_entity(entity)
         name = params["name"]
@@ -131,11 +180,22 @@ class KGAddRelationTool(BaseTool):
             )
         from openjarvis.tools.storage.knowledge_graph import Relation
 
+        try:
+            namespace = _knowledge_namespace()
+        except Exception as exc:
+            return ToolResult(
+                tool_name="kg_add_relation",
+                content=str(exc),
+                success=False,
+            )
+
         relation = Relation(
             source_id=params["source_id"],
             target_id=params["target_id"],
             relation_type=params["relation_type"],
             weight=params.get("weight", 1.0),
+            namespace=namespace,
+            owner_id=_knowledge_owner(),
         )
         self._backend.add_relation(relation)
         rtype = params["relation_type"]
@@ -191,10 +251,20 @@ class KGQueryTool(BaseTool):
                 content="No knowledge graph backend available.",
                 success=False,
             )
+        try:
+            namespace = _knowledge_namespace()
+        except Exception as exc:
+            return ToolResult(
+                tool_name="kg_query",
+                content=str(exc),
+                success=False,
+            )
         result = self._backend.query_pattern(
             entity_type=params.get("entity_type"),
             relation_type=params.get("relation_type"),
             limit=params.get("limit", 50),
+            namespace=namespace,
+            owner_id=_knowledge_owner(),
         )
         output = {
             "entities": [
@@ -270,11 +340,21 @@ class KGNeighborsTool(BaseTool):
                 content="No knowledge graph backend available.",
                 success=False,
             )
+        try:
+            namespace = _knowledge_namespace()
+        except Exception as exc:
+            return ToolResult(
+                tool_name="kg_neighbors",
+                content=str(exc),
+                success=False,
+            )
         neighbors = self._backend.neighbors(
             params["entity_id"],
             relation_type=params.get("relation_type"),
             direction=params.get("direction", "both"),
             limit=params.get("limit", 50),
+            namespace=namespace,
+            owner_id=_knowledge_owner(),
         )
         output = [
             {

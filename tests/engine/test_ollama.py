@@ -36,6 +36,10 @@ def engine() -> OllamaEngine:
 
 @requires_respx
 class TestOllamaGenerate:
+    def test_default_request_timeout_is_bounded(self) -> None:
+        engine = OllamaEngine(host="http://testhost:11434")
+        assert engine._timeout == 300.0
+
     def test_generate_returns_content(self, engine: OllamaEngine) -> None:
         with respx.mock:
             respx.post("http://testhost:11434/api/chat").mock(

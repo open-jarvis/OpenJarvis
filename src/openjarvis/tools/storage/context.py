@@ -145,6 +145,7 @@ def inject_context(
     *,
     config: Optional[ContextConfig] = None,
     facts: Sequence[Fact] = (),
+    namespace: str = "rest:local",
 ) -> List[Message]:
     """Retrieve relevant context and prepend it to *messages*.
 
@@ -173,7 +174,57 @@ def inject_context(
     if not cfg.enabled:
         return messages
 
-    results = backend.retrieve(query, top_k=cfg.top_k) if backend is not None else []
+    namespace = str(namespace or "rest:local").strip()
+    try:
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        if is_shared_personal_principal(namespace):
+            return messages
+    except Exception:
+        if namespace.startswith("rest:key:"):
+            return messages
+    if backend is not None:
+        candidate_limit = max(cfg.top_k * 10, cfg.top_k)
+        results = backend.retrieve(
+            query,
+            top_k=candidate_limit,
+            namespace=namespace,
+        )
+        if namespace:
+            results = [
+                result
+                for result in results
+                if (
+                    str(
+                        (
+                            getattr(result, "metadata", {}) or {}
+                            if isinstance(
+                                getattr(result, "metadata", {}),
+                                Mapping,
+                            )
+                            else {}
+                        ).get("_openjarvis_namespace", "")
+                        or ""
+                    ).strip()
+                    == namespace
+                    or (
+                        namespace == "rest:local"
+                        and not str(
+                            (
+                                getattr(result, "metadata", {}) or {}
+                                if isinstance(
+                                    getattr(result, "metadata", {}),
+                                    Mapping,
+                                )
+                                else {}
+                            ).get("_openjarvis_namespace", "")
+                            or ""
+                        ).strip()
+                    )
+                )
+            ]
+    else:
+        results = []
 
     # Drop quarantined-provenance documents before anything else, so a
     # hostile document cannot consume context budget it will never be
@@ -192,6 +243,14 @@ def inject_context(
     selected_facts: List[Fact] = []
     total_tokens = 0
     for fact in reversed(_trusted_facts(facts)):
+        fact_namespace = str(getattr(fact, "namespace", "") or "").strip()
+        if fact_namespace:
+            if fact_namespace != namespace:
+                continue
+        elif namespace != "rest:local":
+            # Legacy unowned facts are local-only compatibility data. They
+            # must never cross into an authenticated per-user namespace.
+            continue
         tokens = _count_tokens(fact.text)
         if total_tokens + tokens > fact_budget:
             continue

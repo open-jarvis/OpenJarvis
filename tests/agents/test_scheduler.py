@@ -155,7 +155,83 @@ class TestSchedulerBasic:
         scheduler.stop()
 
         assert executor.execute_tick.call_count >= 1
-        executor.execute_tick.assert_called_with(agent["id"])
+        call = executor.execute_tick.call_args
+        assert call.args == (agent["id"],)
+        assert call.kwargs["requester_id"] == "rest:local"
+        assert call.kwargs["chat_id"] == "rest:rest:local"
+        assert call.kwargs["correlation_id"]
+
+    def test_scheduled_tick_passes_owner_context(self, manager):
+        from openjarvis.agents.scheduler import AgentScheduler
+
+        executor = MagicMock()
+        scheduler = AgentScheduler(
+            manager=manager,
+            executor=executor,
+            tick_interval=0.1,
+        )
+        agent = manager.create_agent(
+            name="owned",
+            agent_type="monitor_operative",
+            owner_id="alice",
+            config={
+                "schedule_type": "interval",
+                "schedule_value": 0,
+                "_openjarvis_chat_id": "-111",
+                "_openjarvis_correlation_id": "alice-correlation",
+            },
+        )
+        scheduler.register_agent(agent["id"])
+        scheduler.start()
+        time.sleep(0.5)
+        scheduler.stop()
+
+        call = executor.execute_tick.call_args
+        assert call.kwargs["owner_id"] == "alice"
+        assert call.kwargs["requester_id"] == "alice"
+        assert call.kwargs["chat_id"] == "-111"
+        assert call.kwargs["correlation_id"] == "alice-correlation"
+
+    def test_shared_scheduled_tick_keeps_owner_and_shared_requester(
+        self,
+        manager,
+    ):
+        from openjarvis.agents.scheduler import AgentScheduler
+
+        executor = MagicMock()
+        scheduler = AgentScheduler(
+            manager=manager,
+            executor=executor,
+            tick_interval=0.1,
+        )
+        agent = manager.create_agent(
+            name="shared",
+            agent_type="monitor_operative",
+            owner_id="alice",
+            config={
+                "schedule_type": "interval",
+                "schedule_value": 0,
+                "_openjarvis_shared": True,
+                "_openjarvis_authorized_requesters": ["bob"],
+            },
+        )
+        manager.send_message(
+            agent["id"],
+            "Bob scheduled instruction",
+            requester_id="bob",
+            owner_id="alice",
+            chat_id="-222",
+            correlation_id="bob-correlation",
+        )
+        scheduler.register_agent(agent["id"])
+        scheduler._check_due_agents()
+
+        call = executor.execute_tick.call_args
+        assert call is not None
+        assert call.kwargs["owner_id"] == "alice"
+        assert call.kwargs["requester_id"] == "bob"
+        assert call.kwargs["chat_id"] == "-222"
+        assert call.kwargs["correlation_id"] == "bob-correlation"
 
     def test_two_phase_stop_retains_and_drains_active_worker(self, manager):
         """Shutdown quiesces later ticks and can wait again after cancellation."""

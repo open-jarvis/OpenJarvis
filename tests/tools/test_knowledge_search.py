@@ -11,6 +11,18 @@ import pytest
 from openjarvis.connectors.store import KnowledgeStore
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.tools.knowledge_search import KnowledgeSearchTool
+from openjarvis.tools.request_context import request_context
+
+
+@pytest.fixture(autouse=True)
+def _requester_context():
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        yield
+
 
 # ---------------------------------------------------------------------------
 # Fixture
@@ -31,6 +43,7 @@ def store(tmp_path):
         author="alice@example.com",
         url="https://mail.google.com/mail/u/0/#inbox/abc123",
         timestamp="2026-01-15T10:00:00Z",
+        metadata={"_openjarvis_namespace": "rest:local"},
     )
 
     # Item 2 — slack message from bob
@@ -42,6 +55,7 @@ def store(tmp_path):
         author="bob@example.com",
         url="slack://thread/def456",
         timestamp="2026-01-20T14:30:00Z",
+        metadata={"_openjarvis_namespace": "rest:local"},
     )
 
     # Item 3 — obsidian document from sarah
@@ -53,6 +67,7 @@ def store(tmp_path):
         author="sarah@example.com",
         url="obsidian://vault/llm-notes",
         timestamp="2026-02-01T09:00:00Z",
+        metadata={"_openjarvis_namespace": "rest:local"},
     )
 
     yield s
@@ -65,6 +80,16 @@ def store(tmp_path):
 
 
 class TestKnowledgeSearchTool:
+    def test_missing_requester_identity_fails_closed(self, store):
+        from openjarvis.tools.request_context import request_context
+
+        with request_context(requester_id=""):
+            result = KnowledgeSearchTool(store=store).execute(
+                query="Kubernetes",
+            )
+        assert result.success is False
+        assert "requester identity" in result.content.lower()
+
     def test_basic_search(self, store):
         """Search finds the matching document from the 3-item store."""
         tool = KnowledgeSearchTool(store=store)
@@ -122,6 +147,7 @@ class TestKnowledgeSearchTool:
                 source="upload",
                 doc_type="document",
                 title="Phoenix budget",
+                metadata={"_openjarvis_namespace": "rest:local"},
             )
 
         tool = KnowledgeSearchTool()
@@ -163,6 +189,12 @@ class TestKnowledgeSearchTool:
             result = tool.execute(query="Kubernetes", top_k=bad_top_k)
             assert result.success is True
             assert result.metadata["num_results"] >= 1
+
+    def test_top_k_is_capped(self, store):
+        tool = KnowledgeSearchTool(store=store)
+        result = tool.execute(query="Kubernetes", top_k=10**9)
+        assert result.success is True
+        assert result.metadata["num_results"] <= 50
 
     @pytest.mark.parametrize(
         ("name", "value"),
@@ -232,7 +264,10 @@ def test_tool_uses_two_stage_retriever(tmp_path: Path) -> None:
 
     store = KnowledgeStore(db_path=str(tmp_path / "ts_test.db"))
     store.store(
-        content="Deep learning research paper", source="gdrive", doc_type="document"
+        content="Deep learning research paper",
+        source="gdrive",
+        doc_type="document",
+        metadata={"_openjarvis_namespace": "rest:local"},
     )
     retriever = TwoStageRetriever(store=store)
     tool = KnowledgeSearchTool(store=store, retriever=retriever)

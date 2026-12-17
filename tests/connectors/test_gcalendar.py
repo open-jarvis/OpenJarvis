@@ -191,3 +191,71 @@ def test_registry() -> None:
     assert ConnectorRegistry.contains("gcalendar")
     cls = ConnectorRegistry.get("gcalendar")
     assert cls.connector_id == "gcalendar"
+
+
+def test_accept_event_uses_refresh_wrapper(connector, tmp_path: Path) -> None:
+    creds_path = Path(connector._credentials_path)
+    creds_path.write_text(
+        json.dumps({"access_token": "stale", "refresh_token": "refresh"}),
+        encoding="utf-8",
+    )
+    with (
+        patch(
+            "openjarvis.connectors.gcalendar.call_with_refresh",
+            side_effect=lambda operation, _path, *args, **kwargs: operation("fresh"),
+        ) as refresh,
+        patch(
+            "openjarvis.connectors.gcalendar._gcal_api_user_email",
+            return_value="me@example.com",
+        ),
+        patch(
+            "openjarvis.connectors.gcalendar._gcal_api_event_get",
+            return_value={
+                "attendees": [
+                    {"email": "me@example.com", "responseStatus": "needsAction"}
+                ]
+            },
+        ),
+        patch(
+            "openjarvis.connectors.gcalendar._gcal_api_event_patch",
+            return_value={"ok": True},
+        ) as patch_event,
+    ):
+        connector.accept_event("evt1")
+
+    refresh.assert_called_once()
+    payload = patch_event.call_args.args[3]
+    assert payload["attendees"][0]["responseStatus"] == "accepted"
+
+
+def test_decline_event_uses_refresh_wrapper(connector, tmp_path: Path) -> None:
+    creds_path = Path(connector._credentials_path)
+    creds_path.write_text(
+        json.dumps({"access_token": "stale", "refresh_token": "refresh"}),
+        encoding="utf-8",
+    )
+    with (
+        patch(
+            "openjarvis.connectors.gcalendar.call_with_refresh",
+            side_effect=lambda operation, _path, *args, **kwargs: operation("fresh"),
+        ) as refresh,
+        patch(
+            "openjarvis.connectors.gcalendar._gcal_api_user_email",
+            return_value="me@example.com",
+        ),
+        patch(
+            "openjarvis.connectors.gcalendar._gcal_api_event_get",
+            return_value={
+                "attendees": [{"email": "me@example.com", "responseStatus": "accepted"}]
+            },
+        ),
+        patch(
+            "openjarvis.connectors.gcalendar._gcal_api_event_patch",
+            return_value={"ok": True},
+        ) as patch_event,
+    ):
+        connector.decline_event("evt1")
+
+    refresh.assert_called_once()
+    payload = patch_event.call_args.args[3]
+    assert payload["attendees"][0]["responseStatus"] == "declined"

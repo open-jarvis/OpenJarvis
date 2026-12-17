@@ -96,6 +96,7 @@ def _build_serve_tools(
 ) -> list:
     """Instantiate configured tools for ``jarvis serve`` and wire dependencies."""
     import openjarvis.tools  # noqa: F401  # trigger registration
+    import openjarvis.tools.retrieval  # noqa: F401  # preserve direct retrieval registration
     from openjarvis.core.registry import ToolRegistry
     from openjarvis.tools._paths import file_tool_kwargs
     from openjarvis.tools._stubs import BaseTool
@@ -132,9 +133,7 @@ def _build_serve_tools(
                     if tool.spec.name in allowed or is_homeassistant_tool(tool)
                 ]
             except Exception:
-                mcp_tools = [
-                    tool for tool in mcp_tools if tool.spec.name in allowed
-                ]
+                mcp_tools = [tool for tool in mcp_tools if tool.spec.name in allowed]
     if mcp_tools:
         existing = {t.spec.name for t in tools}
         for t in mcp_tools:
@@ -144,9 +143,8 @@ def _build_serve_tools(
 
     if approval_executor is not None:
         for tool in tools:
-            if (
-                tool.spec.name == "execute_pending_actions"
-                and hasattr(tool, "_executor_fn")
+            if tool.spec.name == "execute_pending_actions" and hasattr(
+                tool, "_executor_fn"
             ):
                 tool._executor_fn = approval_executor
 
@@ -766,21 +764,36 @@ def serve(
     # --- Channel Gateway: API key, sessions, ChannelBridge ---
     import os as _os
 
-    api_key = _os.environ.get("OPENJARVIS_API_KEY", "")
-    if not api_key:
-        try:
-            import tomllib
+    from openjarvis.core.credentials import resolve_server_api_key
 
-            _cfg_path = str(get_config_dir() / "config.toml")
-            with open(_cfg_path, "rb") as _f:
-                _raw = tomllib.load(_f)
-            api_key = _raw.get("server", {}).get("auth", {}).get("api_key", "")
-        except (FileNotFoundError, ImportError):
-            pass
+    api_key = resolve_server_api_key("", config=config)
 
     from openjarvis.server.auth_middleware import check_bind_safety
 
     check_bind_safety(bind_host, api_key=api_key)
+    tls_certfile = _os.environ.get("OPENJARVIS_TLS_CERTFILE", "").strip()
+    tls_keyfile = _os.environ.get("OPENJARVIS_TLS_KEYFILE", "").strip()
+    tls_reverse_proxy = _os.environ.get(
+        "OPENJARVIS_TLS_REVERSE_PROXY",
+        "",
+    ).strip().lower() in ("1", "true", "yes")
+
+    try:
+        _is_loop = __import__("ipaddress").ip_address(bind_host).is_loopback
+    except ValueError:
+        _is_loop = bind_host in ("localhost", "")
+    if not _is_loop:
+        if bool(tls_certfile) != bool(tls_keyfile):
+            raise SystemExit(
+                "OPENJARVIS_TLS_CERTFILE and OPENJARVIS_TLS_KEYFILE "
+                "must be configured together"
+            )
+        if not tls_reverse_proxy and not (tls_certfile and tls_keyfile):
+            raise SystemExit(
+                "Non-loopback HTTP requires HTTPS: configure "
+                "OPENJARVIS_TLS_CERTFILE/OPENJARVIS_TLS_KEYFILE or "
+                "OPENJARVIS_TLS_REVERSE_PROXY=true"
+            )
 
     # Log credential status at startup
     from openjarvis.core.credentials import TOOL_CREDENTIALS, get_credential_status
@@ -815,8 +828,7 @@ def serve(
         ),
         "homeassistant_whatsapp_channel": (
             config.channel.default_channel
-            if config.channel.default_channel
-            in ("whatsapp", "whatsapp_baileys")
+            if config.channel.default_channel in ("whatsapp", "whatsapp_baileys")
             else ""
         ),
         "homeassistant_telegram_recipient": (
@@ -860,22 +872,42 @@ def serve(
 
             allowed_senders: dict[str, str] = {}
             require_authorized_senders: dict[str, bool] = {}
+            allowed_chat_ids: dict[str, str] = {}
+            allowed_user_ids: dict[str, str] = {}
             if config.channel.default_channel == "telegram":
-                telegram_allowed_chat_ids = (
-                    getattr(config.channel.telegram, "allowed_chat_ids", "")
-                    or _os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
-                )
-                telegram_allowed_user_ids = (
-                    getattr(config.channel.telegram, "allowed_user_ids", "")
-                    or _os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
-                )
-                allowed_senders["telegram"] = (
-                    telegram_allowed_user_ids
+                telegram_allowed_chat_ids = getattr(
+                    config.channel.telegram, "allowed_chat_ids", ""
+                ) or _os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+                telegram_allowed_user_ids = getattr(
+                    config.channel.telegram, "allowed_user_ids", ""
+                ) or _os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
+                telegram_allowed_senders = (
+                    getattr(config.channel.telegram, "allowed_senders", "")
+                    or _os.environ.get("TELEGRAM_ALLOWED_SENDERS", "")
+                    or telegram_allowed_user_ids
                     or telegram_allowed_chat_ids
                 )
+                allowed_senders["telegram"] = telegram_allowed_senders
+                allowed_chat_ids["telegram"] = telegram_allowed_chat_ids
+                allowed_user_ids["telegram"] = telegram_allowed_user_ids
                 require_authorized_senders["telegram"] = bool(
-                    telegram_allowed_chat_ids
-                    or telegram_allowed_user_ids
+                    telegram_allowed_chat_ids or telegram_allowed_user_ids
+                )
+            elif config.channel.default_channel == "slack":
+                slack_allowed_user_ids = (
+                    getattr(config.channel.slack, "allowed_user_ids", "")
+                    or getattr(config.channel.slack, "allowed_senders", "")
+                    or _os.environ.get("SLACK_ALLOWED_USER_IDS", "")
+                    or _os.environ.get("SLACK_ALLOWED_SENDERS", "")
+                )
+                slack_allowed_channel_ids = getattr(
+                    config.channel.slack, "allowed_channel_ids", ""
+                ) or _os.environ.get("SLACK_ALLOWED_CHANNEL_IDS", "")
+                allowed_senders["slack"] = slack_allowed_user_ids
+                allowed_chat_ids["slack"] = slack_allowed_channel_ids
+                allowed_user_ids["slack"] = slack_allowed_user_ids
+                require_authorized_senders["slack"] = bool(
+                    slack_allowed_user_ids or slack_allowed_channel_ids
                 )
             elif config.channel.default_channel == "whatsapp":
                 allowed_senders["whatsapp"] = getattr(
@@ -886,7 +918,7 @@ def serve(
                 require_authorized_senders["whatsapp"] = getattr(
                     config.channel.whatsapp,
                     "require_authorized_senders",
-                    False,
+                    True,
                 )
             elif config.channel.default_channel == "whatsapp_baileys":
                 allowed_senders["whatsapp_baileys"] = getattr(
@@ -897,7 +929,7 @@ def serve(
                 require_authorized_senders["whatsapp_baileys"] = getattr(
                     config.channel.whatsapp_baileys,
                     "require_authorized_senders",
-                    False,
+                    True,
                 )
 
             channel_bridge = ChannelBridge(
@@ -908,20 +940,8 @@ def serve(
                 agent_manager=agent_manager,
                 allowed_senders=allowed_senders,
                 require_authorized_senders=require_authorized_senders,
-                allowed_chat_ids={
-                    "telegram": (
-                        telegram_allowed_chat_ids
-                        if "telegram_allowed_chat_ids" in locals()
-                        else ""
-                    )
-                },
-                allowed_user_ids={
-                    "telegram": (
-                        telegram_allowed_user_ids
-                        if "telegram_allowed_user_ids" in locals()
-                        else ""
-                    )
-                },
+                allowed_chat_ids=allowed_chat_ids,
+                allowed_user_ids=allowed_user_ids,
                 approval_store=approval_store if "approval_store" in locals() else None,
                 approval_executor=(
                     _approval_executor if "_approval_executor" in locals() else None
@@ -975,7 +995,9 @@ def serve(
         f"  Engine: [cyan]{engine_name}[/cyan]\n"
         f"  Model:  [cyan]{model_name}[/cyan]\n"
         f"  Agent:  [cyan]{agent_key or 'none'}[/cyan]\n"
-        f"  URL:    [cyan]http://{bind_host}:{bind_port}[/cyan]"
+        f"  URL:    [cyan]"
+        f"{'https' if tls_certfile or tls_reverse_proxy else 'http'}"
+        f"://{bind_host}:{bind_port}[/cyan]"
     )
 
     # Warn about wildcard CORS on non-loopback
@@ -995,4 +1017,11 @@ def serve(
 
     from openjarvis.server.daemon import run_server
 
-    run_server(app, host=bind_host, port=bind_port, log_level="info")
+    run_server(
+        app,
+        host=bind_host,
+        port=bind_port,
+        log_level="info",
+        ssl_certfile=tls_certfile or None,
+        ssl_keyfile=tls_keyfile or None,
+    )

@@ -441,30 +441,78 @@ class ToolExecutor:
         t0 = time.perf_counter()
         tool_context = contextvars.copy_context()
         from openjarvis.tools.request_context import (
+            LOCAL_REQUESTER_ID,
             get_chat_id,
             get_correlation_id,
+            get_owner_id,
             get_requester_id,
             set_chat_id,
             set_correlation_id,
+            set_owner_id,
             set_requester_id,
         )
+
+        outer_requester_id = str(
+            getattr(tool_call, "_outer_requester_id", "") or ""
+        ).strip()
+        if not outer_requester_id:
+            outer_requester_id = str(get_requester_id() or "").strip()
+        explicit_requester_id = str(
+            getattr(tool_call, "requester_id", "") or ""
+        ).strip()
+        if (
+            explicit_requester_id
+            and outer_requester_id
+            and outer_requester_id != explicit_requester_id
+            and outer_requester_id != LOCAL_REQUESTER_ID
+        ):
+            return ToolResult(
+                tool_name=tool_call.name,
+                content=(
+                    "ToolCall requester identity conflicts with the active "
+                    "request context."
+                ),
+                success=False,
+            )
         effective_requester_id = (
-            get_requester_id()
-            or getattr(tool_call, "requester_id", "")
+            explicit_requester_id or outer_requester_id or LOCAL_REQUESTER_ID
         )
         effective_chat_id = (
-            get_chat_id()
-            or getattr(tool_call, "chat_id", "")
+            str(getattr(tool_call, "chat_id", "") or "").strip()
+            or str(get_chat_id() or "").strip()
         )
         effective_correlation_id = (
-            get_correlation_id()
-            or getattr(tool_call, "correlation_id", "")
+            str(getattr(tool_call, "correlation_id", "") or "").strip()
+            or str(get_correlation_id() or "").strip()
+        )
+        explicit_owner_id = str(getattr(tool_call, "owner_id", "") or "").strip()
+        outer_owner_id = str(get_owner_id() or "").strip()
+        if (
+            explicit_owner_id
+            and outer_owner_id
+            and explicit_owner_id != outer_owner_id
+            and outer_owner_id != LOCAL_REQUESTER_ID
+        ):
+            return ToolResult(
+                tool_name=tool_call.name,
+                content=(
+                    "ToolCall owner identity conflicts with the active request context."
+                ),
+                success=False,
+            )
+        effective_owner_id = (
+            explicit_owner_id
+            or outer_owner_id
+            or (
+                effective_requester_id
+                if effective_requester_id != LOCAL_REQUESTER_ID
+                else LOCAL_REQUESTER_ID
+            )
         )
         tool_call.requester_id = str(effective_requester_id or "").strip()
         tool_call.chat_id = str(effective_chat_id or "").strip()
-        tool_call.correlation_id = str(
-            effective_correlation_id or ""
-        ).strip()
+        tool_call.correlation_id = str(effective_correlation_id or "").strip()
+        tool_call.owner_id = str(effective_owner_id or "").strip()
         tool_context.run(
             set_requester_id,
             effective_requester_id,
@@ -476,6 +524,10 @@ class ToolExecutor:
         tool_context.run(
             set_correlation_id,
             effective_correlation_id,
+        )
+        tool_context.run(
+            set_owner_id,
+            effective_owner_id,
         )
         future = _TOOL_RUNNER.submit(
             tool_context.run,

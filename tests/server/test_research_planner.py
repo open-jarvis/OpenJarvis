@@ -6,6 +6,7 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 from openjarvis.agents.research_loop import DEFAULT_PLANNER_MODEL
 from openjarvis.core.config import JarvisConfig
@@ -243,13 +244,85 @@ def test_research_route_passes_live_engine_and_selected_model(
     )
 
     assert response.media_type == "text/event-stream"
+    correlation_id = captured.pop("correlation_id")
+    assert isinstance(correlation_id, str)
+    assert correlation_id
     assert captured == {
         "query": "find notes",
         "active_engine": active_engine,
         "active_engine_key": "lmstudio",
         "active_model": "server-model",
         "request_model": "selected-model",
+        "namespace": "rest:local",
+        "chat_id": "rest:rest:local",
     }
+
+
+def test_research_route_rejects_household_shared_principal() -> None:
+    request = SimpleNamespace(
+        state=SimpleNamespace(requester_id="household:shared"),
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                engine=None,
+                engine_name="",
+                model="",
+                api_key="",
+            )
+        ),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(
+            research_router.research(
+                research_router.ResearchRequest(query="find notes"),
+                request,  # type: ignore[arg-type]
+            )
+        )
+
+    assert exc.value.status_code == 403
+    assert "Shared or synthetic" in exc.value.detail
+
+
+def test_research_route_allows_explicit_household_shared_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_stream(query: str, **kwargs: object):
+        captured["query"] = query
+        captured.update(kwargs)
+
+        async def gen():
+            yield 'data: {"type":"done","usage":{}}\n\n'
+
+        return gen()
+
+    monkeypatch.setattr(research_router, "_stream_research", fake_stream)
+    request = SimpleNamespace(
+        state=SimpleNamespace(
+            requester_id="household:shared",
+            shared_namespace="household:shared",
+            owner_id="alice",
+        ),
+        app=SimpleNamespace(
+            state=SimpleNamespace(
+                engine=None,
+                engine_name="",
+                model="",
+                api_key="",
+            )
+        ),
+    )
+
+    response = asyncio.run(
+        research_router.research(
+            research_router.ResearchRequest(query="shared notes"),
+            request,  # type: ignore[arg-type]
+        )
+    )
+
+    assert response.media_type == "text/event-stream"
+    assert captured["namespace"] == "household:shared"
 
 
 def test_build_planner_engine_rejects_fallback_engine(

@@ -77,6 +77,34 @@ class _FakeHaTool(BaseTool):
                     else "failed"
                 ),
             )
+        if self._name == "hassUnlockDoor":
+            return ToolResult(
+                tool_name=self._name,
+                success=self._success,
+                content='{"entity_id":"lock.front_door","state":"unlocked"}',
+            )
+        nested = params.get("arguments", {})
+        if isinstance(nested, dict):
+            nested = nested.get("arguments", nested)
+        entity_id = nested.get("entity_id", "") if isinstance(nested, dict) else ""
+        state = (
+            "on"
+            if str(nested.get("service", "")).strip().lower() == "turn_on"
+            else "off"
+            if str(nested.get("service", "")).strip().lower() == "turn_off"
+            else ""
+        )
+        if entity_id:
+            content = json.dumps(
+                {"entity_id": entity_id, "state": state}
+                if state
+                else {"entity_id": entity_id}
+            )
+            return ToolResult(
+                tool_name=self._name,
+                success=self._success,
+                content=content,
+            )
         return ToolResult(
             tool_name=self._name,
             success=self._success,
@@ -180,7 +208,7 @@ def test_sensitive_action_is_queued_and_not_allowed(tmp_path: Path) -> None:
     assert isinstance(result, ToolResult)
     assert result.success is False
     assert "ממתינה לאישור" in result.content
-    pending = store.list_pending()
+    pending = store.list_pending(requester_id=TEST_REQUESTER_ID)
     assert len(pending) == 1
     assert pending[0].tier == TIER_HIGH
     assert pending[0].payload["tool_name"] == "hassCreateAutomation"
@@ -197,7 +225,32 @@ def test_read_and_normal_actions_are_allowed(tmp_path: Path) -> None:
     policy.set_requester(TEST_REQUESTER_ID)
     assert policy("hassGetState", {"entity_id": "light.kitchen"}) is True
     assert policy("hassTurnOn", {"entity_id": "light.kitchen"}) is True
-    assert store.list_pending() == []
+    assert store.list_pending(requester_id=TEST_REQUESTER_ID) == []
+    store.close()
+
+
+@pytest.mark.parametrize(
+    "requester_id",
+    ["rest:key:shared", "household:shared", "synthetic:worker"],
+)
+def test_shared_principals_cannot_read_or_write_ha(
+    tmp_path: Path,
+    requester_id: str,
+) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    policy = SmartHomeToolPolicy(
+        {"hassGetState", "hassTurnOn"},
+        approval_store=store,
+        allowed_entity_ids={"light.kitchen"},
+    )
+    policy.set_requester(requester_id)
+    read_result = policy("hassGetState", {"entity_id": "light.kitchen"})
+    write_result = policy("hassTurnOn", {"entity_id": "light.kitchen"})
+    assert isinstance(read_result, ToolResult)
+    assert read_result.success is False
+    assert isinstance(write_result, ToolResult)
+    assert write_result.success is False
+    assert store.list_pending(requester_id=TEST_REQUESTER_ID) == []
     store.close()
 
 
@@ -222,7 +275,11 @@ def test_execute_reversible_action_requires_verified_state(
         permission_key="homeassistant:ha_call_write_tool",
         tier=TIER_HIGH,
     )
-    store.update_status(action.id, STATUS_APPROVED)
+    store.update_status(
+        action.id,
+        STATUS_APPROVED,
+        requester_id=action.requester_id,
+    )
 
     success, message = execute_homeassistant_action(
         action,
@@ -233,6 +290,134 @@ def test_execute_reversible_action_requires_verified_state(
     )
     assert success is False
     assert "לא אומת" in message
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("write_content", "failure_fragment"),
+    [
+        ('{"state":"on"}', "ישות"),
+        ('{"entity_id":"light.khnyvn_garage_light"}', "מצב"),
+        (
+            '{"entity_id":"light.khnyvn_garage_light",'
+            '"data":{"entity_id":"light.other","state":"on"}}',
+            "ישות",
+        ),
+        (
+            '{"entity_id":"light.khnyvn_garage_light","state":"off"}',
+            "מצב",
+        ),
+    ],
+)
+def test_execute_reversible_action_rejects_missing_or_wrong_exact_state(
+    tmp_path: Path,
+    write_content: str,
+    failure_fragment: str,
+) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_ha_call_write_tool",
+        description="Turn on living room light",
+        payload={
+            "tool_name": "ha_call_write_tool",
+            "tool_arguments": {
+                "name": "ha_call_service",
+                "arguments": {
+                    "domain": "light",
+                    "service": "turn_on",
+                    "entity_id": "light.khnyvn_garage_light",
+                },
+            },
+        },
+        permission_key="homeassistant:ha_call_write_tool",
+        tier=TIER_HIGH,
+    )
+    store.update_status(
+        action.id,
+        STATUS_APPROVED,
+        requester_id=action.requester_id,
+    )
+
+    class _ExactPayloadWriteTool(BaseTool):
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name="ha_call_write_tool",
+                description="Exact payload write",
+                parameters={"type": "object", "properties": {}},
+            )
+
+        def execute(self, **params):
+            return ToolResult(
+                tool_name="ha_call_write_tool",
+                content=write_content,
+                success=True,
+            )
+
+    success, message = execute_homeassistant_action(
+        action,
+        [
+            _ExactPayloadWriteTool(),
+            _FakeHaTool("ha_call_read_tool", success=True),
+        ],
+    )
+    assert success is False
+    assert failure_fragment in message
+    store.close()
+
+
+def test_execute_reversible_action_rejects_mismatched_write_entity(
+    tmp_path: Path,
+) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="homeassistant_ha_call_write_tool",
+        description="Turn on living room light",
+        payload={
+            "tool_name": "ha_call_write_tool",
+            "tool_arguments": {
+                "name": "ha_call_service",
+                "arguments": {
+                    "domain": "light",
+                    "service": "turn_on",
+                    "entity_id": "light.khnyvn_garage_light",
+                },
+            },
+        },
+        permission_key="homeassistant:ha_call_write_tool",
+        tier=TIER_HIGH,
+    )
+    store.update_status(
+        action.id,
+        STATUS_APPROVED,
+        requester_id=action.requester_id,
+    )
+
+    class _MismatchedWriteTool(BaseTool):
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name="ha_call_write_tool",
+                description="Mismatched write",
+                parameters={"type": "object", "properties": {}},
+            )
+
+        def execute(self, **params):
+            return ToolResult(
+                tool_name="ha_call_write_tool",
+                content='{"entity_id":"light.other","state":"on"}',
+                success=True,
+            )
+
+    success, message = execute_homeassistant_action(
+        action,
+        [
+            _MismatchedWriteTool(),
+            _FakeHaTool("ha_call_read_tool", success=True),
+        ],
+    )
+    assert success is False
+    assert "ישות" in message
     store.close()
 
 
@@ -249,7 +434,11 @@ def test_execute_approved_homeassistant_action(tmp_path: Path) -> None:
         tier=TIER_HIGH,
         requester_id="972501234567",
     )
-    store.update_status(action.id, STATUS_APPROVED)
+    store.update_status(
+        action.id,
+        STATUS_APPROVED,
+        requester_id=action.requester_id,
+    )
 
     success, message = execute_homeassistant_action(
         action,
@@ -259,7 +448,7 @@ def test_execute_approved_homeassistant_action(tmp_path: Path) -> None:
         ],
     )
     assert success is True
-    assert message == "ok"
+    assert '"entity_id":"lock.front_door"' in message
     store.close()
 
 
@@ -328,9 +517,7 @@ def test_approval_parser_requires_matching_requester(tmp_path: Path) -> None:
         store,
         requester_id="111",
     )
-    assert right == [
-        {"id": action.id, "approved": True, "remembered": False}
-    ]
+    assert right == [{"id": action.id, "approved": True, "remembered": False}]
     store.close()
 
 
@@ -380,6 +567,7 @@ def test_record_decision_rejects_expired_action(tmp_path: Path) -> None:
         action_id=action.id,
         approved=True,
         remember=True,
+        human_approval=True,
     )
     assert result.success is False
     assert store.get_action(action.id).status == STATUS_EXPIRED
@@ -402,6 +590,7 @@ def test_record_decision_does_not_remember_high_tier(tmp_path: Path) -> None:
         action_id=action.id,
         approved=True,
         remember=True,
+        human_approval=True,
     )
     assert result.success is True
     assert store.get_permission(action.permission_key) is None
@@ -423,9 +612,7 @@ def test_bulk_parser_does_not_remember_high_tier(tmp_path: Path) -> None:
         store,
         requester_id=TEST_REQUESTER_ID,
     )
-    assert processed == [
-        {"id": action.id, "approved": True, "remembered": False}
-    ]
+    assert processed == [{"id": action.id, "approved": True, "remembered": False}]
     assert store.get_permission(action.permission_key) is None
     store.close()
 
@@ -471,7 +658,7 @@ def test_sensitive_nested_ha_target_is_in_description(tmp_path: Path) -> None:
     )
     assert isinstance(result, ToolResult)
     assert result.success is False
-    pending = store.list_pending()
+    pending = store.list_pending(requester_id=TEST_REQUESTER_ID)
     assert len(pending) == 1
     assert "ha_call_service" in pending[0].description
     assert "domain=lock" in pending[0].description
@@ -511,7 +698,7 @@ def test_nested_ha_fingerprints_do_not_collide(tmp_path: Path) -> None:
     )
     assert isinstance(lock_action, ToolResult)
     assert isinstance(alarm_action, ToolResult)
-    pending = store.list_pending()
+    pending = store.list_pending(requester_id=TEST_REQUESTER_ID)
     assert len(pending) == 2
     assert len({item.permission_key for item in pending}) == 2
     store.close()
@@ -532,9 +719,7 @@ def test_approval_parser_supports_hebrew_and_denial(tmp_path: Path) -> None:
         store,
         requester_id=TEST_REQUESTER_ID,
     )
-    assert processed == [
-        {"id": action.id, "approved": False, "remembered": False}
-    ]
+    assert processed == [{"id": action.id, "approved": False, "remembered": False}]
     assert store.get_action(action.id).status == "denied"
     store.close()
 
@@ -736,9 +921,12 @@ def test_homeassistant_webhook_delivers_signed_event_to_telegram() -> None:
 
 
 def test_whatsapp_cloud_webhook_sends_processed_reply() -> None:
+    from openjarvis.server.session_store import SessionStore
+
     app = FastAPI()
     bridge = MagicMock()
     bridge.handle_incoming.return_value = "האור נדלק."
+    bridge._session_store = SessionStore(db_path=":memory:")
     router = create_webhook_router(
         bridge=bridge,
         whatsapp_verify_token="verify",
@@ -759,6 +947,7 @@ def test_whatsapp_cloud_webhook_sends_processed_reply() -> None:
                                     "from": "972501234567",
                                     "text": {"body": "תדליק את האור"},
                                     "type": "text",
+                                    "id": "wamid.smart-home-test",
                                 }
                             ]
                         }
@@ -768,11 +957,14 @@ def test_whatsapp_cloud_webhook_sends_processed_reply() -> None:
         ]
     }
     body = json.dumps(payload).encode()
-    signature = "sha256=" + hmac.new(
-        b"app-secret",
-        body,
-        hashlib.sha256,
-    ).hexdigest()
+    signature = (
+        "sha256="
+        + hmac.new(
+            b"app-secret",
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+    )
 
     response = client.post(
         "/webhooks/whatsapp",

@@ -191,15 +191,95 @@ pub fn check_ssrf(url_str: &str) -> Option<String> {
     });
 
     let addr_str = format!("{canonical_host}:{port}");
-    if let Ok(addrs) = addr_str.to_socket_addrs() {
-        for addr in addrs {
-            if is_private_ip(&addr.ip()) {
-                return Some(format!("URL resolves to private IP: {}", addr.ip()));
+    match addr_str.to_socket_addrs() {
+        Ok(addrs) => {
+            let mut resolved = false;
+            for addr in addrs {
+                resolved = true;
+                if is_private_ip(&addr.ip()) {
+                    return Some(format!("URL resolves to private IP: {}", addr.ip()));
+                }
             }
+            if !resolved {
+                return Some(format!(
+                    "Could not resolve host (blocked, fail-closed): {canonical_host}"
+                ));
+            }
+        }
+        Err(_) => {
+            return Some(format!(
+                "Could not resolve host (blocked, fail-closed): {canonical_host}"
+            ));
         }
     }
 
     None
+}
+
+/// Resolve one public socket address once and return it for a pinned transport.
+///
+/// This performs the DNS resolution and private-address validation in one
+/// pass. Callers should use the returned IP for the TCP connection instead of
+/// allowing their HTTP client to perform a second DNS lookup.
+pub fn resolve_public_address(url_str: &str) -> Result<(String, u16, IpAddr), String> {
+    let parsed = match url::Url::parse(url_str) {
+        Ok(u) => u,
+        Err(_) => return Err("Invalid URL".into()),
+    };
+    let host = match parsed.host() {
+        Some(h) => h,
+        None => return Err("No hostname in URL".into()),
+    };
+    let port = parsed.port().unwrap_or(match parsed.scheme() {
+        "https" => 443,
+        _ => 80,
+    });
+
+    let (canonical_host, literal_ip): (String, Option<IpAddr>) = match &host {
+        url::Host::Ipv4(v4) => (v4.to_string(), Some(IpAddr::V4(*v4))),
+        url::Host::Ipv6(v6) => {
+            let normalized = embedded_ipv4(v6).map(IpAddr::V4).unwrap_or(IpAddr::V6(*v6));
+            (
+                match normalized {
+                    IpAddr::V4(v4) => v4.to_string(),
+                    IpAddr::V6(v6) => v6.to_string(),
+                },
+                Some(normalized),
+            )
+        }
+        url::Host::Domain(d) => (d.to_string(), None),
+    };
+
+    if BLOCKED_HOSTS.contains(canonical_host.as_str()) {
+        return Err(format!(
+            "Blocked host: {canonical_host} (cloud metadata endpoint)"
+        ));
+    }
+
+    if let Some(ip) = literal_ip {
+        if is_private_ip(&ip) {
+            return Err(format!("URL resolves to private IP: {ip}"));
+        }
+        return Ok((canonical_host, port, ip));
+    }
+
+    let addr_str = format!("{canonical_host}:{port}");
+    match addr_str.to_socket_addrs() {
+        Ok(addrs) => {
+            for addr in addrs {
+                if is_private_ip(&addr.ip()) {
+                    return Err(format!("URL resolves to private IP: {}", addr.ip()));
+                }
+                return Ok((canonical_host, port, addr.ip()));
+            }
+            Err(format!(
+                "Could not resolve host (blocked, fail-closed): {canonical_host}"
+            ))
+        }
+        Err(_) => Err(format!(
+            "Could not resolve host (blocked, fail-closed): {canonical_host}"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -268,6 +348,23 @@ mod tests {
         let result = check_ssrf("http://169.254.169.254/latest/meta-data/");
         assert!(result.is_some());
         assert!(result.unwrap().contains("Blocked host"));
+    }
+
+    #[test]
+    fn test_resolve_public_address_rejects_loopback() {
+        let result = resolve_public_address("http://127.0.0.1:8000/");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("private IP"));
+    }
+
+    #[test]
+    fn test_resolve_public_address_pins_public_literal() {
+        let resolved = resolve_public_address("https://1.1.1.1/");
+        assert!(resolved.is_ok());
+        let (host, port, ip) = resolved.unwrap();
+        assert_eq!(host, "1.1.1.1");
+        assert_eq!(port, 443);
+        assert_eq!(ip, IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)));
     }
 
     #[test]

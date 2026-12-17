@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import subprocess
 import threading
 from io import StringIO
 from unittest.mock import MagicMock, patch
@@ -47,6 +50,8 @@ class TestInit:
         assert ch._auth_dir == ""
         assert ch._assistant_name == "Jarvis"
         assert ch._assistant_has_own_number is False
+        assert ch._require_authorized_senders is True
+        assert ch.is_sender_allowed("456@s.whatsapp.net") is False
         assert ch._status == ChannelStatus.DISCONNECTED
         assert ch._process is None
         assert ch._handlers == []
@@ -73,6 +78,88 @@ class TestEnsureBridge:
         with patch("shutil.which", return_value=None):
             with pytest.raises(RuntimeError, match="Node.js is required"):
                 ch._ensure_bridge()
+
+    def test_uses_locked_ci_install(self, tmp_path):
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = tmp_path
+        bridge_dir = tmp_path / "dist"
+        bridge_dir.mkdir()
+        (bridge_dir / "bridge.js").write_text("// bridge")
+
+        with (
+            patch("shutil.which", return_value="/usr/bin/npm"),
+            patch("subprocess.run") as mock_run,
+        ):
+            bridge_js = ch._ensure_bridge()
+
+        assert (tmp_path / "package-lock.json").exists()
+        assert bridge_js.exists()
+        command = mock_run.call_args.args[0]
+        assert command[:2] == ["npm", "ci"]
+
+    def test_stale_runtime_lock_is_replaced_by_source_content(self, tmp_path):
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "package.json").write_text('{"name":"bridge"}')
+        source_lock = source / "package-lock.json"
+        source_lock.write_text('{"lockfileVersion":3,"expected":"source"}')
+        (source / "dist").mkdir()
+        (source / "dist" / "bridge.js").write_text("// bridge")
+
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        (runtime / "node_modules").mkdir()
+        runtime_lock = runtime / "package-lock.json"
+        runtime_lock.write_text('{"lockfileVersion":3,"stale":true}')
+        os.utime(runtime_lock, (2_000_000_000, 2_000_000_000))
+        source_hash = hashlib.sha256(source_lock.read_bytes()).hexdigest()
+        (runtime / ".package-lock.sha256").write_text(source_hash + "\n")
+
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = runtime
+        with (
+            patch(
+                "openjarvis.channels.whatsapp_baileys._BRIDGE_SRC",
+                source,
+            ),
+            patch("shutil.which", return_value="/usr/bin/npm"),
+            patch("subprocess.run") as mock_run,
+        ):
+            ch._ensure_bridge()
+
+        assert runtime_lock.read_text().startswith(
+            '{"lockfileVersion":3,"expected":"source"}'
+        )
+        command = mock_run.call_args.args[0]
+        assert command[:2] == ["npm", "ci"]
+        assert "--ignore-scripts" in command
+
+    def test_changed_lockfile_reinstalls_existing_node_modules(self, tmp_path):
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / "package.json").write_text('{"name":"bridge"}')
+        (source / "package-lock.json").write_text('{"lockfileVersion":3}')
+        (source / "dist").mkdir()
+        (source / "dist" / "bridge.js").write_text("// bridge")
+
+        runtime = tmp_path / "runtime"
+        runtime.mkdir()
+        (runtime / "node_modules").mkdir()
+
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = runtime
+        with (
+            patch(
+                "openjarvis.channels.whatsapp_baileys._BRIDGE_SRC",
+                source,
+            ),
+            patch("shutil.which", return_value="/usr/bin/npm"),
+            patch("subprocess.run") as mock_run,
+        ):
+            ch._ensure_bridge()
+
+        command = mock_run.call_args.args[0]
+        assert command[:2] == ["npm", "ci"]
 
 
 # ---------------------------------------------------------------------------
@@ -119,6 +206,23 @@ class TestConnectDisconnect:
             ch.connect()
             assert ch.status() == ChannelStatus.ERROR
 
+    def test_connect_sets_error_when_npm_missing(self, tmp_path):
+        ch = WhatsAppBaileysChannel()
+        ch._runtime_dir = tmp_path
+
+        def which(executable):
+            return "/usr/bin/node" if executable == "node" else None
+
+        with (
+            patch("shutil.which", side_effect=which),
+            patch("subprocess.run", side_effect=FileNotFoundError("npm")),
+            patch("subprocess.Popen") as mock_popen,
+        ):
+            ch.connect()
+
+        mock_popen.assert_not_called()
+        assert ch.status() == ChannelStatus.ERROR
+
     def test_disconnect_terminates_process(self):
         ch = WhatsAppBaileysChannel()
         mock_proc = MagicMock()
@@ -136,6 +240,19 @@ class TestConnectDisconnect:
         ch = WhatsAppBaileysChannel()
         ch.disconnect()
         assert ch.status() == ChannelStatus.DISCONNECTED
+
+    def test_disconnect_kills_process_after_wait_timeout(self):
+        ch = WhatsAppBaileysChannel()
+        mock_proc = MagicMock()
+        mock_proc.stdin = MagicMock()
+        mock_proc.wait.side_effect = [subprocess.TimeoutExpired("node", 5), 0]
+        ch._process = mock_proc
+        ch._status = ChannelStatus.CONNECTED
+
+        ch.disconnect()
+
+        mock_proc.terminate.assert_called_once()
+        mock_proc.kill.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -159,6 +276,20 @@ class TestSend:
         assert payload["type"] == "send"
         assert payload["jid"] == "123456@s.whatsapp.net"
         assert payload["text"] == "Hello!"
+
+    @pytest.mark.parametrize(
+        "recipient",
+        ["abc123", "+١٢٣٤٥", "123abc", "@"],
+    )
+    def test_send_rejects_malformed_recipient(self, recipient):
+        ch = WhatsAppBaileysChannel()
+        mock_proc = MagicMock()
+        mock_proc.stdin = MagicMock()
+        ch._process = mock_proc
+        ch._status = ChannelStatus.CONNECTED
+
+        assert ch.send(recipient, "Hello!") is False
+        mock_proc.stdin.write.assert_not_called()
 
     def test_send_fails_when_not_connected(self):
         ch = WhatsAppBaileysChannel()
@@ -213,7 +344,10 @@ class TestListChannelsAndStatus:
 
 class TestReaderLoop:
     def test_parses_message_event(self):
-        ch = WhatsAppBaileysChannel()
+        ch = WhatsAppBaileysChannel(
+            allowed_senders="456@s.whatsapp.net",
+            require_authorized_senders=True,
+        )
         handler = MagicMock()
         ch.on_message(handler)
 
@@ -257,7 +391,11 @@ class TestReaderLoop:
 
     def test_message_event_publishes_to_bus(self):
         bus = EventBus(record_history=True)
-        ch = WhatsAppBaileysChannel(bus=bus)
+        ch = WhatsAppBaileysChannel(
+            allowed_senders="456@s.whatsapp.net",
+            require_authorized_senders=True,
+            bus=bus,
+        )
 
         ch._handle_bridge_event(
             {
@@ -296,7 +434,21 @@ class TestReaderLoop:
 
         ch._reader_loop()
 
-        assert ch.status() == ChannelStatus.CONNECTED
+        assert ch.status() == ChannelStatus.ERROR
+        assert ch._process is None
+
+    def test_reader_loop_eof_marks_bridge_error(self):
+        ch = WhatsAppBaileysChannel()
+        ch._stop_event = threading.Event()
+        mock_proc = MagicMock()
+        mock_proc.stdout = []
+        ch._process = mock_proc
+        ch._status = ChannelStatus.CONNECTED
+
+        ch._reader_loop()
+
+        assert ch.status() == ChannelStatus.ERROR
+        assert ch._process is None
 
     def test_reader_loop_skips_non_json(self):
         ch = WhatsAppBaileysChannel()
@@ -313,10 +465,14 @@ class TestReaderLoop:
 
         ch._reader_loop()
 
-        assert ch.status() == ChannelStatus.CONNECTED
+        assert ch.status() == ChannelStatus.ERROR
+        assert ch._process is None
 
     def test_handler_exception_does_not_crash(self):
-        ch = WhatsAppBaileysChannel()
+        ch = WhatsAppBaileysChannel(
+            allowed_senders="s",
+            require_authorized_senders=True,
+        )
         bad_handler = MagicMock(side_effect=ValueError("boom"))
         ch.on_message(bad_handler)
 

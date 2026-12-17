@@ -34,20 +34,35 @@ def store(tmp_path):
         source="slack",
         doc_type="message",
         author="sarah",
+        metadata={"_openjarvis_namespace": "rest:local"},
     )
     s.store(
         content="Cost analysis shows 40% increase",
         source="gdrive",
         doc_type="document",
         author="sarah",
+        metadata={"_openjarvis_namespace": "rest:local"},
     )
     s.store(
         content="Migration approved March 8",
         source="gmail",
         doc_type="email",
         author="mike",
+        metadata={"_openjarvis_namespace": "rest:local"},
     )
     return s
+
+
+@pytest.fixture(autouse=True)
+def _local_requester_context():
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        yield
 
 
 # ---------------------------------------------------------------------------

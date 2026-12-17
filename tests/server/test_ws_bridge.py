@@ -15,6 +15,7 @@ from openjarvis.core.events import EventBus, EventType
 try:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
 
     HAS_FASTAPI = True
 except ImportError:
@@ -39,6 +40,16 @@ def app(event_bus):
 
 
 class TestWSBridge:
+    def test_keyless_websocket_rejects_disallowed_origin(self, app, event_bus):
+        app.state.cors_origins = ["https://allowed.example"]
+        client = TestClient(app)
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/v1/agents/events",
+                headers={"Origin": "https://evil.example"},
+            ) as ws:
+                ws.receive_text()
+
     def test_websocket_receives_events(self, app, event_bus):
         client = TestClient(app)
         with client.websocket_connect("/v1/agents/events") as ws:

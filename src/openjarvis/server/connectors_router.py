@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import html
 import logging
+import secrets
 import threading
+import time
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -134,6 +138,29 @@ def create_connectors_router():
     # Helpers
     # ------------------------------------------------------------------
 
+    def _trusted_connector_namespace(request: Request) -> str:
+        requester_id = str(
+            getattr(getattr(request, "state", None), "requester_id", "") or ""
+        ).strip()
+        if requester_id:
+            if requester_id.startswith("rest:key:"):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Shared API-key principals cannot ingest "
+                        "personal connector knowledge"
+                    ),
+                )
+            return requester_id
+        app_state = getattr(getattr(request, "app", None), "state", None)
+        api_key = str(getattr(app_state, "api_key", "") or "").strip()
+        if api_key:
+            raise HTTPException(
+                status_code=403,
+                detail="Authenticated requester identity is required",
+            )
+        return "rest:local"
+
     def _get_or_create(connector_id: str) -> Any:
         """Return a cached connector instance, creating it if needed."""
         if connector_id not in _instances:
@@ -141,7 +168,12 @@ def create_connectors_router():
             _instances[connector_id] = cls()
         return _instances[connector_id]
 
-    def _connector_summary(connector_id: str, instance: Any) -> Dict[str, Any]:
+    def _connector_summary(
+        connector_id: str,
+        instance: Any,
+        *,
+        namespace: str = "rest:local",
+    ) -> Dict[str, Any]:
         """Build the dict returned by GET /connectors."""
         chunks = 0
         try:
@@ -152,8 +184,9 @@ def create_connectors_router():
             with KnowledgeStore() as store:
                 rows = store._conn.execute(
                     f"SELECT COUNT(*) FROM knowledge_chunks "
-                    f"WHERE source IN ({placeholders})",
-                    sources,
+                    f"WHERE source IN ({placeholders}) "
+                    "AND json_extract(metadata, '$._openjarvis_namespace') = ?",
+                    (*sources, namespace),
                 ).fetchone()
                 chunks = rows[0] if rows else 0
         except Exception:
@@ -320,7 +353,12 @@ def create_connectors_router():
         return raw
 
     @_serialized_sync
-    def _start_sync(connector_id: str, instance: Any) -> str:
+    def _start_sync(
+        connector_id: str,
+        instance: Any,
+        *,
+        namespace: str = "rest:local",
+    ) -> str:
         """Spawn a background sync; returns ``"started"`` or ``"already_syncing"``.
 
         Records baseline items in ``_sync_state`` so GET /{id}/sync polls
@@ -349,9 +387,18 @@ def create_connectors_router():
 
             with KnowledgeStore() as store:
                 with SyncEngine(
-                    pipeline=IngestionPipeline(store=store),
+                    pipeline=IngestionPipeline(
+                        store=store,
+                        namespace=namespace,
+                    ),
                 ) as engine:
-                    cp = engine.get_checkpoint(connector_id)
+                    try:
+                        cp = engine.get_checkpoint(
+                            connector_id,
+                            namespace=namespace,
+                        )
+                    except TypeError:
+                        cp = engine.get_checkpoint(connector_id)
             if cp and cp.get("items_synced") is not None:
                 baseline_items = int(cp["items_synced"])
         except Exception:  # noqa: BLE001
@@ -369,10 +416,16 @@ def create_connectors_router():
                 with KnowledgeStore() as store:
                     with SyncEngine(
                         pipeline=IngestionPipeline(
-                            store=store, embedder=default_embedder()
+                            store=store,
+                            embedder=default_embedder(),
+                            namespace=namespace,
                         ),
                     ) as engine:
-                        engine.sync(instance, cancel_event=cancel_event)
+                        engine.sync(
+                            instance,
+                            cancel_event=cancel_event,
+                            namespace=namespace,
+                        )
                 final_state = "cancelled" if cancel_event.is_set() else "complete"
                 logger.info("Sync %s for %s", final_state, connector_id)
                 _publish_sync_state(
@@ -430,14 +483,21 @@ def create_connectors_router():
     # ------------------------------------------------------------------
 
     @router.get("")
-    async def list_connectors():
+    async def list_connectors(request: Request):
         """List all registered connectors with their connection status."""
         _ensure_connectors_registered()
+        namespace = _trusted_connector_namespace(request)
         results = []
         for key in sorted(ConnectorRegistry.keys()):
             try:
                 instance = _get_or_create(key)
-                results.append(_connector_summary(key, instance))
+                results.append(
+                    _connector_summary(
+                        key,
+                        instance,
+                        namespace=namespace,
+                    )
+                )
             except Exception:
                 results.append(
                     {
@@ -450,9 +510,10 @@ def create_connectors_router():
         return {"connectors": results}
 
     @router.get("/{connector_id}")
-    async def connector_detail(connector_id: str):
+    async def connector_detail(connector_id: str, request: Request):
         """Return detail for a single connector."""
         _ensure_connectors_registered()
+        _trusted_connector_namespace(request)
         if not ConnectorRegistry.contains(connector_id):
             raise HTTPException(
                 status_code=404,
@@ -507,9 +568,14 @@ def create_connectors_router():
 
     @router.post("/{connector_id}/connect")
     @_serialized_async
-    async def connect_connector(connector_id: str, req: ConnectRequest):
+    async def connect_connector(
+        connector_id: str,
+        req: ConnectRequest,
+        request: Request,
+    ):
         """Connect a connector using the supplied credentials."""
         _ensure_connectors_registered()
+        namespace = _trusted_connector_namespace(request)
         if not ConnectorRegistry.contains(connector_id):
             raise HTTPException(
                 status_code=404,
@@ -633,7 +699,11 @@ def create_connectors_router():
         # immediately — the user shouldn't have to click "Sync Now".
         sync_status: Optional[str] = None
         if instance.is_connected():
-            sync_status = _start_sync(connector_id, instance)
+            sync_status = _start_sync(
+                connector_id,
+                instance,
+                namespace=namespace,
+            )
 
         return {
             "connector_id": connector_id,
@@ -644,9 +714,13 @@ def create_connectors_router():
 
     @router.post("/{connector_id}/disconnect")
     @_serialized_async
-    async def disconnect_connector(connector_id: str):
+    async def disconnect_connector(
+        connector_id: str,
+        request: Request,
+    ):
         """Disconnect a connector and clear its credentials."""
         _ensure_connectors_registered()
+        namespace = _trusted_connector_namespace(request)
         if not ConnectorRegistry.contains(connector_id):
             raise HTTPException(
                 status_code=404,
@@ -713,14 +787,33 @@ def create_connectors_router():
 
             with KnowledgeStore() as store:
                 with SyncEngine(
-                    pipeline=IngestionPipeline(store=store),
+                    pipeline=IngestionPipeline(
+                        store=store,
+                        namespace=namespace,
+                    ),
                 ) as engine:
-                    old_checkpoint = engine.get_checkpoint(connector_id)
-                    engine.reset_checkpoint(connector_id)
                     try:
-                        store.delete_by_sources(purge_sources)
+                        old_checkpoint = engine.get_checkpoint(
+                            connector_id,
+                            namespace=namespace,
+                        )
+                    except TypeError:
+                        old_checkpoint = engine.get_checkpoint(connector_id)
+                    engine.reset_checkpoint(
+                        connector_id,
+                        namespace=namespace,
+                    )
+                    try:
+                        store.delete_by_sources(
+                            purge_sources,
+                            namespace=namespace,
+                        )
                     except Exception:
-                        engine.restore_checkpoint(connector_id, old_checkpoint)
+                        engine.restore_checkpoint(
+                            connector_id,
+                            old_checkpoint,
+                            namespace=namespace,
+                        )
                         raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("Disconnect cleanup failed for %s", connector_id)
@@ -747,6 +840,16 @@ def create_connectors_router():
         The callback will come back to /v1/connectors/{id}/oauth/callback.
         """
         from urllib.parse import urlencode
+
+        namespace = _trusted_connector_namespace(request)
+        if namespace != "rest:local":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "OAuth connector linking requires a local or explicit "
+                    "single-principal namespace"
+                ),
+            )
 
         from openjarvis.connectors.oauth import (
             get_client_credentials,
@@ -781,9 +884,39 @@ def create_connectors_router():
             "scope": " ".join(provider.scopes),
             **provider.extra_auth_params,
         }
+        oauth_state = secrets.token_urlsafe(32)
+        states = getattr(request.app.state, "oauth_states", None)
+        if not isinstance(states, dict):
+            states = {}
+            request.app.state.oauth_states = states
+        now = time.time()
+        for existing_state, record in list(states.items()):
+            if (
+                not isinstance(record, dict)
+                or float(record.get("expires_at", 0) or 0) < now
+            ):
+                states.pop(existing_state, None)
+        states[oauth_state] = {
+            "connector_id": connector_id,
+            "namespace": namespace,
+            "expires_at": time.time() + 600,
+        }
+        params["state"] = oauth_state
         auth_url = f"{provider.auth_endpoint}?{urlencode(params)}"
 
         from fastapi.responses import RedirectResponse
+
+        if request.query_params.get(
+            "format"
+        ) == "json" or "application/json" in request.headers.get("accept", ""):
+            from fastapi.responses import JSONResponse
+
+            return JSONResponse(
+                {
+                    "authorization_url": auth_url,
+                    "state": oauth_state,
+                }
+            )
 
         return RedirectResponse(url=auth_url)
 
@@ -794,6 +927,7 @@ def create_connectors_router():
         request: Request,
         code: str = "",
         error: str = "",
+        state: str = "",
     ):
         """Handle OAuth callback from the provider."""
         from fastapi.responses import HTMLResponse
@@ -811,13 +945,28 @@ def create_connectors_router():
 
         _reject_pending_disconnect(connector_id)
 
+        states = getattr(request.app.state, "oauth_states", None)
+        record = states.pop(state, None) if isinstance(states, dict) else None
+        if (
+            not state
+            or not isinstance(record, dict)
+            or record.get("connector_id") != connector_id
+            or record.get("namespace") != "rest:local"
+            or float(record.get("expires_at", 0) or 0) < time.time()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired OAuth state",
+            )
+
         if error:
             _style = "font-family:system-ui;text-align:center;padding:60px"
+            escaped_error = html.escape(str(error))
             return HTMLResponse(
                 content=(
                     f"<html><body style='{_style}'>"
                     f"<h2 style='color:#ef4444'>Authorization Failed</h2>"
-                    f"<p>{error}</p>"
+                    f"<p>{escaped_error}</p>"
                     "<script>setTimeout(()=>window.close(),3000)</script>"
                     "</body></html>"
                 ),
@@ -840,17 +989,18 @@ def create_connectors_router():
         redirect_uri = f"{base_url}/v1/connectors/{connector_id}/oauth/callback"
 
         try:
-            tokens = _exchange_token(
-                provider, code, client_id, client_secret, redirect_uri
+            tokens = await asyncio.to_thread(
+                _exchange_token, provider, code, client_id, client_secret, redirect_uri
             )
             access_token = require_access_token(tokens)
         except Exception as exc:
             _style = "font-family:system-ui;text-align:center;padding:60px"
+            escaped_error = html.escape(str(exc))
             return HTMLResponse(
                 content=(
                     f"<html><body style='{_style}'>"
                     f"<h2 style='color:#ef4444'>Token Exchange Failed</h2>"
-                    f"<p>{exc}</p>"
+                    f"<p>{escaped_error}</p>"
                     "</body></html>"
                 ),
                 status_code=500,
@@ -884,9 +1034,13 @@ def create_connectors_router():
 
     @router.post("/{connector_id}/sync")
     @_serialized_sync
-    def trigger_sync(connector_id: str) -> Dict[str, Any]:
+    def trigger_sync(
+        connector_id: str,
+        request: Request,
+    ) -> Dict[str, Any]:
         """Trigger a sync in the background and return immediately."""
         _ensure_connectors_registered()
+        namespace = _trusted_connector_namespace(request)
         if not ConnectorRegistry.contains(connector_id):
             raise HTTPException(
                 status_code=404,
@@ -899,13 +1053,18 @@ def create_connectors_router():
                 status_code=400,
                 detail=f"Connector '{connector_id}' is not connected",
             )
-        status = _start_sync(connector_id, inst)
+        status = _start_sync(
+            connector_id,
+            inst,
+            namespace=namespace,
+        )
         return {"connector_id": connector_id, "status": status}
 
     @router.get("/{connector_id}/sync")
-    async def sync_status(connector_id: str):
+    async def sync_status(connector_id: str, request: Request):
         """Return the current sync status for a connector."""
         _ensure_connectors_registered()
+        namespace = _trusted_connector_namespace(request)
         if not ConnectorRegistry.contains(connector_id):
             raise HTTPException(
                 status_code=404,
@@ -937,17 +1096,27 @@ def create_connectors_router():
 
             with KnowledgeStore() as store:
                 with SyncEngine(
-                    pipeline=IngestionPipeline(store=store),
+                    pipeline=IngestionPipeline(
+                        store=store,
+                        namespace=namespace,
+                    ),
                 ) as engine:
-                    checkpoint = engine.get_checkpoint(connector_id)
+                    try:
+                        checkpoint = engine.get_checkpoint(
+                            connector_id,
+                            namespace=namespace,
+                        )
+                    except TypeError:
+                        checkpoint = engine.get_checkpoint(connector_id)
 
                 sources = _knowledge_sources(connector_id, instance)
                 placeholders = ", ".join("?" for _ in sources)
                 row = store._conn.execute(
                     "SELECT MIN(timestamp) FROM knowledge_chunks "
                     f"WHERE source IN ({placeholders}) AND timestamp != '' "
-                    "AND deleted_at IS NULL",
-                    sources,
+                    "AND deleted_at IS NULL "
+                    "AND json_extract(metadata, '$._openjarvis_namespace') = ?",
+                    (*sources, namespace),
                 ).fetchone()
                 if row is not None and row[0]:
                     oldest_item_date = str(row[0])

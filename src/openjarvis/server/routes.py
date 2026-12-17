@@ -39,7 +39,81 @@ router = APIRouter()
 _transit_feed = None
 
 
-def _to_messages(chat_messages) -> list[Message]:
+def _inference_http_error(exc: Exception) -> HTTPException:
+    """Map engine transport failures to honest REST error statuses."""
+    detail = str(exc or "").strip().lower()
+    if "timed out" in detail or "timeout" in detail:
+        return HTTPException(
+            status_code=504,
+            detail="Inference engine request timed out",
+        )
+    return HTTPException(
+        status_code=502,
+        detail="Inference engine unavailable",
+    )
+
+
+_AGENT_TOOL_INTENT_RE = re.compile(
+    r"\b(?:run|execute|search|browse|send|notify|write|delete|upload|download|"
+    r"open|close|turn|switch|light|lamp|climate|temperature|thermostat|lock|"
+    r"read|"
+    r"door|sensor|alarm|security|camera|email|mail|calendar|file|folder|"
+    r"weather|news|meeting|telegram|whatsapp|slack|tool|memory|remember|"
+    r"my|favorite|prefer|preferred|personal|color)\b|"
+    r"(?:פתח|סגור|הדלק|תדליק|כבה|הפעל|עצור|שלח|שליחה|התראה|חפש|חיפוש|"
+    r"נורה|אור|מזגן|דלת|חיישן|אזעקה|מצלמה|דוא.?ל|יומן|קובץ|תיקייה|"
+    r"כתוב|מחק|הורד|העלה|מזג.?אויר|חדשות|פגישה|טלגרם|וואטסאפ|סלאק|"
+    r"זכור|זיכרון|מצב|סטטוס|מי אני|מה שמי|העדפ|האישי)",
+    re.IGNORECASE,
+)
+
+_AGENT_IDENTITY_INTENT_RE = re.compile(
+    r"\b(?:who are you|what is your name|your name|identity)\b|"
+    r"(?:מי אתה|מי את|מה שמך|מה השם שלך|הזהות שלך|מי זה)",
+    re.IGNORECASE,
+)
+
+
+def _should_bypass_server_agent(
+    query: str,
+    complexity_info: Any,
+    agent: Any = None,
+    allow_bypass: bool = True,
+) -> bool:
+    """Use the direct engine for low-risk simple chat, retain agent routing."""
+    if not allow_bypass:
+        return False
+    if agent is not None:
+        try:
+            from openjarvis.agents._stubs import BaseAgent
+
+            if not isinstance(agent, BaseAgent):
+                return False
+        except Exception:
+            return False
+    if not str(query or "").strip():
+        return False
+    if complexity_info is None:
+        return False
+    if getattr(complexity_info, "tier", "") not in {"trivial", "simple"}:
+        return False
+    if len(str(query)) > 240:
+        return False
+    if _AGENT_TOOL_INTENT_RE.search(str(query)):
+        return False
+    if _AGENT_IDENTITY_INTENT_RE.search(str(query)):
+        return False
+    return True
+
+
+def _to_messages(
+    chat_messages,
+    *,
+    requester_id: str = "",
+    chat_id: str = "",
+    correlation_id: str = "",
+    owner_id: str = "",
+) -> list[Message]:
     """Convert Pydantic ChatMessage objects to core Message objects."""
     messages = []
     for m in chat_messages:
@@ -54,6 +128,10 @@ def _to_messages(chat_messages) -> list[Message]:
                         id=tool_call.get("id", ""),
                         name=tool_call.get("function", {}).get("name", ""),
                         arguments=tool_call.get("function", {}).get("arguments", "{}"),
+                        requester_id=requester_id,
+                        chat_id=chat_id,
+                        correlation_id=correlation_id,
+                        owner_id=owner_id,
                     )
                     for tool_call in (m.tool_calls or [])
                 ]
@@ -167,6 +245,48 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     engine = request.app.state.engine
     agent = getattr(request.app.state, "agent", None)
     model = request_body.model
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    if not requester_id:
+        api_key = str(
+            getattr(getattr(request.app, "state", None), "api_key", "") or ""
+        ).strip()
+        if api_key:
+            raise HTTPException(
+                status_code=403,
+                detail="Authenticated requester identity is required",
+            )
+        requester_id = "rest:local"
+    try:
+        from openjarvis.tools.request_context import (
+            is_shared_personal_principal,
+            is_synthetic_principal,
+        )
+
+        if is_shared_personal_principal(requester_id) or is_synthetic_principal(
+            requester_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Shared and synthetic principals cannot access personal chat",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+    correlation_id = str(
+        getattr(getattr(request, "state", None), "correlation_id", "") or ""
+    ).strip()
+    chat_id = str(
+        getattr(getattr(request, "state", None), "chat_id", "")
+        or f"rest:{requester_id}"
+    ).strip()
+    if not correlation_id:
+        correlation_id = uuid.uuid4().hex
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or requester_id
+    ).strip()
     use_server_agent = (
         agent is not None
         and not request_body.tools
@@ -182,10 +302,21 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
         and request_body.messages
     ):
         try:
+            from openjarvis.tools.request_context import is_shared_api_principal
             from openjarvis.tools.storage.context import ContextConfig, inject_context
 
             memory_service = getattr(request.app.state, "memory_service", None)
-            facts = memory_service.list_facts() if memory_service is not None else []
+            facts = []
+            shared_principal = is_shared_api_principal(requester_id)
+            if shared_principal:
+                memory_backend = None
+            if memory_service is not None and not shared_principal:
+                list_facts = getattr(memory_service, "list_facts", None)
+                if callable(list_facts):
+                    try:
+                        facts = list_facts(requester_id)
+                    except TypeError:
+                        facts = list_facts()
 
             # Extract query from the last user message
             query_text = ""
@@ -195,7 +326,13 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                     break
 
             if query_text:
-                messages = _to_messages(request_body.messages)
+                messages = _to_messages(
+                    request_body.messages,
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=owner_id,
+                )
                 # Direct engine paths need the server identity folded into
                 # memory here so adapters receive one leading system message.
                 # Agent paths build that same identity in BaseAgent; injecting
@@ -213,6 +350,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                     memory_backend,
                     config=ctx_cfg,
                     facts=facts,
+                    namespace=requester_id,
                 )
                 # Rebuild after identity/context merging so downstream engine
                 # adapters always receive exactly one system message.
@@ -281,6 +419,16 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 exc_info=True,
             )
 
+    request_timeout = 300.0
+
+    if use_server_agent and _should_bypass_server_agent(
+        query_text_for_complexity,
+        complexity_info,
+        agent,
+        allow_bypass=len(request_body.messages) <= 1,
+    ):
+        use_server_agent = False
+
     if request_body.stream:
         # When the client passes `tools`, stream the model's raw
         # OpenAI-compat function-calling decision directly from the engine
@@ -302,6 +450,10 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 app_config=config,
                 bus=getattr(request.app.state, "bus", None),
                 memory_service=getattr(request.app.state, "memory_service", None),
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
             )
         if use_server_agent:
             return await _handle_agent_stream(
@@ -312,6 +464,11 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 trace_store=getattr(request.app.state, "trace_store", None),
                 bus=getattr(request.app.state, "bus", None),
                 memory_service=getattr(request.app.state, "memory_service", None),
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id or requester_id,
+                request_timeout=request_timeout,
             )
         return await _handle_stream(
             engine,
@@ -322,6 +479,10 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
             app_config=config,
             bus=getattr(request.app.state, "bus", None),
             memory_service=getattr(request.app.state, "memory_service", None),
+            requester_id=requester_id,
+            chat_id=chat_id,
+            correlation_id=correlation_id,
+            owner_id=owner_id,
         )
 
     # Non-streaming: use agent if available, otherwise direct engine call.
@@ -345,26 +506,41 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     # worker thread so a slow/wedged non-streaming request can't stall the
     # event loop and every other concurrent request with it.
     if use_server_agent:
-        response = await asyncio.to_thread(
-            _handle_agent,
-            agent,
-            model,
-            request_body,
-            complexity_info,
-            trace_store=getattr(request.app.state, "trace_store", None),
-            bus=getattr(request.app.state, "bus", None),
-        )
+        try:
+            response = await asyncio.to_thread(
+                _handle_agent,
+                agent,
+                model,
+                request_body,
+                complexity_info,
+                trace_store=getattr(request.app.state, "trace_store", None),
+                bus=getattr(request.app.state, "bus", None),
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
+                request_timeout=300.0,
+            )
+        except Exception as exc:
+            raise _inference_http_error(exc) from exc
     else:
         bus = getattr(request.app.state, "bus", None)
-        response = await asyncio.to_thread(
-            _handle_direct,
-            engine,
-            model,
-            request_body,
-            bus=bus,
-            complexity_info=complexity_info,
-            app_config=config,
-        )
+        try:
+            response = await asyncio.to_thread(
+                _handle_direct,
+                engine,
+                model,
+                request_body,
+                bus=bus,
+                complexity_info=complexity_info,
+                app_config=config,
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
+            )
+        except Exception as exc:
+            raise _inference_http_error(exc) from exc
 
     # Hand the completed exchange to the background memory service.
     _remember_exchange(
@@ -373,6 +549,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
         response,
         bus=getattr(request.app.state, "bus", None),
         source="server.chat",
+        namespace=requester_id,
     )
     return response
 
@@ -393,10 +570,21 @@ def _record_completed_exchange(
     *,
     bus=None,
     source: str = "server.chat",
+    namespace: str = "legacy",
 ) -> None:
     """Publish or submit a completed exchange without blocking a reply."""
     if not user_text:
         return
+    try:
+        from openjarvis.tools.request_context import (
+            is_shared_personal_principal,
+            is_synthetic_principal,
+        )
+
+        if is_shared_personal_principal(namespace) or is_synthetic_principal(namespace):
+            return
+    except Exception:
+        pass
     try:
         if bus is not None:
             from openjarvis.memory import publish_completed_exchange
@@ -406,9 +594,19 @@ def _record_completed_exchange(
                 user_text,
                 assistant_text,
                 source=source,
+                namespace=namespace,
             )
         elif memory_service is not None:
-            memory_service.submit(user_text, assistant_text)
+            submit = getattr(memory_service, "submit", None)
+            if callable(submit):
+                try:
+                    submit(
+                        user_text,
+                        assistant_text,
+                        namespace=namespace,
+                    )
+                except TypeError:
+                    submit(user_text, assistant_text)
     except Exception:  # noqa: BLE001 — memory is best-effort, never fail a reply
         logging.getLogger("openjarvis.server").debug(
             "Memory submit failed",
@@ -423,6 +621,7 @@ def _remember_exchange(
     *,
     bus=None,
     source: str = "server.chat",
+    namespace: str = "legacy",
 ) -> None:
     """Record a completed non-streaming exchange."""
     _record_completed_exchange(
@@ -431,6 +630,7 @@ def _remember_exchange(
         _response_content(response),
         bus=bus,
         source=source,
+        namespace=namespace,
     )
 
 
@@ -568,41 +768,78 @@ def _handle_direct(
     bus=None,
     complexity_info=None,
     app_config=None,
+    requester_id: str = "",
+    chat_id: str = "",
+    correlation_id: str = "",
+    owner_id: str = "",
 ) -> ChatCompletionResponse:
     """Direct engine call without agent."""
-    messages = _to_messages(req.messages)
+    owner_id = owner_id or requester_id
+    messages = _to_messages(
+        req.messages,
+        requester_id=requester_id,
+        chat_id=chat_id,
+        correlation_id=correlation_id,
+        owner_id=owner_id,
+    )
     messages = _ensure_identity_prompt(messages, app_config)
     kwargs: dict[str, Any] = {}
     if req.tools:
         kwargs["tools"] = req.tools
-    if bus:
-        from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
-        from openjarvis.telemetry.wrapper import instrumented_generate
+    from openjarvis.tools.request_context import request_context
 
-        # `app.state.engine` may already be an InstrumentedEngine (the
-        # common case when telemetry is wired in). If we then wrap it
-        # with `instrumented_generate`, BOTH layers fire a
-        # TELEMETRY_RECORD per call:
-        #
-        #   - InstrumentedEngine.generate() publishes a FULL record
-        #     (energy_joules, GPU stats, token_counting_version, ...).
-        #   - instrumented_generate() publishes a BARE record (timing +
-        #     tokens only; no energy meter, no version stamp).
-        #
-        # The doubled count was the dominant driver of the bimodal
-        # Wh/token distribution on the public leaderboard.
-        #
-        # The fix below is NOT "unwrap and call instrumented_generate":
-        # that would have replaced "doubled records" with "every
-        # request emits only a bare record with no energy / no version",
-        # which the leaderboard's `current_methodology_only=True` filter
-        # would then drop entirely. Instead, when the engine is already
-        # an InstrumentedEngine, skip the wrapper and call `generate`
-        # directly — InstrumentedEngine publishes the full per-record
-        # event itself with energy + version intact. Only fall back to
-        # the lightweight wrapper for engines that aren't already
-        # instrumented.
-        if isinstance(engine, InstrumentedEngine):
+    with request_context(
+        requester_id=requester_id,
+        chat_id=chat_id,
+        correlation_id=correlation_id,
+        owner_id=owner_id,
+    ):
+        if bus:
+            from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+            from openjarvis.telemetry.wrapper import instrumented_generate
+
+            # `app.state.engine` may already be an InstrumentedEngine (the
+            # common case when telemetry is wired in). If we then wrap it
+            # with `instrumented_generate`, BOTH layers fire a
+            # TELEMETRY_RECORD per call:
+            #
+            #   - InstrumentedEngine.generate() publishes a FULL record
+            #     (energy_joules, GPU stats, token_counting_version, ...).
+            #   - instrumented_generate() publishes a BARE record (timing +
+            #     tokens only; no energy meter, no version stamp).
+            #
+            # The doubled count was the dominant driver of the bimodal
+            # Wh/token distribution on the public leaderboard.
+            #
+            # The fix below is NOT "unwrap and call instrumented_generate":
+            # that would have replaced "doubled records" with "every
+            # request emits only a bare record with no energy / no version",
+            # which the leaderboard's `current_methodology_only=True` filter
+            # would then drop entirely. Instead, when the engine is already
+            # an InstrumentedEngine, skip the wrapper and call `generate`
+            # directly — InstrumentedEngine publishes the full per-record
+            # event itself with energy + version intact. Only fall back to
+            # the lightweight wrapper for engines that aren't already
+            # instrumented.
+            if isinstance(engine, InstrumentedEngine):
+                result = engine.generate(
+                    messages,
+                    model=model,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
+                    **kwargs,
+                )
+            else:
+                result = instrumented_generate(
+                    engine,
+                    messages,
+                    model=model,
+                    bus=bus,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
+                    **kwargs,
+                )
+        else:
             result = engine.generate(
                 messages,
                 model=model,
@@ -610,30 +847,16 @@ def _handle_direct(
                 max_tokens=req.max_tokens,
                 **kwargs,
             )
-        else:
-            result = instrumented_generate(
-                engine,
-                messages,
-                model=model,
-                bus=bus,
-                temperature=req.temperature,
-                max_tokens=req.max_tokens,
-                **kwargs,
-            )
-    else:
-        result = engine.generate(
-            messages,
-            model=model,
-            temperature=req.temperature,
-            max_tokens=req.max_tokens,
-            **kwargs,
-        )
     content = result.get("content", "")
     usage = result.get("usage", {})
+    tool_calls = result.get("tool_calls")
+    if not str(content or "").strip() and not tool_calls:
+        from openjarvis.engine._base import EngineConnectionError
+
+        raise EngineConnectionError("Inference engine returned an empty response")
 
     choice_msg = ChoiceMessage(role="assistant", content=content)
     # Include tool calls if present
-    tool_calls = result.get("tool_calls")
     if tool_calls:
         choice_msg.tool_calls = [
             {
@@ -693,6 +916,25 @@ def _get_agent_model_lock(agent: Any) -> threading.Lock:
         return lock
 
 
+def _agent_accepts_timeout(agent: Any) -> bool:
+    """Check custom-agent run signatures before forwarding timeout kwargs."""
+    import inspect
+
+    run = getattr(agent, "run", None)
+    if not callable(run):
+        return False
+    try:
+        parameters = inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        return False
+    if "timeout" in parameters:
+        return True
+    return any(
+        parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
 def _handle_agent(
     agent,
     model: str,
@@ -701,6 +943,11 @@ def _handle_agent(
     *,
     trace_store=None,
     bus=None,
+    requester_id: str = "",
+    chat_id: str = "",
+    correlation_id: str = "",
+    owner_id: str = "",
+    request_timeout: float = 300.0,
 ) -> ChatCompletionResponse:
     """Run through agent.
 
@@ -714,14 +961,34 @@ def _handle_agent(
     from openjarvis.agents._stubs import AgentContext
 
     # Build context from prior messages
-    ctx = AgentContext()
+    ctx = AgentContext(
+        requester_id=requester_id,
+        chat_id=chat_id,
+        correlation_id=correlation_id,
+        owner_id=owner_id or requester_id,
+    )
     if len(req.messages) > 1:
-        prior = _to_messages(req.messages[:-1])
+        owner_id = owner_id or requester_id
+        prior = _to_messages(
+            req.messages[:-1],
+            requester_id=requester_id,
+            chat_id=chat_id,
+            correlation_id=correlation_id,
+            owner_id=owner_id,
+        )
         for m in prior:
             ctx.conversation.add(m)
 
     # Last message is the input
     input_text = req.messages[-1].content if req.messages else ""
+    ctx.metadata.update(
+        {
+            "requester_id": str(requester_id or "").strip(),
+            "chat_id": str(chat_id or "").strip(),
+            "correlation_id": str(correlation_id or "").strip(),
+            "owner_id": str(owner_id or requester_id or "").strip(),
+        }
+    )
 
     # Override agent model for this request if the caller specified one.
     # Locked for the full override-run-restore cycle (#759): only the
@@ -732,15 +999,37 @@ def _handle_agent(
         if model:
             agent._model = model
         try:
-            if trace_store is not None:
-                from openjarvis.traces.collector import TraceCollector
+            from openjarvis.tools.request_context import request_context
 
-                collector = TraceCollector(agent, store=trace_store, bus=bus)
-                result = collector.run(input_text, context=ctx)
-            else:
-                result = agent.run(input_text, context=ctx)
+            with request_context(
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id or requester_id,
+            ):
+                run_kwargs: dict[str, Any] = {"context": ctx}
+                if _agent_accepts_timeout(agent):
+                    run_kwargs["timeout"] = request_timeout
+                if trace_store is not None:
+                    from openjarvis.traces.collector import TraceCollector
+
+                    collector = TraceCollector(agent, store=trace_store, bus=bus)
+                    result = collector.run(
+                        input_text,
+                        **run_kwargs,
+                    )
+                else:
+                    result = agent.run(
+                        input_text,
+                        **run_kwargs,
+                    )
         finally:
             agent._model = original_model
+
+    if not str(getattr(result, "content", "") or "").strip():
+        from openjarvis.engine._base import EngineConnectionError
+
+        raise EngineConnectionError("Inference engine returned an empty response")
 
     usage = UsageInfo(
         prompt_tokens=result.metadata.get("prompt_tokens", 0),
@@ -785,6 +1074,11 @@ async def _handle_agent_stream(
     trace_store=None,
     bus=None,
     memory_service=None,
+    requester_id: str = "",
+    chat_id: str = "",
+    correlation_id: str = "",
+    owner_id: str = "",
+    request_timeout: float = 300.0,
 ):
     """Run the configured agent and return its result as an SSE response.
 
@@ -821,6 +1115,11 @@ async def _handle_agent_stream(
                 complexity_info,
                 trace_store=trace_store,
                 bus=bus,
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
+                request_timeout=request_timeout,
             )
         except Exception as exc:
             logging.getLogger("openjarvis.server").error(
@@ -828,15 +1127,16 @@ async def _handle_agent_stream(
                 exc,
                 exc_info=True,
             )
+            mapped = _inference_http_error(exc)
             error_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
                 choices=[
                     StreamChoice(
                         delta=DeltaMessage(
-                            content=f"Sorry, an error occurred: {exc}",
+                            content=f"\n\nError: {mapped.detail}",
                         ),
-                        finish_reason="stop",
+                        finish_reason="error",
                     )
                 ],
             )
@@ -882,6 +1182,7 @@ async def _handle_agent_stream(
             content,
             bus=bus,
             source="server.chat.stream",
+            namespace=requester_id,
         )
         yield "data: [DONE]\n\n"
 
@@ -901,6 +1202,10 @@ async def _handle_stream_tools(
     app_config=None,
     bus=None,
     memory_service=None,
+    requester_id: str = "legacy",
+    chat_id: str = "",
+    correlation_id: str = "",
+    owner_id: str = "",
 ):
     """Stream a raw OpenAI-compat function-calling response via SSE.
 
@@ -915,7 +1220,14 @@ async def _handle_stream_tools(
     tool_calls) — identical to the prior plain-stream behaviour, so this never
     regresses non-tool-capable engines.
     """
-    messages = _to_messages(req.messages)
+    owner_id = owner_id or requester_id
+    messages = _to_messages(
+        req.messages,
+        requester_id=requester_id,
+        chat_id=chat_id,
+        correlation_id=correlation_id,
+        owner_id=owner_id,
+    )
     messages = _ensure_identity_prompt(messages, app_config)
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     use_cloud = await asyncio.to_thread(_uses_direct_cloud_router, engine, model)
@@ -930,6 +1242,7 @@ async def _handle_stream_tools(
 
     async def generate():
         full_content = ""
+        tool_calls_seen = False
         # Send the role chunk first (OpenAI convention).
         first_chunk = ChatCompletionChunk(
             id=chunk_id,
@@ -940,32 +1253,45 @@ async def _handle_stream_tools(
 
         finish_reason = "stop"
         try:
-            async for sc in engine.stream_full(
-                messages,
-                model=model,
-                temperature=req.temperature,
-                max_tokens=req.max_tokens,
-                tools=req.tools,
+            from openjarvis.tools.request_context import request_context
+
+            with request_context(
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id or requester_id,
             ):
-                if sc.content:
-                    full_content += sc.content
-                    content_chunk = ChatCompletionChunk(
-                        id=chunk_id,
-                        model=model,
-                        choices=[StreamChoice(delta=DeltaMessage(content=sc.content))],
-                    )
-                    yield f"data: {content_chunk.model_dump_json()}\n\n"
-                if sc.tool_calls:
-                    tc_chunk = ChatCompletionChunk(
-                        id=chunk_id,
-                        model=model,
-                        choices=[
-                            StreamChoice(delta=DeltaMessage(tool_calls=sc.tool_calls))
-                        ],
-                    )
-                    yield f"data: {tc_chunk.model_dump_json()}\n\n"
-                if sc.finish_reason:
-                    finish_reason = sc.finish_reason
+                async for sc in engine.stream_full(
+                    messages,
+                    model=model,
+                    temperature=req.temperature,
+                    max_tokens=req.max_tokens,
+                    tools=req.tools,
+                ):
+                    if sc.content:
+                        full_content += sc.content
+                        content_chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(delta=DeltaMessage(content=sc.content))
+                            ],
+                        )
+                        yield f"data: {content_chunk.model_dump_json()}\n\n"
+                    if sc.tool_calls:
+                        tool_calls_seen = True
+                        tc_chunk = ChatCompletionChunk(
+                            id=chunk_id,
+                            model=model,
+                            choices=[
+                                StreamChoice(
+                                    delta=DeltaMessage(tool_calls=sc.tool_calls)
+                                )
+                            ],
+                        )
+                        yield f"data: {tc_chunk.model_dump_json()}\n\n"
+                    if sc.finish_reason:
+                        finish_reason = sc.finish_reason
         except Exception as exc:
             import logging
 
@@ -974,15 +1300,33 @@ async def _handle_stream_tools(
                 exc,
                 exc_info=True,
             )
+            mapped = _inference_http_error(exc)
             error_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
                 choices=[
                     StreamChoice(
                         delta=DeltaMessage(
-                            content=f"\n\nError during generation: {exc}",
+                            content=f"\n\nError: {mapped.detail}",
                         ),
-                        finish_reason="stop",
+                        finish_reason="error",
+                    )
+                ],
+            )
+            yield f"data: {error_chunk.model_dump_json()}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+
+        if not full_content and not tool_calls_seen:
+            error_chunk = ChatCompletionChunk(
+                id=chunk_id,
+                model=model,
+                choices=[
+                    StreamChoice(
+                        delta=DeltaMessage(
+                            content="\n\nError: Inference engine returned no content"
+                        ),
+                        finish_reason="error",
                     )
                 ],
             )
@@ -1012,6 +1356,7 @@ async def _handle_stream_tools(
                 full_content,
                 bus=bus,
                 source="server.chat.stream",
+                namespace=requester_id,
             )
         yield "data: [DONE]\n\n"
 
@@ -1032,6 +1377,10 @@ async def _handle_stream(
     app_config=None,
     bus=None,
     memory_service=None,
+    requester_id: str = "legacy",
+    chat_id: str = "",
+    correlation_id: str = "",
+    owner_id: str = "",
 ):
     """Stream response using SSE format.
 
@@ -1044,7 +1393,14 @@ async def _handle_stream(
 
     from openjarvis.server.cloud_router import stream_cloud, stream_local
 
-    messages = _to_messages(req.messages)
+    owner_id = owner_id or requester_id
+    messages = _to_messages(
+        req.messages,
+        requester_id=requester_id,
+        chat_id=chat_id,
+        correlation_id=correlation_id,
+        owner_id=owner_id,
+    )
     messages = _ensure_identity_prompt(messages, app_config)
     chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
 
@@ -1120,18 +1476,26 @@ async def _handle_stream(
                         temperature=req.temperature,
                         max_tokens=req.max_tokens,
                     )
-            async for token in token_iter:
-                full_content += token
-                chunk = ChatCompletionChunk(
-                    id=chunk_id,
-                    model=model,
-                    choices=[
-                        StreamChoice(
-                            delta=DeltaMessage(content=token),
-                        )
-                    ],
-                )
-                yield f"data: {chunk.model_dump_json()}\n\n"
+            from openjarvis.tools.request_context import request_context
+
+            with request_context(
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
+            ):
+                async for token in token_iter:
+                    full_content += token
+                    chunk = ChatCompletionChunk(
+                        id=chunk_id,
+                        model=model,
+                        choices=[
+                            StreamChoice(
+                                delta=DeltaMessage(content=token),
+                            )
+                        ],
+                    )
+                    yield f"data: {chunk.model_dump_json()}\n\n"
         except Exception as exc:
             # Surface errors as a content chunk so the frontend can
             # display them instead of silently failing.
@@ -1142,15 +1506,33 @@ async def _handle_stream(
                 exc,
                 exc_info=True,
             )
+            mapped = _inference_http_error(exc)
             error_chunk = ChatCompletionChunk(
                 id=chunk_id,
                 model=model,
                 choices=[
                     StreamChoice(
                         delta=DeltaMessage(
-                            content=f"\n\nError during generation: {exc}",
+                            content=f"\n\nError: {mapped.detail}",
                         ),
-                        finish_reason="stop",
+                        finish_reason="error",
+                    )
+                ],
+            )
+            yield f"data: {error_chunk.model_dump_json()}\n\n"
+            yield "data: [DONE]\n\n"
+            return
+
+        if not full_content:
+            error_chunk = ChatCompletionChunk(
+                id=chunk_id,
+                model=model,
+                choices=[
+                    StreamChoice(
+                        delta=DeltaMessage(
+                            content="\n\nError: Inference engine returned no content"
+                        ),
+                        finish_reason="error",
                     )
                 ],
             )
@@ -1172,6 +1554,8 @@ async def _handle_stream(
                 engine=actual_telemetry_engine,
                 started_at=started_at,
                 ended_at=time.time(),
+                requester_id=requester_id,
+                owner_id=owner_id,
             )
 
         if full_content:
@@ -1181,6 +1565,7 @@ async def _handle_stream(
                 full_content,
                 bus=bus,
                 source="server.chat.stream",
+                namespace=requester_id,
             )
 
         # Send finish chunk with usage data if available
@@ -1275,6 +1660,42 @@ async def list_models(request: Request) -> ModelListResponse:
 async def pull_model(request: Request):
     """Pull / download a model from the Ollama registry."""
     body = await request.json()
+    state_requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    api_key = str(getattr(app_state, "api_key", "") or "").strip()
+    if api_key and not state_requester_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated requester identity is required",
+        )
+    requester_id = state_requester_id or "rest:local"
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or requester_id
+    ).strip()
+    body_requester_id = str(body.get("requester_id") or "").strip()
+    if body_requester_id and body_requester_id != requester_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Requester identity conflicts with authenticated context",
+        )
+    body_owner_id = str(body.get("owner_id") or "").strip()
+    if body_owner_id and body_owner_id != owner_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Owner identity conflicts with authenticated context",
+        )
+    body_correlation_id = str(body.get("correlation_id") or "").strip()
+    if body_correlation_id:
+        state_correlation_id = str(
+            getattr(getattr(request, "state", None), "correlation_id", "") or ""
+        ).strip()
+        if state_correlation_id and body_correlation_id != state_correlation_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Correlation identity conflicts with authenticated context",
+            )
     model_name = body.get("model", "").strip()
     if not model_name:
         raise HTTPException(status_code=400, detail="'model' field is required")
@@ -1711,9 +2132,7 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
                     destination_time = _format_gtfs_clock(
                         trip["destination"]["arrival_time"]
                     )
-                    answer_lines.append(
-                        f"- {origin_time} -> {destination_time}"
-                    )
+                    answer_lines.append(f"- {origin_time} -> {destination_time}")
             if reverse:
                 found = True
                 answer_lines.append(f"קו {line} לכיוון תחנת הרכבת האוניברסיטה:")
@@ -1722,18 +2141,14 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
                     destination_time = _format_gtfs_clock(
                         trip["destination"]["arrival_time"]
                     )
-                    answer_lines.append(
-                        f"- {origin_time} -> {destination_time}"
-                    )
+                    answer_lines.append(f"- {origin_time} -> {destination_time}")
         if not found:
             answer_lines = [
                 f"לא נמצאו יציאות מתוכננות ישירות בקווים המבוקשים "
                 f"בין תחנת הרכבת האוניברסיטה למכללת אפקה בתאריך {service_date} "
                 f"אחרי {time_after}."
             ]
-        answer_lines.append(
-            "המידע הוא לוח זמנים GTFS רשמי מתוכנן, ולא תחזית זמן אמת."
-        )
+        answer_lines.append("המידע הוא לוח זמנים GTFS רשמי מתוכנן, ולא תחזית זמן אמת.")
         return {
             "mode": "static_gtfs",
             "answer": "\n".join(answer_lines),
@@ -1755,11 +2170,7 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
         "רכבת ישראל": "רכבת ישראל",
     }
     agency = next(
-        (
-            agency_name
-            for agency_name in agency_matches
-            if agency_name in query
-        ),
+        (agency_name for agency_name in agency_matches if agency_name in query),
         None,
     )
 
@@ -1800,10 +2211,7 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
             )
             departures = route_departures.get("departures") or []
             if departures:
-                route_name = (
-                    candidate.get("route_short_name")
-                    or route_match.group(1)
-                )
+                route_name = candidate.get("route_short_name") or route_match.group(1)
                 lines = [
                     f"יציאות מתוכננות לקו {route_name}"
                     f"{(' באזור ' + location_query) if location_query else ''}"
@@ -1811,18 +2219,15 @@ def _handle_transit_query(query: str) -> dict[str, Any]:
                 ]
                 for departure in departures:
                     stop_name = departure.get("stop_name") or "תחנה"
-                    time = (
-                        departure.get("departure_time")
-                        or departure.get("arrival_time")
+                    time = departure.get("departure_time") or departure.get(
+                        "arrival_time"
                     )
                     headsign = departure.get("trip_headsign")
                     parts = [time or "שעה לא ידועה", f"תחנה: {stop_name}"]
                     if headsign:
                         parts.append(str(headsign))
                     lines.append("- " + " · ".join(parts))
-                lines.append(
-                    "המידע הוא לוח זמנים GTFS רשמי מתוכנן, ולא תחזית זמן אמת."
-                )
+                lines.append("המידע הוא לוח זמנים GTFS רשמי מתוכנן, ולא תחזית זמן אמת.")
                 return {
                     "mode": "static_gtfs",
                     "answer": "\n".join(lines),
@@ -1937,16 +2342,56 @@ async def channel_send(request: Request):
     if bridge is None:
         raise HTTPException(status_code=503, detail="Channel bridge not configured")
 
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    if not requester_id:
+        api_key = str(
+            getattr(getattr(request.app, "state", None), "api_key", "") or ""
+        ).strip()
+        if api_key:
+            raise HTTPException(
+                status_code=403,
+                detail="Authenticated requester identity is required",
+            )
+        requester_id = "rest:local"
+    correlation_id = str(
+        getattr(getattr(request, "state", None), "correlation_id", "") or ""
+    ).strip()
+    if not correlation_id:
+        correlation_id = uuid.uuid4().hex
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or requester_id
+    ).strip()
+    try:
+        from openjarvis.tools.request_context import (
+            is_shared_personal_principal,
+        )
+
+        requester_is_shared = is_shared_personal_principal(requester_id)
+        owner_is_shared = bool(owner_id) and is_shared_personal_principal(owner_id)
+    except Exception:
+        requester_is_shared = requester_id.startswith("rest:key:")
+        owner_is_shared = owner_id.startswith("rest:key:")
+    if requester_is_shared or owner_is_shared:
+        raise HTTPException(
+            status_code=403,
+            detail="Shared or synthetic principals cannot send personal channels",
+        )
+
     body = await request.json()
     channel_name = body.get("channel", "")
     content = body.get("content", "")
     conversation_id = body.get("conversation_id", "")
     recipient = (
-        body.get("recipient")
-        or body.get("chat_id")
-        or body.get("destination")
-        or ""
+        body.get("recipient") or body.get("chat_id") or body.get("destination") or ""
     )
+    chat_id = str(
+        body.get("chat_id")
+        or body.get("destination")
+        or recipient
+        or f"rest:{requester_id}"
+    ).strip()
 
     if not channel_name or not content:
         raise HTTPException(
@@ -1958,15 +2403,117 @@ async def channel_send(request: Request):
             status_code=400,
             detail="'recipient', 'chat_id', or 'destination' is required",
         )
+    if recipient != chat_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Recipient and chat identity must agree",
+        )
+
+    if str(channel_name).strip().lower() == "telegram":
+        recipient_checker = getattr(
+            bridge,
+            "is_telegram_recipient_allowed",
+            None,
+        )
+        allowed_chat_ids = getattr(
+            bridge,
+            "_allowed_chat_ids",
+            None,
+        )
+        allowed_user_ids = getattr(
+            bridge,
+            "_allowed_user_ids",
+            None,
+        )
+        allowed_senders = getattr(
+            bridge,
+            "_allowed_senders",
+            None,
+        )
+
+        from openjarvis.channels.telegram import (
+            is_telegram_recipient_allowed,
+        )
+
+        recipient_authorized = False
+        shared_api_principal = requester_id.startswith("rest:key:")
+        if not shared_api_principal and (
+            isinstance(allowed_chat_ids, dict)
+            or isinstance(allowed_user_ids, dict)
+            or isinstance(allowed_senders, dict)
+        ):
+            static_chat_ids = (
+                allowed_chat_ids.get("telegram", "")
+                if isinstance(allowed_chat_ids, dict)
+                else ""
+            )
+            static_user_ids = (
+                allowed_user_ids.get("telegram", "")
+                if isinstance(allowed_user_ids, dict)
+                else ""
+            )
+            static_senders = (
+                allowed_senders.get("telegram", "")
+                if isinstance(allowed_senders, dict)
+                else ""
+            )
+            recipient_authorized = is_telegram_recipient_allowed(
+                recipient,
+                allowed_chat_ids=static_chat_ids,
+                allowed_user_ids=static_user_ids,
+                allowed_senders=static_senders,
+            )
+
+            # The real bridge can additionally authorize an explicitly
+            # configured session that is not part of the static allowlists.
+            bound_to_bridge = getattr(recipient_checker, "__self__", None) is bridge
+            if not recipient_authorized and bound_to_bridge:
+                try:
+                    recipient_authorized = bool(
+                        await asyncio.to_thread(
+                            recipient_checker,
+                            recipient,
+                            requester_id=requester_id,
+                            chat_id=recipient,
+                            owner_id=owner_id,
+                        )
+                    )
+                except Exception:
+                    recipient_authorized = False
+        elif callable(recipient_checker):
+            try:
+                recipient_authorized = bool(
+                    await asyncio.to_thread(
+                        recipient_checker,
+                        recipient,
+                        requester_id=requester_id,
+                        chat_id=recipient,
+                        owner_id=owner_id,
+                    )
+                )
+            except Exception:
+                recipient_authorized = False
+        if not recipient_authorized:
+            raise HTTPException(
+                status_code=502,
+                detail="Telegram recipient is not authorized",
+            )
 
     send_to = getattr(bridge, "send_to", None)
     if callable(send_to):
+        send_kwargs = {
+            "conversation_id": conversation_id,
+            "requester_id": requester_id,
+            "chat_id": chat_id,
+            "correlation_id": correlation_id,
+            "owner_id": owner_id,
+        }
         ok = await asyncio.to_thread(
             send_to,
             channel_name,
             recipient,
             content,
-            conversation_id=conversation_id,
+            **send_kwargs,
         )
     else:
         ok = await asyncio.to_thread(
@@ -1974,6 +2521,12 @@ async def channel_send(request: Request):
             recipient,
             content,
             conversation_id=conversation_id,
+            metadata={
+                "requester_id": requester_id,
+                "chat_id": chat_id,
+                "correlation_id": correlation_id,
+                "owner_id": owner_id,
+            },
         )
     if not ok:
         raise HTTPException(status_code=502, detail="Failed to send message")

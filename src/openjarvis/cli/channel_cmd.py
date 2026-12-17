@@ -40,15 +40,13 @@ def _get_channel(
         tc = config.channel.telegram
         if tc.bot_token:
             kwargs["bot_token"] = tc.bot_token
-        allowed_chat_ids = (
-            getattr(tc, "allowed_chat_ids", "")
-            or os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+        allowed_chat_ids = getattr(tc, "allowed_chat_ids", "") or os.environ.get(
+            "TELEGRAM_ALLOWED_CHAT_IDS", ""
         )
         if allowed_chat_ids:
             kwargs["allowed_chat_ids"] = allowed_chat_ids
-        allowed_user_ids = (
-            getattr(tc, "allowed_user_ids", "")
-            or os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
+        allowed_user_ids = getattr(tc, "allowed_user_ids", "") or os.environ.get(
+            "TELEGRAM_ALLOWED_USER_IDS", ""
         )
         if allowed_user_ids:
             kwargs["allowed_user_ids"] = allowed_user_ids
@@ -93,7 +91,7 @@ def _get_channel(
         kwargs["require_authorized_senders"] = getattr(
             wac,
             "require_authorized_senders",
-            False,
+            True,
         )
     elif key == "signal":
         sgc = config.channel.signal
@@ -161,7 +159,7 @@ def _get_channel(
         kwargs["require_authorized_senders"] = getattr(
             wbc,
             "require_authorized_senders",
-            False,
+            True,
         )
     elif key == "sendblue":
         kwargs["api_key_id"] = os.environ.get("SENDBLUE_API_KEY_ID", "")

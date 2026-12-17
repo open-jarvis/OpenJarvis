@@ -532,6 +532,7 @@ def test_executor_grants_deep_research_live_knowledge_tools(tmp_path):
             "The EXECUTOR_RESOLVER_SENTINEL decision was approved.",
             source="test",
             doc_type="note",
+            metadata={"_openjarvis_namespace": "rest:local"},
         )
 
     manager = AgentManager(db_path=str(tmp_path / "agents.db"))

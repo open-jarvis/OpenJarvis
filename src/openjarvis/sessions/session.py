@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from openjarvis.core.config import DEFAULT_CONFIG_DIR
+from openjarvis.tools.request_context import is_synthetic_principal
 
 
 @dataclass(slots=True)
@@ -125,6 +126,7 @@ class SessionStore:
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id    TEXT PRIMARY KEY,
                 user_id       TEXT,
+                owner_id      TEXT,
                 display_name  TEXT DEFAULT '',
                 channel_ids   TEXT DEFAULT '{}',
                 created_at    REAL,
@@ -146,6 +148,14 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS idx_sessions_user
                 ON sessions(user_id);
         """)
+        session_columns = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(sessions)")
+        }
+        if "owner_id" not in session_columns:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN owner_id TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_owner ON sessions(owner_id)"
+        )
         self._conn.commit()
 
     @_db_locked
@@ -156,16 +166,95 @@ class SessionStore:
         channel: str = "",
         channel_user_id: str = "",
         display_name: str = "",
+        owner_id: str = "",
     ) -> Session:
         """Get existing session for user or create a new one."""
+        user_id = str(user_id or "").strip()
+        owner_id = str(owner_id or "").strip() or user_id
+        if not user_id:
+            raise ValueError("Session user_id is required")
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(owner_id):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot own personal sessions"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            pass
+        if owner_id.startswith("rest:key:"):
+            raise PermissionError(
+                "Shared API-key principals cannot own personal sessions"
+            )
+        try:
+            from openjarvis.tools.request_context import is_synthetic_principal
+
+            if is_synthetic_principal(owner_id):
+                raise PermissionError(
+                    "Synthetic principals cannot own personal sessions"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            pass
         row = self._conn.execute(
             "SELECT session_id, user_id, display_name,"
             " channel_ids, created_at, last_activity,"
-            " metadata "
-            "FROM sessions WHERE user_id = ?"
+            " metadata, owner_id "
+            "FROM sessions WHERE user_id = ? AND owner_id = ?"
             " ORDER BY last_activity DESC LIMIT 1",
-            (user_id,),
+            (user_id, owner_id),
         ).fetchone()
+        if row is None:
+            # One-time migration: claim only ownerless legacy rows for the
+            # matching owner/request pair.  An ownerless row is never
+            # reassigned to a second, different principal.
+            if owner_id == user_id:
+                ownerless = self._conn.execute(
+                    "SELECT session_id, metadata "
+                    "FROM sessions "
+                    "WHERE user_id = ? "
+                    "AND (owner_id IS NULL OR TRIM(owner_id) = '') "
+                    "ORDER BY last_activity DESC LIMIT 1",
+                    (user_id,),
+                ).fetchone()
+                if ownerless is not None:
+                    session_id = str(ownerless["session_id"] or "").strip()
+                    if session_id:
+                        metadata = {}
+                        try:
+                            metadata = (
+                                json.loads(ownerless["metadata"])
+                                if ownerless["metadata"]
+                                else {}
+                            )
+                        except Exception:
+                            metadata = {}
+                        metadata["_openjarvis_owner_id"] = owner_id
+                        self._conn.execute(
+                            "UPDATE sessions "
+                            "SET owner_id = ?, metadata = ?, last_activity = ? "
+                            "WHERE session_id = ? "
+                            "AND (owner_id IS NULL OR TRIM(owner_id) = '')",
+                            (
+                                owner_id,
+                                json.dumps(metadata),
+                                time.time(),
+                                session_id,
+                            ),
+                        )
+                        self._conn.commit()
+                        row = self._conn.execute(
+                            "SELECT session_id, user_id, display_name,"
+                            " channel_ids, created_at, last_activity,"
+                            " metadata, owner_id "
+                            "FROM sessions WHERE session_id = ?",
+                            (session_id,),
+                        ).fetchone()
 
         if row:
             session_id = row[0]
@@ -178,6 +267,7 @@ class SessionStore:
                     channel,
                     channel_user_id,
                     display_name,
+                    owner_id,
                 )
 
             channel_ids = json.loads(row[3]) if row[3] else {}
@@ -193,6 +283,10 @@ class SessionStore:
 
             # Load messages
             messages = self._load_messages(session_id)
+            metadata = json.loads(row[6]) if row[6] else {}
+            owner_id = str(row[7] or "").strip()
+            if owner_id:
+                metadata["_openjarvis_owner_id"] = owner_id
 
             return Session(
                 session_id=session_id,
@@ -204,10 +298,16 @@ class SessionStore:
                 messages=messages,
                 created_at=row[4] or 0.0,
                 last_activity=row[5] or 0.0,
-                metadata=json.loads(row[6]) if row[6] else {},
+                metadata=metadata,
             )
 
-        return self._create_session(user_id, channel, channel_user_id, display_name)
+        return self._create_session(
+            user_id,
+            channel,
+            channel_user_id,
+            display_name,
+            owner_id,
+        )
 
     def _create_session(
         self,
@@ -215,16 +315,55 @@ class SessionStore:
         channel: str,
         channel_user_id: str,
         display_name: str,
+        owner_id: str = "",
     ) -> Session:
         session_id = uuid.uuid4().hex[:16]
         now = time.time()
+        owner_id = str(owner_id or "").strip() or user_id
+        if not owner_id or owner_id.startswith("rest:key:"):
+            raise PermissionError(
+                "Shared API-key principals cannot own personal sessions"
+            )
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(owner_id):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot own personal sessions"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            pass
+        try:
+            from openjarvis.tools.request_context import is_synthetic_principal
+
+            if is_synthetic_principal(owner_id):
+                raise PermissionError(
+                    "Synthetic principals cannot own personal sessions"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            pass
         channel_ids = {channel: channel_user_id} if channel and channel_user_id else {}
         self._conn.execute(
-            "INSERT INTO sessions (session_id, user_id,"
+            "INSERT INTO sessions (session_id, user_id, owner_id,"
             " display_name, channel_ids,"
-            " created_at, last_activity) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (session_id, user_id, display_name, json.dumps(channel_ids), now, now),
+            " created_at, last_activity, metadata) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                session_id,
+                user_id,
+                owner_id,
+                display_name,
+                json.dumps(channel_ids),
+                now,
+                now,
+                json.dumps({"_openjarvis_owner_id": owner_id}),
+            ),
         )
         self._conn.commit()
         return Session(
@@ -236,6 +375,7 @@ class SessionStore:
             ),
             created_at=now,
             last_activity=now,
+            metadata={"_openjarvis_owner_id": owner_id},
         )
 
     @_db_locked
@@ -247,8 +387,36 @@ class SessionStore:
         *,
         channel: str = "",
         metadata: Optional[Dict[str, Any]] = None,
+        requester_id: str = "",
+        owner_id: str = "",
     ) -> None:
         """Persist a message to a session."""
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip()
+        if requester_id or owner_id:
+            session_row = self._conn.execute(
+                "SELECT owner_id, metadata FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if session_row is None:
+                raise PermissionError("Session not found")
+            session_owner_id = str(session_row[0] or "").strip()
+            if not session_owner_id:
+                try:
+                    metadata_row = json.loads(session_row[1]) if session_row[1] else {}
+                    session_owner_id = str(
+                        metadata_row.get("_openjarvis_owner_id", "") or ""
+                    ).strip()
+                except Exception:
+                    session_owner_id = ""
+            if owner_id and owner_id != session_owner_id:
+                raise PermissionError("Session owner does not match requester")
+            if requester_id:
+                if not session_owner_id or not self.is_authorized_for_requester(
+                    self.get(session_id),
+                    requester_id,
+                ):
+                    raise PermissionError("Session owner does not match requester")
         self._conn.execute(
             "INSERT INTO session_messages"
             " (session_id, role, content,"
@@ -340,8 +508,34 @@ class SessionStore:
         return len(session_ids)
 
     @_db_locked
-    def link_channel(self, session_id: str, channel: str, channel_user_id: str) -> None:
+    def link_channel(
+        self,
+        session_id: str,
+        channel: str,
+        channel_user_id: str,
+        *,
+        requester_id: str = "",
+        owner_id: str = "",
+    ) -> None:
         """Link a channel identity to an existing session."""
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip()
+        if owner_id:
+            session = self.get(session_id, owner_id=owner_id)
+            if session is None:
+                raise PermissionError("Session not found")
+            session_owner = str(
+                session.metadata.get("_openjarvis_owner_id", "") or ""
+            ).strip()
+            if not session_owner or session_owner != owner_id:
+                raise PermissionError("Session owner does not match requester")
+        if requester_id:
+            session = self.get(session_id)
+            if session is None or not self.is_authorized_for_requester(
+                session,
+                requester_id,
+            ):
+                raise PermissionError("Session owner does not match requester")
         row = self._conn.execute(
             "SELECT channel_ids FROM sessions WHERE session_id = ?",
             (session_id,),
@@ -361,24 +555,79 @@ class SessionStore:
         *,
         active_only: bool = True,
         limit: int = 50,
+        offset: int = 0,
+        requester_id: str = "",
+        owner_id: str = "",
     ) -> List[Session]:
         """List sessions, optionally filtering to active only."""
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip()
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if (requester_id and is_shared_personal_principal(requester_id)) or (
+                owner_id and is_shared_personal_principal(owner_id)
+            ):
+                return []
+        except Exception:
+            if requester_id.startswith("rest:key:") or owner_id.startswith("rest:key:"):
+                return []
+        offset = max(0, int(offset))
+        limit = max(0, int(limit))
+        if limit == 0:
+            return []
         sql = (
             "SELECT session_id, user_id, display_name,"
             " channel_ids, created_at, last_activity,"
-            " metadata FROM sessions"
+            " metadata, owner_id FROM sessions"
         )
         params: list = []
+        conditions: list[str] = []
         if active_only:
             cutoff = time.time() - (self._max_age_hours * 3600)
-            sql += " WHERE last_activity >= ?"
+            conditions.append("last_activity >= ?")
             params.append(cutoff)
-        sql += " ORDER BY last_activity DESC LIMIT ?"
+        if owner_id:
+            conditions.append("owner_id = ?")
+            params.append(owner_id)
+        if requester_id:
+            conditions.append(
+                "(owner_id = ? "
+                "OR ((json_extract(metadata, '$._openjarvis_shared') = 1 "
+                "OR json_extract(metadata, '$.shared') = 1 "
+                "OR json_extract(metadata, '$.is_shared') = 1 "
+                "OR json_extract(metadata, '$.shared_with') IS NOT NULL "
+                "OR json_extract(metadata, '$.authorized_requesters') IS NOT NULL "
+                "OR json_extract(metadata, "
+                "'$._openjarvis_authorized_requesters') IS NOT NULL) "
+                "AND EXISTS ("
+                "SELECT 1 FROM json_each("
+                "CASE "
+                "WHEN json_extract(metadata, '$._openjarvis_authorized_requesters') "
+                "IS NOT NULL THEN json_extract(metadata, "
+                "'$._openjarvis_authorized_requesters') "
+                "WHEN json_extract(metadata, '$.authorized_requesters') "
+                "IS NOT NULL THEN json_extract(metadata, "
+                "'$.authorized_requesters') "
+                "ELSE '[]' END"
+                ") WHERE value = ?)))"
+            )
+            params.extend([requester_id, requester_id])
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += " ORDER BY last_activity DESC LIMIT ? OFFSET ?"
         params.append(limit)
+        params.append(offset)
 
         rows = self._conn.execute(sql, params).fetchall()
         sessions = []
         for row in rows:
+            metadata = json.loads(row[6]) if row[6] else {}
+            owner_id = str(row[7] or "").strip()
+            if owner_id:
+                metadata["_openjarvis_owner_id"] = owner_id
             sessions.append(
                 Session(
                     session_id=row[0],
@@ -389,23 +638,34 @@ class SessionStore:
                     ),
                     created_at=row[4] or 0.0,
                     last_activity=row[5] or 0.0,
-                    metadata=json.loads(row[6]) if row[6] else {},
+                    metadata=metadata,
                 )
             )
         return sessions
 
     @_db_locked
-    def get(self, session_id: str) -> Optional[Session]:
+    def get(
+        self,
+        session_id: str,
+        *,
+        requester_id: str = "",
+        owner_id: str = "",
+    ) -> Optional[Session]:
         """Get one session and load its message history."""
+        requested_owner_id = str(owner_id or "").strip()
         row = self._conn.execute(
             "SELECT session_id, user_id, display_name,"
             " channel_ids, created_at, last_activity,"
-            " metadata FROM sessions WHERE session_id = ?",
+            " metadata, owner_id FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
         if row is None:
             return None
-        return Session(
+        metadata = json.loads(row[6]) if row[6] else {}
+        owner_id = str(row[7] or "").strip()
+        if owner_id:
+            metadata["_openjarvis_owner_id"] = owner_id
+        session = Session(
             session_id=row[0],
             identity=SessionIdentity(
                 user_id=row[1],
@@ -415,12 +675,204 @@ class SessionStore:
             messages=self._load_messages(row[0]),
             created_at=row[4] or 0.0,
             last_activity=row[5] or 0.0,
-            metadata=json.loads(row[6]) if row[6] else {},
+            metadata=metadata,
+        )
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(row[7] or "").strip()
+        if requested_owner_id:
+            session_owner = str(
+                session.metadata.get("_openjarvis_owner_id", "") or ""
+            ).strip()
+            if not session_owner or session_owner != requested_owner_id:
+                return None
+        if requester_id:
+            if not self.is_authorized_for_requester(session, requester_id):
+                return None
+        return session
+
+    def recent(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        requester_id: str = "",
+        owner_id: str = "",
+    ) -> List[Session]:
+        """Compatibility alias for API and channel consumers."""
+        return self.list_sessions(
+            active_only=False,
+            limit=limit,
+            offset=offset,
+            requester_id=requester_id,
+            owner_id=owner_id,
         )
 
-    def recent(self, *, limit: int = 50) -> List[Session]:
-        """Compatibility alias for API and channel consumers."""
-        return self.list_sessions(active_only=False, limit=limit)
+    @_db_locked
+    def set_metadata(
+        self,
+        session_id: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Merge explicit metadata for a persisted session."""
+        row = self._conn.execute(
+            "SELECT metadata FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        current = json.loads(row[0]) if row[0] else {}
+        current.update(dict(metadata or {}))
+        cursor = self._conn.execute(
+            "UPDATE sessions SET metadata = ?, last_activity = ? WHERE session_id = ?",
+            (json.dumps(current), time.time(), session_id),
+        )
+        self._conn.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def share_with(
+        self,
+        session_id: str,
+        requester_ids: List[str] | tuple[str, ...] | set[str],
+    ) -> bool:
+        """Explicitly authorize a session for additional requester principals."""
+        authorized_set = set()
+        for requester_id in requester_ids:
+            principal = str(requester_id or "").strip()
+            if not principal or principal.startswith("rest:key:"):
+                continue
+            if is_synthetic_principal(principal):
+                continue
+            authorized_set.add(principal)
+        authorized = sorted(authorized_set)
+        if not authorized:
+            return False
+        return self.set_metadata(
+            session_id,
+            {
+                "_openjarvis_shared": True,
+                "_openjarvis_authorized_requesters": authorized,
+            },
+        )
+
+    @staticmethod
+    def is_authorized_for_requester(
+        session: Session,
+        requester_id: str,
+    ) -> bool:
+        """Return whether a requester owns or explicitly shares a session."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            return False
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                return False
+        except Exception:
+            if requester_id.startswith("rest:key:") or is_synthetic_principal(
+                requester_id
+            ):
+                return False
+        metadata = dict(session.metadata or {})
+        owner_id = str(metadata.get("_openjarvis_owner_id", "") or "").strip()
+        if not owner_id:
+            owner_id = str(metadata.get("owner_id", "") or "").strip()
+        if owner_id and owner_id == requester_id:
+            return True
+
+        authorized: List[str] = []
+        for key in (
+            "_openjarvis_authorized_requesters",
+            "authorized_requesters",
+            "shared_with",
+        ):
+            value = metadata.get(key)
+            if isinstance(value, (list, tuple, set)):
+                authorized.extend(str(item or "").strip() for item in value)
+            elif isinstance(value, str) and value.strip():
+                authorized.extend(
+                    item.strip() for item in value.split(",") if item.strip()
+                )
+
+        explicitly_shared = bool(
+            metadata.get("_openjarvis_shared")
+            or metadata.get("shared")
+            or metadata.get("is_shared")
+        )
+        if not explicitly_shared:
+            explicitly_shared = bool(
+                metadata.get("shared_with")
+                or metadata.get("authorized_requesters")
+                or metadata.get("_openjarvis_authorized_requesters")
+            )
+        return explicitly_shared and requester_id in authorized
+
+    def list_for_requester(
+        self,
+        requester_id: str,
+        *,
+        active_only: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+        owner_id: str = "",
+    ) -> List[Session]:
+        """List sessions owned by or explicitly shared with a requester."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            return []
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                return []
+        except Exception:
+            if requester_id.startswith("rest:key:") or is_synthetic_principal(
+                requester_id
+            ):
+                return []
+        sessions = self.list_sessions(
+            active_only=active_only,
+            limit=limit,
+            offset=offset,
+            requester_id=requester_id,
+            owner_id=owner_id,
+        )
+        return sessions
+
+    def get_for_requester(
+        self,
+        session_id: str,
+        requester_id: str,
+        *,
+        owner_id: str = "",
+    ) -> Optional[Session]:
+        """Get a session only when the requester owns or is explicitly shared."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            return None
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            if is_shared_personal_principal(requester_id):
+                return None
+        except Exception:
+            if requester_id.startswith("rest:key:") or is_synthetic_principal(
+                requester_id
+            ):
+                return None
+        session = self.get(session_id, owner_id=owner_id)
+        if session is None:
+            return None
+        if not self.is_authorized_for_requester(session, requester_id):
+            return None
+        return session
 
     def _load_messages(self, session_id: str) -> List[SessionMessage]:
         rows = self._conn.execute(

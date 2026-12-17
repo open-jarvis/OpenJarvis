@@ -75,6 +75,241 @@ class TestAgentCRUD:
         assert manager.get_agent(created["id"])["status"] == "idle"
 
 
+class TestRequesterOwnership:
+    def test_shared_agent_messages_and_tasks_persist_owner(
+        self,
+        manager,
+    ):
+        shared = manager.create_agent(
+            name="Shared",
+            owner_id="alice",
+            config={
+                "_openjarvis_shared": True,
+                "_openjarvis_authorized_requesters": ["bob"],
+            },
+        )
+        message = manager.send_message(
+            shared["id"],
+            "For the shared agent",
+            requester_id="bob",
+            chat_id="-222",
+            correlation_id="bob-correlation",
+        )
+        pending = manager.get_pending_messages(
+            shared["id"],
+            requester_id="bob",
+        )
+        task = manager.create_task(
+            shared["id"],
+            "Shared task",
+            requester_id="bob",
+            owner_id="alice",
+            chat_id="-222",
+            correlation_id="bob-correlation",
+        )
+
+        assert message["owner_id"] == "alice"
+        assert pending[0]["owner_id"] == "alice"
+        assert task["owner_id"] == "alice"
+
+    def test_explicit_shared_agent_authorizes_requester_but_not_other(
+        self,
+        manager,
+    ):
+        shared = manager.create_agent(
+            name="Shared",
+            owner_id="alice",
+            config={
+                "_openjarvis_shared": True,
+                "_openjarvis_authorized_requesters": ["bob"],
+            },
+        )
+
+        assert (
+            manager.get_agent(
+                shared["id"],
+                requester_id="bob",
+            )
+            is not None
+        )
+        assert (
+            manager.get_agent(
+                shared["id"],
+                requester_id="carol",
+            )
+            is None
+        )
+        updated = manager.update_agent(
+            shared["id"],
+            requester_id="bob",
+            name="Bob can update",
+        )
+        assert updated["name"] == "Bob can update"
+
+    def test_alice_bob_shared_agent_lifecycle_tasks_and_messages(
+        self,
+        manager,
+    ):
+        shared = manager.create_agent(
+            name="Alice-Bob shared",
+            owner_id="alice",
+            config={
+                "_openjarvis_shared": True,
+                "_openjarvis_authorized_requesters": ["bob"],
+            },
+        )
+
+        manager.pause_agent(shared["id"], requester_id="bob")
+        assert (
+            manager.get_agent(
+                shared["id"],
+                requester_id="bob",
+            )["status"]
+            == "paused"
+        )
+        manager.resume_agent(shared["id"], requester_id="bob")
+
+        message = manager.send_message(
+            shared["id"],
+            "Bob shared message",
+            requester_id="bob",
+            owner_id="alice",
+            chat_id="-222",
+            correlation_id="bob-correlation",
+        )
+        assert message["owner_id"] == "alice"
+
+        task = manager.create_task(
+            shared["id"],
+            "Bob shared task",
+            requester_id="bob",
+            owner_id="alice",
+        )
+        assert (
+            manager._get_task(
+                task["id"],
+                requester_id="bob",
+                agent_id=shared["id"],
+            )
+            is not None
+        )
+        manager.update_task(
+            task["id"],
+            requester_id="bob",
+            status="completed",
+        )
+        manager.delete_task(task["id"], requester_id="bob")
+
+        with pytest.raises(PermissionError):
+            manager.pause_agent(shared["id"], requester_id="carol")
+        with pytest.raises(PermissionError):
+            manager.send_message(
+                shared["id"],
+                "Carol secret",
+                requester_id="carol",
+                owner_id="alice",
+            )
+
+    def test_alice_bob_agents_and_tasks_are_isolated(self, manager):
+        alice = manager.create_agent(
+            name="Alice",
+            owner_id="alice",
+        )
+        bob = manager.create_agent(
+            name="Bob",
+            owner_id="bob",
+        )
+
+        assert manager.get_agent(alice["id"], requester_id="alice") is not None
+        assert manager.get_agent(alice["id"], requester_id="bob") is None
+        assert manager.get_agent(bob["id"], requester_id="alice") is None
+
+        with pytest.raises(PermissionError):
+            manager.update_agent(
+                alice["id"],
+                requester_id="bob",
+                name="stolen",
+            )
+        with pytest.raises(PermissionError):
+            manager.pause_agent(alice["id"], requester_id="bob")
+
+        alice_task = manager.create_task(
+            alice["id"],
+            "Alice task",
+            requester_id="alice",
+        )
+        bob_task = manager.create_task(
+            bob["id"],
+            "Bob task",
+            requester_id="bob",
+        )
+        assert [
+            t["id"]
+            for t in manager.list_tasks(
+                alice["id"],
+                requester_id="alice",
+            )
+        ] == [alice_task["id"]]
+        assert [
+            t["id"]
+            for t in manager.list_tasks(
+                bob["id"],
+                requester_id="bob",
+            )
+        ] == [bob_task["id"]]
+
+        with pytest.raises(PermissionError):
+            manager.update_task(
+                alice_task["id"],
+                requester_id="bob",
+                status="completed",
+            )
+        with pytest.raises(PermissionError):
+            manager.delete_task(
+                bob_task["id"],
+                requester_id="alice",
+            )
+
+        alice_msg = manager.send_message(
+            alice["id"],
+            "Alice secret",
+            requester_id="alice",
+        )
+        bob_msg = manager.send_message(
+            bob["id"],
+            "Bob secret",
+            requester_id="bob",
+        )
+        assert [
+            m["id"]
+            for m in manager.list_messages(
+                alice["id"],
+                requester_id="alice",
+            )
+        ] == [alice_msg["id"]]
+        assert [
+            m["id"]
+            for m in manager.list_messages(
+                bob["id"],
+                requester_id="bob",
+            )
+        ] == [bob_msg["id"]]
+        assert (
+            manager.list_messages(
+                alice["id"],
+                requester_id="bob",
+            )
+            == []
+        )
+        assert (
+            manager.list_messages(
+                bob["id"],
+                requester_id="rest:key:shared",
+            )
+            == []
+        )
+
+
 class TestTaskCRUD:
     def test_create_task(self, manager):
         agent = manager.create_agent(name="worker", agent_type="simple")

@@ -12,6 +12,19 @@ from openjarvis.connectors.store import KnowledgeStore
 from openjarvis.connectors.sync_engine import SyncEngine
 from openjarvis.tools.knowledge_search import KnowledgeSearchTool
 
+
+@pytest.fixture(autouse=True)
+def _local_requester_context():
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        yield
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -49,6 +62,12 @@ def test_full_pipeline_obsidian_to_search(vault: Path, tmp_path: Path) -> None:
 
     # 2. Sync
     engine.sync(connector)
+    store._conn.execute(
+        "UPDATE knowledge_chunks "
+        "SET metadata = json_set(metadata, "
+        "'$._openjarvis_namespace', 'rest:local')"
+    )
+    store._conn.commit()
 
     # 3. Verify checkpoint
     cp = engine.get_checkpoint("obsidian")

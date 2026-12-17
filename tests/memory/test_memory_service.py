@@ -6,6 +6,8 @@ import threading
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from openjarvis.core.config import StorageConfig
 from openjarvis.core.events import EventBus
 from openjarvis.memory.service import (
@@ -23,6 +25,18 @@ def _wait_until(predicate, timeout=2.0, interval=0.01):
             return True
         time.sleep(interval)
     return predicate()
+
+
+@pytest.fixture(autouse=True)
+def _trusted_local_memory_context():
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="memory-service-test",
+    ):
+        yield
 
 
 class FakeExtractor:
@@ -400,3 +414,39 @@ def test_build_memory_service_falls_back_to_default_model(tmp_path):
     )
     svc = build_memory_service(cfg, object(), "active-model")
     assert isinstance(svc, MemoryService)
+
+
+def test_memory_facts_are_isolated_by_requester_namespace(tmp_path):
+    class NamespaceExtractor:
+        def __init__(self):
+            self.calls = []
+
+        def extract(self, user_text, assistant_text=""):
+            self.calls.append((user_text, assistant_text))
+            return [f"fact for {user_text}"]
+
+    svc = _service(tmp_path, NamespaceExtractor())
+    svc.start()
+    assert svc.submit(
+        "private-alpha",
+        "noted",
+        namespace="telegram:user:111",
+    )
+    assert svc.submit(
+        "private-beta",
+        "noted",
+        namespace="telegram:user:222",
+    )
+    assert _wait_until(
+        lambda: (
+            len(svc.list_facts("telegram:user:111")) == 1
+            and len(svc.list_facts("telegram:user:222")) == 1
+        )
+    )
+
+    alpha = [fact.text for fact in svc.list_facts("telegram:user:111")]
+    beta = [fact.text for fact in svc.list_facts("telegram:user:222")]
+    assert alpha == ["fact for private-alpha"]
+    assert beta == ["fact for private-beta"]
+    assert "private-beta" not in " ".join(alpha)
+    svc.stop()

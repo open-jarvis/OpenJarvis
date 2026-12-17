@@ -180,9 +180,7 @@ class OrchestratorAgent(ToolUsingAgent):
                 None,
             )
             if callable(set_requester):
-                set_requester(
-                    getattr(tc, "requester_id", "")
-                )
+                set_requester(getattr(tc, "requester_id", ""))
             try:
                 allowed = self._before_tool_call(tc.name, tool_args)
             finally:
@@ -282,6 +280,11 @@ class OrchestratorAgent(ToolUsingAgent):
                     ),
                     correlation_id=(
                         context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    owner_id=(
+                        context.metadata.get("owner_id", "")
                         if context is not None
                         else ""
                     ),
@@ -522,19 +525,18 @@ class OrchestratorAgent(ToolUsingAgent):
                 ensure_ascii=False,
             ),
             requester_id=(
-                context.metadata.get("requester_id", "")
-                if context is not None
-                else ""
+                context.metadata.get("requester_id", "") if context is not None else ""
             ),
             chat_id=(
-                context.metadata.get("chat_id", "")
-                if context is not None
-                else ""
+                context.metadata.get("chat_id", "") if context is not None else ""
             ),
             correlation_id=(
                 context.metadata.get("correlation_id", "")
                 if context is not None
                 else ""
+            ),
+            owner_id=(
+                context.metadata.get("owner_id", "") if context is not None else ""
             ),
         )
         denial = self._check_tool_allowed(tool_call)
@@ -549,6 +551,60 @@ class OrchestratorAgent(ToolUsingAgent):
         if not result.success:
             return AgentResult(
                 content=f"לא הצלחתי לבצע את הפעולה על {entity_id}.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
+        write_payload: Any = result.content
+        if isinstance(write_payload, str):
+            try:
+                write_payload = json.loads(write_payload)
+            except (json.JSONDecodeError, TypeError):
+                write_payload = {}
+        if not isinstance(write_payload, dict):
+            write_payload = {}
+        write_entity = str(
+            write_payload.get("entity_id")
+            or write_payload.get("verified_entity_id")
+            or (
+                write_payload.get("data", {}).get("entity_id")
+                if isinstance(write_payload.get("data"), dict)
+                else ""
+            )
+            or (
+                write_payload.get("data", {}).get("verified_entity_id")
+                if isinstance(write_payload.get("data"), dict)
+                else ""
+            )
+            or ""
+        ).strip()
+        if not write_entity or write_entity != entity_id:
+            return AgentResult(
+                content="לא אומת שהפעולה בוצעה על ישות המבוקשת.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_action": True},
+            )
+        expected_state = "on" if turn_on else "off"
+        write_data = write_payload.get("data")
+        write_state = (
+            str(
+                write_payload.get("state")
+                or write_payload.get("verified_state")
+                or (write_data.get("state") if isinstance(write_data, dict) else "")
+                or (
+                    write_data.get("verified_state")
+                    if isinstance(write_data, dict)
+                    else ""
+                )
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        if not write_state or write_state != expected_state:
+            return AgentResult(
+                content="לא הצלחתי לאמת שהפעולה בוצעה.",
                 tool_results=[result],
                 turns=1,
                 metadata={"home_assistant_action": True},
@@ -581,6 +637,7 @@ class OrchestratorAgent(ToolUsingAgent):
             requester_id=tool_call.requester_id,
             chat_id=tool_call.chat_id,
             correlation_id=tool_call.correlation_id,
+            owner_id=tool_call.owner_id,
         )
         read_result = self._executor.execute(read_call)
         if not read_result.success:
@@ -599,50 +656,34 @@ class OrchestratorAgent(ToolUsingAgent):
                 payload = {}
         expected_state = "on" if turn_on else "off"
 
-        def find_verified_entity_id(value: Any) -> str:
-            if isinstance(value, dict):
-                for key in ("entity_id", "verified_entity_id"):
-                    entity = value.get(key)
-                    if entity is not None:
-                        return str(entity).strip().lower()
-                for nested in value.values():
-                    nested_entity = find_verified_entity_id(nested)
-                    if nested_entity:
-                        return nested_entity
-            elif isinstance(value, list):
-                for nested in value:
-                    nested_entity = find_verified_entity_id(nested)
-                    if nested_entity:
-                        return nested_entity
-            return ""
-
-        verified_entity_id = find_verified_entity_id(payload)
-        if verified_entity_id and verified_entity_id != entity_id:
+        data = payload.get("data", payload) if isinstance(payload, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        verified_entity_id = str(
+            data.get("entity_id")
+            or data.get("verified_entity_id")
+            or (payload.get("entity_id") if isinstance(payload, dict) else "")
+            or (payload.get("verified_entity_id") if isinstance(payload, dict) else "")
+            or ""
+        ).strip()
+        if not verified_entity_id or verified_entity_id != entity_id:
             return AgentResult(
                 content="לא אומת שהמצב שייך לישות המבוקשת.",
                 tool_results=[result, read_result],
                 turns=1,
                 metadata={"home_assistant_action": True},
             )
-
-        def find_verified_state(value: Any) -> str:
-            if isinstance(value, dict):
-                for key in ("verified_state", "state"):
-                    state = value.get(key)
-                    if state is not None:
-                        return str(state).strip().lower()
-                for nested in value.values():
-                    nested_state = find_verified_state(nested)
-                    if nested_state:
-                        return nested_state
-            elif isinstance(value, list):
-                for nested in value:
-                    nested_state = find_verified_state(nested)
-                    if nested_state:
-                        return nested_state
-            return ""
-
-        verified_state = find_verified_state(payload)
+        verified_state = (
+            str(
+                data.get("state")
+                or data.get("verified_state")
+                or (payload.get("state") if isinstance(payload, dict) else "")
+                or (payload.get("verified_state") if isinstance(payload, dict) else "")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
         if not verified_state:
             return AgentResult(
                 content="לא הצלחתי לאמת שהפעולה בוצעה.",
@@ -653,8 +694,7 @@ class OrchestratorAgent(ToolUsingAgent):
         if verified_state and verified_state != expected_state:
             return AgentResult(
                 content=(
-                    f"הבקשה נשלחה ל־{entity_id}, "
-                    f"אך המצוי אינו אומת כ־{expected_state}."
+                    f"הבקשה נשלחה ל־{entity_id}, אך המצוי אינו אומת כ־{expected_state}."
                 ),
                 tool_results=[result],
                 turns=1,
@@ -713,19 +753,18 @@ class OrchestratorAgent(ToolUsingAgent):
                 ensure_ascii=False,
             ),
             requester_id=(
-                context.metadata.get("requester_id", "")
-                if context is not None
-                else ""
+                context.metadata.get("requester_id", "") if context is not None else ""
             ),
             chat_id=(
-                context.metadata.get("chat_id", "")
-                if context is not None
-                else ""
+                context.metadata.get("chat_id", "") if context is not None else ""
             ),
             correlation_id=(
                 context.metadata.get("correlation_id", "")
                 if context is not None
                 else ""
+            ),
+            owner_id=(
+                context.metadata.get("owner_id", "") if context is not None else ""
             ),
         )
         result = self._executor.execute(read_call)
@@ -746,7 +785,30 @@ class OrchestratorAgent(ToolUsingAgent):
         data = payload.get("data", payload) if isinstance(payload, dict) else {}
         if not isinstance(data, dict):
             data = {}
-        state = str(data.get("state", "") or "")
+        returned_entity_id = str(
+            data.get("entity_id")
+            or data.get("verified_entity_id")
+            or (payload.get("entity_id") if isinstance(payload, dict) else "")
+            or (payload.get("verified_entity_id") if isinstance(payload, dict) else "")
+        ).strip()
+        if not returned_entity_id or returned_entity_id != entity_id:
+            return AgentResult(
+                content=f"לא התקבל מזהה ישות מאומת עבור {entity_id}.",
+                tool_results=[result],
+                turns=1,
+                metadata={"home_assistant_read": True},
+            )
+        state = (
+            str(
+                data.get("state")
+                or data.get("verified_state")
+                or (payload.get("state") if isinstance(payload, dict) else "")
+                or (payload.get("verified_state") if isinstance(payload, dict) else "")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
         if not state:
             return AgentResult(
                 content=f"לא התקבל state עבור {entity_id}.",
@@ -755,9 +817,7 @@ class OrchestratorAgent(ToolUsingAgent):
                 metadata={"home_assistant_read": True},
             )
         friendly_name = str(
-            data.get("friendly_name")
-            or data.get("entity_id")
-            or entity_id
+            data.get("friendly_name") or data.get("entity_id") or entity_id
         )
         return AgentResult(
             content=f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
@@ -843,12 +903,9 @@ class OrchestratorAgent(ToolUsingAgent):
                         turns=turns,
                         metadata={
                             "prompt_tokens": total_prompt_tokens,
-                            "completion_tokens": (
-                                total_completion_tokens
-                            ),
+                            "completion_tokens": (total_completion_tokens),
                             "total_tokens": (
-                                total_prompt_tokens
-                                + total_completion_tokens
+                                total_prompt_tokens + total_completion_tokens
                             ),
                         },
                     )
@@ -871,6 +928,11 @@ class OrchestratorAgent(ToolUsingAgent):
                     ),
                     correlation_id=(
                         context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    owner_id=(
+                        context.metadata.get("owner_id", "")
                         if context is not None
                         else ""
                     ),

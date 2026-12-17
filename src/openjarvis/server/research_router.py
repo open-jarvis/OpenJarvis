@@ -25,9 +25,10 @@ import logging
 import re
 import threading
 import time
+import uuid
 from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -336,6 +337,14 @@ class ResearchRequest(BaseModel):
     model: Optional[str] = Field(
         default=None, description="Preferred planner model for this request."
     )
+    namespace: str = Field(
+        default="",
+        description="Explicit shared namespace for shared-principal research.",
+    )
+    shared_namespace: str = Field(
+        default="",
+        description="Explicit shared namespace for shared-principal research.",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +391,11 @@ async def _stream_research(
     active_engine_key: str = "",
     active_model: str = "",
     request_model: str = "",
+    namespace: str = "",
+    explicit_shared_namespace: str = "",
+    chat_id: str = "",
+    correlation_id: str = "",
+    owner_id: str = "",
 ) -> AsyncGenerator[str, None]:
     """Drive ResearchAgent on a worker thread; yield SSE frames as they land.
 
@@ -390,6 +404,32 @@ async def _stream_research(
     ``{"type": "done", "usage": {...}}``. The client can rely on always
     seeing a ``done`` frame, even when the agent never started.
     """
+    from openjarvis.tools.request_context import (
+        is_explicit_shared_namespace,
+        is_shared_personal_principal,
+    )
+
+    namespace = str(namespace or "").strip()
+    if namespace and is_shared_personal_principal(namespace):
+        explicit_shared_namespace = str(explicit_shared_namespace or "").strip()
+        if not is_explicit_shared_namespace(
+            explicit_shared_namespace,
+            requester_id=namespace,
+            owner_id=owner_id,
+        ):
+            yield _sse(
+                {
+                    "type": "error",
+                    "message": (
+                        "Shared or synthetic principals cannot research "
+                        "personal knowledge without an explicit shared namespace"
+                    ),
+                }
+            )
+            yield _sse({"type": "done", "usage": {}})
+            return
+        namespace = explicit_shared_namespace
+
     # Phase 1: setup. Failures here (planner engine down, DB locked, etc.)
     # yield error + done and return — nothing has been emitted yet so the
     # client gets a clean two-frame stream instead of a dangling connection.
@@ -423,7 +463,7 @@ async def _stream_research(
 
         agent = ResearchAgent(
             engine=engine,
-            search=HybridSearch(store, embedder),
+            search=HybridSearch(store, embedder, namespace=namespace),
             model=model,
             clarify_handler=lambda question: _WEB_CLARIFY_RESPONSE,
             on_event=on_event,
@@ -460,7 +500,15 @@ async def _stream_research(
         t0 = time.time()
         sampler.start()
         try:
-            result = agent.run(query)
+            from openjarvis.tools.request_context import request_context
+
+            with request_context(
+                requester_id=namespace,
+                chat_id=chat_id or f"rest:{namespace}",
+                correlation_id=correlation_id or uuid.uuid4().hex,
+                owner_id=str(owner_id or namespace).strip() or namespace,
+            ):
+                result = agent.run(query)
             usage_dict = dict(result.usage)
             totals = sampler.stop()
             # Persist token usage *and* GPU energy/power so /v1/telemetry/energy
@@ -580,13 +628,90 @@ async def research(req: ResearchRequest, request: Request) -> StreamingResponse:
     active_engine_key = str(getattr(request.app.state, "engine_name", "") or "")
     if active_engine is not None and not active_engine_key:
         active_engine_key = str(getattr(active_engine, "engine_id", "") or "")
+    namespace = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or ""
+    ).strip()
+    explicit_shared_namespace = str(
+        req.shared_namespace
+        or req.namespace
+        or getattr(getattr(request, "state", None), "explicit_shared_namespace", "")
+        or getattr(getattr(request, "state", None), "shared_namespace", "")
+        or getattr(getattr(request, "state", None), "namespace", "")
+        or ""
+    ).strip()
+    try:
+        headers = getattr(request, "headers", {}) or {}
+        explicit_shared_namespace = (
+            explicit_shared_namespace
+            or str(
+                headers.get("X-OpenJarvis-Shared-Namespace")
+                or headers.get("X-OpenJarvis-Namespace")
+                or ""
+            ).strip()
+        )
+    except Exception:
+        pass
+    if not namespace:
+        app_state = getattr(getattr(request, "app", None), "state", None)
+        api_key = str(getattr(app_state, "api_key", "") or "").strip()
+        if api_key:
+            raise HTTPException(
+                status_code=403,
+                detail="Authenticated requester identity is required",
+            )
+        namespace = "rest:local"
+    try:
+        from openjarvis.tools.request_context import (
+            is_explicit_shared_namespace,
+            is_shared_personal_principal,
+        )
+
+        if is_shared_personal_principal(namespace):
+            if not is_explicit_shared_namespace(
+                explicit_shared_namespace,
+                requester_id=namespace,
+                owner_id=owner_id,
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "Shared or synthetic principals cannot research "
+                        "personal knowledge without an explicit shared namespace"
+                    ),
+                )
+            namespace = explicit_shared_namespace
+    except HTTPException:
+        raise
+    chat_id = str(
+        getattr(getattr(request, "state", None), "chat_id", "") or f"rest:{namespace}"
+    ).strip()
+    correlation_id = str(
+        getattr(getattr(request, "state", None), "correlation_id", "")
+        or uuid.uuid4().hex
+    ).strip()
+    owner_id = str(
+        getattr(getattr(request, "state", None), "owner_id", "") or namespace
+    ).strip()
+    stream_kwargs: Dict[str, Any] = {
+        "active_engine": active_engine,
+        "active_engine_key": active_engine_key,
+        "active_model": active_model,
+        "request_model": req.model or "",
+        "namespace": namespace,
+        "chat_id": chat_id,
+        "correlation_id": correlation_id,
+    }
+    if owner_id and owner_id != "rest:local":
+        stream_kwargs["owner_id"] = owner_id
+    if explicit_shared_namespace:
+        stream_kwargs["explicit_shared_namespace"] = explicit_shared_namespace
     return StreamingResponse(
         _stream_research(
             req.query,
-            active_engine=active_engine,
-            active_engine_key=active_engine_key,
-            active_model=active_model,
-            request_model=req.model or "",
+            **stream_kwargs,
         ),
         media_type="text/event-stream",
         headers={

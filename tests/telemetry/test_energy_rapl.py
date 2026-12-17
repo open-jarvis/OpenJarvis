@@ -164,10 +164,13 @@ class TestSampleNormalDelta:
 
         # package delta: 600000 - 500000 = 100000 uJ = 0.1 J (cpu)
         # dram delta: 120000 - 100000 = 20000 uJ = 0.02 J
-        # total: 120000 uJ = 0.12 J
+        # Hierarchy: package rail is the top-level total; the nested DRAM
+        # subdomain is reported separately and not added again to total.
         assert result.cpu_energy_joules == pytest.approx(100000 / 1e6)
         assert result.dram_energy_joules == pytest.approx(20000 / 1e6)
-        assert result.energy_joules == pytest.approx(120000 / 1e6)
+        assert result.energy_joules == pytest.approx(100000 / 1e6)
+        assert result.soc_energy_joules == pytest.approx(100000 / 1e6)
+        assert result.basis == "rapl-domain-delta"
         assert_sample_result_basics(result, vendor="cpu_rapl", energy_method="rapl")
 
 

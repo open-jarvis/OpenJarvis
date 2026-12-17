@@ -19,7 +19,11 @@ CREATE TABLE IF NOT EXISTS scheduled_tasks (
     last_run        TEXT,
     agent           TEXT    NOT NULL DEFAULT 'simple',
     tools           TEXT    NOT NULL DEFAULT '',
-    metadata        TEXT    NOT NULL DEFAULT '{}'
+    metadata        TEXT    NOT NULL DEFAULT '{}',
+    requester_id    TEXT    NOT NULL DEFAULT '',
+    owner_id        TEXT    NOT NULL DEFAULT '',
+    chat_id         TEXT    NOT NULL DEFAULT '',
+    correlation_id  TEXT    NOT NULL DEFAULT ''
 );
 """
 
@@ -38,8 +42,9 @@ CREATE TABLE IF NOT EXISTS task_run_logs (
 _INSERT_TASK = """\
 INSERT OR REPLACE INTO scheduled_tasks
     (id, prompt, schedule_type, schedule_value, context_mode,
-     status, next_run, last_run, agent, tools, metadata)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     status, next_run, last_run, agent, tools, metadata,
+     requester_id, owner_id, chat_id, correlation_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_LOG = """\
@@ -58,6 +63,43 @@ class SchedulerStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute(_CREATE_TASKS_TABLE)
         self._conn.execute(_CREATE_LOGS_TABLE)
+        existing_columns = {
+            row["name"]
+            for row in self._conn.execute(
+                "PRAGMA table_info(scheduled_tasks)"
+            ).fetchall()
+        }
+        for column_name, column_sql in (
+            ("requester_id", "TEXT NOT NULL DEFAULT ''"),
+            ("owner_id", "TEXT NOT NULL DEFAULT ''"),
+            ("chat_id", "TEXT NOT NULL DEFAULT ''"),
+            ("correlation_id", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column_name not in existing_columns:
+                self._conn.execute(
+                    f"ALTER TABLE scheduled_tasks ADD COLUMN {column_name} {column_sql}"
+                )
+        self._conn.commit()
+        # Legacy scheduled rows have only requester identity.  Backfill owner
+        # exactly from that persisted requester, without inferring a keyholder.
+        self._conn.execute(
+            "UPDATE scheduled_tasks SET owner_id = requester_id "
+            "WHERE (owner_id IS NULL OR TRIM(owner_id) = '') "
+            "AND requester_id IS NOT NULL AND TRIM(requester_id) != ''"
+        )
+        # Legacy rows without either identity cannot be assigned a keyholder.
+        # Use explicit local/system ownership for fail-closed compatibility.
+        self._conn.execute(
+            "UPDATE scheduled_tasks "
+            "SET requester_id = 'rest:local', owner_id = 'rest:local' "
+            "WHERE (requester_id IS NULL OR TRIM(requester_id) = '') "
+            "AND (owner_id IS NULL OR TRIM(owner_id) = '')"
+        )
+        self._conn.execute(
+            "UPDATE scheduled_tasks SET requester_id = owner_id "
+            "WHERE (requester_id IS NULL OR TRIM(requester_id) = '') "
+            "AND owner_id IS NOT NULL AND TRIM(owner_id) != ''"
+        )
         self._conn.commit()
 
     # -- Task CRUD -----------------------------------------------------------
@@ -78,20 +120,49 @@ class SchedulerStore:
                 task.get("agent", "simple"),
                 task.get("tools", ""),
                 json.dumps(task.get("metadata", {})),
+                str(task.get("requester_id") or "").strip(),
+                str(task.get("owner_id") or "").strip(),
+                str(task.get("chat_id") or "").strip(),
+                str(task.get("correlation_id") or "").strip(),
             ),
         )
         self._conn.commit()
 
-    def get_task(self, task_id: str) -> Optional[Dict[str, Any]]:
+    def get_task(
+        self,
+        task_id: str,
+        *,
+        requester_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
         """Retrieve a single task by ID, or ``None`` if not found."""
         row = self._conn.execute(
             "SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,)
         ).fetchone()
         if row is None:
             return None
-        return self._row_to_dict(row)
+        task = self._row_to_dict(row)
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if requester_id.startswith("rest:key:"):
+                return None
+            task_requester = str(task.get("requester_id") or "").strip()
+            if not task_requester:
+                metadata = dict(task.get("metadata", {}) or {})
+                task_requester = str(
+                    metadata.get("_openjarvis_requester_id")
+                    or metadata.get("requester_id")
+                    or ""
+                ).strip()
+            if not task_requester or task_requester != requester_id:
+                return None
+        return task
 
-    def list_tasks(self, status: Optional[str] = None) -> List[Dict[str, Any]]:
+    def list_tasks(
+        self,
+        status: Optional[str] = None,
+        *,
+        requester_id: str = "",
+    ) -> List[Dict[str, Any]]:
         """Return all tasks, optionally filtered by *status*."""
         if status is not None:
             rows = self._conn.execute(
@@ -99,7 +170,25 @@ class SchedulerStore:
             ).fetchall()
         else:
             rows = self._conn.execute("SELECT * FROM scheduled_tasks").fetchall()
-        return [self._row_to_dict(r) for r in rows]
+        tasks = [self._row_to_dict(r) for r in rows]
+        requester_id = str(requester_id or "").strip()
+        if requester_id:
+            if requester_id.startswith("rest:key:"):
+                return []
+            filtered: List[Dict[str, Any]] = []
+            for task in tasks:
+                task_requester = str(task.get("requester_id") or "").strip()
+                if not task_requester:
+                    metadata = dict(task.get("metadata", {}) or {})
+                    task_requester = str(
+                        metadata.get("_openjarvis_requester_id")
+                        or metadata.get("requester_id")
+                        or ""
+                    ).strip()
+                if task_requester == requester_id:
+                    filtered.append(task)
+            return filtered
+        return tasks
 
     def get_due_tasks(self, now_iso: str) -> List[Dict[str, Any]]:
         """Return active tasks whose ``next_run`` is at or before *now_iso*."""

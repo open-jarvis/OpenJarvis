@@ -206,7 +206,16 @@ class AgentExecutor:
         )
         return agent.run(input_text)
 
-    def execute_tick(self, agent_id: str, *, lock_already_held: bool = False) -> None:
+    def execute_tick(
+        self,
+        agent_id: str,
+        *,
+        lock_already_held: bool = False,
+        requester_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
+        owner_id: str = "",
+    ) -> None:
         """Run one tick for the given agent.
 
         1. Acquire concurrency guard (start_tick)
@@ -221,6 +230,82 @@ class AgentExecutor:
         guard — bailing out with no end_tick(), leaving the agent stuck in
         ``status='running'`` forever.
         """
+        agent = self._manager.get_agent(agent_id)
+        if agent is None:
+            logger.error("Agent %s not found", agent_id)
+            return
+
+        config = agent.get("config", {}) or {}
+        owner_id = str(owner_id or "").strip()
+        if not owner_id:
+            owner_id = str(
+                agent.get("owner_id")
+                or config.get("_openjarvis_owner_id")
+                or config.get("_openjarvis_requester_id")
+                or ""
+            ).strip()
+        if not owner_id:
+            owner_id = "rest:local"
+
+        from openjarvis.tools.request_context import (
+            get_chat_id,
+            get_correlation_id,
+            get_requester_id,
+            is_shared_personal_principal,
+            request_context,
+        )
+
+        explicit_requester_id = str(requester_id or "").strip()
+        requester_id = explicit_requester_id
+        chat_id = str(chat_id or "").strip()
+        correlation_id = str(correlation_id or "").strip()
+        if not requester_id:
+            requester_id = str(get_requester_id() or "").strip()
+        if not requester_id:
+            requester_id = owner_id
+        if not chat_id:
+            chat_id = str(get_chat_id() or "").strip()
+        if not chat_id:
+            chat_id = str(config.get("_openjarvis_chat_id") or "").strip()
+        if not chat_id:
+            chat_id = f"rest:{requester_id}"
+        if not correlation_id:
+            correlation_id = str(get_correlation_id() or "").strip()
+        if not correlation_id:
+            correlation_id = str(config.get("_openjarvis_correlation_id") or "").strip()
+        if not correlation_id:
+            import uuid
+
+            correlation_id = uuid.uuid4().hex
+
+        if is_shared_personal_principal(requester_id):
+            try:
+                self._manager.end_tick(agent_id)
+            except Exception:
+                pass
+            logger.warning(
+                "Refusing managed-agent tick for shared or synthetic principal"
+            )
+            return
+        if owner_id and owner_id != "rest:local" and requester_id != owner_id:
+            authorized_agent = None
+            try:
+                authorized_agent = self._manager.get_agent(
+                    agent_id,
+                    requester_id=requester_id,
+                )
+            except Exception:
+                authorized_agent = None
+            if authorized_agent is None:
+                try:
+                    self._manager.end_tick(agent_id)
+                except Exception:
+                    pass
+                logger.warning(
+                    "Refusing managed-agent tick for non-owner requester",
+                )
+                return
+
         if lock_already_held:
             self._set_activity(agent_id, "Preparing tick...")
         else:
@@ -231,16 +316,95 @@ class AgentExecutor:
                 logger.warning("Agent %s already running, skipping tick", agent_id)
                 return
 
-        agent = self._manager.get_agent(agent_id)
-        if agent is None:
-            logger.error("Agent %s not found", agent_id)
-            return
+        if requester_id:
+            pending = self._manager.get_pending_messages(
+                agent_id,
+                requester_id=requester_id,
+            )
+            # An explicit tick identity is authoritative.  Pending messages
+            # for other principals are excluded in _invoke_agent().
+            chat_id = chat_id or f"rest:{requester_id}"
+            if not explicit_requester_id and not get_requester_id():
+                ownerless_pending = getattr(
+                    self._manager,
+                    "get_ownerless_pending_messages",
+                    lambda _agent_id: [],
+                )(agent_id)
+                if ownerless_pending:
+                    tick_identity_error = FatalError(
+                        "Pending agent messages have missing requester identity"
+                    )
+                else:
+                    tick_identity_error = None
+        else:
+            pending = self._manager.get_pending_messages(agent_id)
+        if requester_id:
+            pass
+        elif pending:
+            requester_values = {
+                str(message.get("requester_id") or "").strip() for message in pending
+            }
+            if len(requester_values) != 1 or "" in requester_values:
+                tick_identity_error = FatalError(
+                    "Pending agent messages have missing or conflicting "
+                    "requester identities"
+                )
+            else:
+                tick_identity_error = None
+                requester_id = next(iter(requester_values))
+                oldest = pending[0]
+                chat_id = (
+                    str(chat_id or "").strip()
+                    or str(oldest.get("chat_id") or "").strip()
+                    or f"rest:{requester_id}"
+                )
+        else:
+            tick_identity_error = None
+            context_requester_id = get_requester_id()
+            if context_requester_id:
+                requester_id = context_requester_id
+            else:
+                config = agent.get("config", {}) or {}
+                requester_id = str(
+                    config.get("_openjarvis_requester_id", "") or "rest:local"
+                ).strip()
+            chat_id = str(chat_id or "").strip()
+            if not chat_id:
+                chat_id = get_chat_id()
+            if not chat_id:
+                config = agent.get("config", {}) or {}
+                chat_id = str(config.get("_openjarvis_chat_id", "") or "").strip()
+            if not chat_id:
+                chat_id = f"rest:{requester_id}"
+
+        if correlation_id:
+            pass
+        elif pending:
+            correlation_id = str(pending[0].get("correlation_id") or "").strip()
+        else:
+            correlation_id = get_correlation_id()
+            if not correlation_id:
+                correlation_id = str(
+                    (agent.get("config", {}) or {}).get(
+                        "_openjarvis_correlation_id",
+                        "",
+                    )
+                    or ""
+                ).strip()
+        if not correlation_id:
+            import uuid
+
+            correlation_id = uuid.uuid4().hex
 
         self._bus.publish(
             EventType.AGENT_TICK_START,
             {
                 "agent_id": agent_id,
                 "agent_name": agent["name"],
+                "requester_id": requester_id,
+                "chat_id": chat_id,
+                "correlation_id": correlation_id,
+                "owner_id": owner_id,
             },
         )
 
@@ -287,30 +451,45 @@ class AgentExecutor:
         error_info = None
 
         try:
-            result = self._run_with_retries(agent)
-        except AgentTickError as e:
-            error_info = e
+            if "tick_identity_error" in locals() and tick_identity_error is not None:
+                error_info = tick_identity_error
+            else:
+                with request_context(
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=owner_id,
+                ):
+                    result = self._run_with_retries(agent)
+        except AgentTickError as exc:
+            error_info = exc
         finally:
-            self._bus.unsubscribe(EventType.TOOL_CALL_START, _on_activity)
-            self._bus.unsubscribe(EventType.INFERENCE_START, _on_activity)
+            with request_context(
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=owner_id,
+            ):
+                self._bus.unsubscribe(EventType.TOOL_CALL_START, _on_activity)
+                self._bus.unsubscribe(EventType.INFERENCE_START, _on_activity)
 
-            if self._trace_store:
-                self._bus.unsubscribe(EventType.TOOL_CALL_START, _on_tool_start)
-                self._bus.unsubscribe(EventType.TOOL_CALL_END, _on_tool_end)
+                if self._trace_store:
+                    self._bus.unsubscribe(EventType.TOOL_CALL_START, _on_tool_start)
+                    self._bus.unsubscribe(EventType.TOOL_CALL_END, _on_tool_end)
 
-            tick_duration = time.time() - tick_start
-            self._finalize_tick(agent_id, result, error_info, tick_duration)
+                tick_duration = time.time() - tick_start
+                self._finalize_tick(agent_id, result, error_info, tick_duration)
 
-            if self._trace_store:
-                self._save_trace(
-                    agent_id,
-                    agent,
-                    result,
-                    error_info,
-                    tick_start,
-                    tick_duration,
-                    trace_steps,
-                )
+                if self._trace_store:
+                    self._save_trace(
+                        agent_id,
+                        agent,
+                        result,
+                        error_info,
+                        tick_start,
+                        tick_duration,
+                        trace_steps,
+                    )
 
     def _run_with_retries(self, agent: dict) -> AgentResult:
         """Invoke the agent, retrying on RetryableError up to _MAX_RETRIES."""
@@ -667,12 +846,32 @@ class AgentExecutor:
         else:
             base = tick_note or "Continue your assigned task."
             input_text = f"Current date: {today}\n\n{base}"
-        pending = self._manager.get_pending_messages(agent["id"])
+        from openjarvis.tools.request_context import (
+            get_chat_id,
+            get_correlation_id,
+            get_owner_id,
+            get_requester_id,
+        )
+
+        tick_requester_id = get_requester_id()
+        tick_chat_id = get_chat_id()
+        tick_correlation_id = get_correlation_id()
+        tick_owner_id = get_owner_id()
+        if tick_requester_id:
+            pending = self._manager.get_pending_messages(
+                agent["id"],
+                requester_id=tick_requester_id,
+            )
+        else:
+            pending = self._manager.get_pending_messages(agent["id"])
         if pending:
             user_msgs = "\n".join(f"User: {m['content']}" for m in pending)
             input_text = f"{input_text}\n\nNew instructions:\n{user_msgs}"
             for m in pending:
-                self._manager.mark_message_delivered(m["id"])
+                self._manager.mark_message_delivered(
+                    m["id"],
+                    requester_id=tick_requester_id,
+                )
             logger.info(
                 "Agent %s: delivering %d pending message(s)",
                 agent["name"],
@@ -691,7 +890,18 @@ class AgentExecutor:
         # Build AgentContext with memory results from FTS5 backend
         from openjarvis.agents._stubs import AgentContext
 
-        agent_ctx = AgentContext()
+        agent_ctx = AgentContext(
+            requester_id=tick_requester_id,
+            chat_id=tick_chat_id,
+            correlation_id=tick_correlation_id,
+            owner_id=tick_owner_id,
+            metadata={
+                "requester_id": tick_requester_id,
+                "chat_id": tick_chat_id,
+                "correlation_id": tick_correlation_id,
+                "owner_id": tick_owner_id,
+            },
+        )
         memory_results = []
 
         if (
@@ -699,6 +909,7 @@ class AgentExecutor:
             and getattr(self._system, "memory_backend", None)
             and getattr(self._system, "config", None)
             and self._system.config.agent.context_from_memory
+            and tick_requester_id
         ):
             try:
                 from openjarvis.tools.storage.context import (
@@ -723,9 +934,20 @@ class AgentExecutor:
                     results = self._system.memory_backend.retrieve(
                         query,
                         top_k=ctx_cfg.top_k,
+                        namespace=tick_requester_id,
                     )
                     memory_results = [
-                        r for r in results if r.score >= ctx_cfg.min_score
+                        r
+                        for r in results
+                        if r.score >= ctx_cfg.min_score
+                        and str(
+                            (getattr(r, "metadata", {}) or {}).get(
+                                "_openjarvis_namespace",
+                                "",
+                            )
+                            or ""
+                        ).strip()
+                        == tick_requester_id
                     ]
                     if memory_results:
                         # Prepend retrieved context to input for agents
@@ -812,6 +1034,23 @@ class AgentExecutor:
         duration: float,
     ) -> None:
         """Update agent state after tick completion or failure."""
+        try:
+            from openjarvis.tools.request_context import (
+                get_chat_id,
+                get_correlation_id,
+                get_owner_id,
+                get_requester_id,
+            )
+
+            event_requester_id = get_requester_id()
+            event_chat_id = get_chat_id()
+            event_correlation_id = get_correlation_id()
+            event_owner_id = get_owner_id()
+        except Exception:
+            event_requester_id = ""
+            event_chat_id = ""
+            event_correlation_id = ""
+            event_owner_id = ""
         self._set_activity(agent_id, "Finalizing...")
         if error is None:
             # Success
@@ -853,10 +1092,31 @@ class AgentExecutor:
                 # message keeps the complete report. The old [:2000] slices
                 # double-truncated and cut findings off mid-sentence.
                 self._manager.update_summary_memory(agent_id, result.content)
+                try:
+                    from openjarvis.tools.request_context import (
+                        get_chat_id,
+                        get_correlation_id,
+                        get_owner_id,
+                        get_requester_id,
+                    )
+
+                    response_requester_id = get_requester_id()
+                    response_chat_id = get_chat_id()
+                    response_correlation_id = get_correlation_id()
+                    response_owner_id = get_owner_id()
+                except Exception:
+                    response_requester_id = ""
+                    response_chat_id = ""
+                    response_correlation_id = ""
+                    response_owner_id = ""
                 self._manager.store_agent_response(
                     agent_id,
                     result.content,
                     tool_calls=_tool_calls_for_storage(result),
+                    requester_id=response_requester_id,
+                    owner_id=response_owner_id,
+                    chat_id=response_chat_id,
+                    correlation_id=response_correlation_id,
                 )
 
             # Budget enforcement (post-tick check)
@@ -884,6 +1144,10 @@ class AgentExecutor:
                             "total_tokens": agent_data["total_tokens"],
                             "max_cost": max_cost,
                             "max_tokens": max_tokens,
+                            "requester_id": event_requester_id,
+                            "chat_id": event_chat_id,
+                            "correlation_id": event_correlation_id,
+                            "owner_id": event_owner_id,
                         },
                     )
             self._bus.publish(
@@ -892,6 +1156,10 @@ class AgentExecutor:
                     "agent_id": agent_id,
                     "duration": duration,
                     "status": "ok",
+                    "requester_id": event_requester_id,
+                    "chat_id": event_chat_id,
+                    "correlation_id": event_correlation_id,
+                    "owner_id": event_owner_id,
                 },
             )
         elif isinstance(error, EscalateError):
@@ -910,6 +1178,10 @@ class AgentExecutor:
                     "error": str(error),
                     "error_type": "escalate",
                     "duration": duration,
+                    "requester_id": event_requester_id,
+                    "chat_id": event_chat_id,
+                    "correlation_id": event_correlation_id,
+                    "owner_id": event_owner_id,
                 },
             )
         else:
@@ -936,6 +1208,10 @@ class AgentExecutor:
                         else "retryable_exhausted"
                     ),
                     "duration": duration,
+                    "requester_id": event_requester_id,
+                    "chat_id": event_chat_id,
+                    "correlation_id": event_correlation_id,
+                    "owner_id": event_owner_id,
                 },
             )
 

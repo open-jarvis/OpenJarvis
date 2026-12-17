@@ -84,12 +84,36 @@ class ScheduleTaskTool(BaseTool):
                 success=False,
             )
         try:
+            from openjarvis.tools.request_context import (
+                get_chat_id,
+                get_correlation_id,
+                get_owner_id,
+                get_requester_id,
+                is_shared_personal_principal,
+            )
+
+            requester_id = get_requester_id() or "rest:local"
+            owner_id = get_owner_id() or requester_id
+            if is_shared_personal_principal(requester_id) or (
+                owner_id and is_shared_personal_principal(owner_id)
+            ):
+                return ToolResult(
+                    tool_name="schedule_task",
+                    content="Shared API-key principals cannot schedule personal tasks.",
+                    success=False,
+                )
+            chat_id = get_chat_id() or f"rest:{requester_id}"
+            correlation_id = get_correlation_id()
             task = self._scheduler.create_task(
                 prompt=prompt,
                 schedule_type=schedule_type,
                 schedule_value=schedule_value,
                 agent=params.get("agent", "simple"),
                 tools=params.get("tools", ""),
+                requester_id=requester_id,
+                owner_id=owner_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
             )
             return ToolResult(
                 tool_name="schedule_task",
@@ -145,8 +169,26 @@ class ListScheduledTasksTool(BaseTool):
                 success=False,
             )
         try:
+            from openjarvis.tools.request_context import (
+                get_requester_id,
+                is_shared_personal_principal,
+            )
+
+            requester_id = get_requester_id() or "rest:local"
+            if is_shared_personal_principal(requester_id):
+                return ToolResult(
+                    tool_name="list_scheduled_tasks",
+                    content=(
+                        "Shared API-key principals cannot list "
+                        "personal scheduled tasks."
+                    ),
+                    success=False,
+                )
             status = params.get("status")
-            tasks = self._scheduler.list_tasks(status=status)
+            tasks = self._scheduler.list_tasks(
+                status=status,
+                requester_id=requester_id,
+            )
             items = [t.to_dict() for t in tasks]
             return ToolResult(
                 tool_name="list_scheduled_tasks",
@@ -201,7 +243,22 @@ class PauseScheduledTaskTool(BaseTool):
                 success=False,
             )
         try:
-            self._scheduler.pause_task(task_id)
+            from openjarvis.tools.request_context import (
+                get_requester_id,
+                is_shared_personal_principal,
+            )
+
+            requester_id = get_requester_id() or "rest:local"
+            if is_shared_personal_principal(requester_id):
+                return ToolResult(
+                    tool_name="pause_scheduled_task",
+                    content=(
+                        "Shared API-key principals cannot mutate "
+                        "personal scheduled tasks."
+                    ),
+                    success=False,
+                )
+            self._scheduler.pause_task(task_id, requester_id=requester_id)
             return ToolResult(
                 tool_name="pause_scheduled_task",
                 content=f"Task {task_id} paused.",
@@ -261,7 +318,22 @@ class ResumeScheduledTaskTool(BaseTool):
                 success=False,
             )
         try:
-            self._scheduler.resume_task(task_id)
+            from openjarvis.tools.request_context import (
+                get_requester_id,
+                is_shared_personal_principal,
+            )
+
+            requester_id = get_requester_id() or "rest:local"
+            if is_shared_personal_principal(requester_id):
+                return ToolResult(
+                    tool_name="resume_scheduled_task",
+                    content=(
+                        "Shared API-key principals cannot mutate "
+                        "personal scheduled tasks."
+                    ),
+                    success=False,
+                )
+            self._scheduler.resume_task(task_id, requester_id=requester_id)
             return ToolResult(
                 tool_name="resume_scheduled_task",
                 content=f"Task {task_id} resumed.",
@@ -321,7 +393,22 @@ class CancelScheduledTaskTool(BaseTool):
                 success=False,
             )
         try:
-            self._scheduler.cancel_task(task_id)
+            from openjarvis.tools.request_context import (
+                get_requester_id,
+                is_shared_personal_principal,
+            )
+
+            requester_id = get_requester_id() or "rest:local"
+            if is_shared_personal_principal(requester_id):
+                return ToolResult(
+                    tool_name="cancel_scheduled_task",
+                    content=(
+                        "Shared API-key principals cannot mutate "
+                        "personal scheduled tasks."
+                    ),
+                    success=False,
+                )
+            self._scheduler.cancel_task(task_id, requester_id=requester_id)
             return ToolResult(
                 tool_name="cancel_scheduled_task",
                 content=f"Task {task_id} cancelled.",

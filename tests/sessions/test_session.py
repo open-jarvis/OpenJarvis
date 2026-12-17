@@ -54,11 +54,54 @@ class TestSessionStore:
         assert session.identity.user_id == "user1"
         store.close()
 
+    def test_legacy_session_fails_closed_without_explicit_owner(self, tmp_path):
+        store = self._make_store(tmp_path)
+        with store._db_lock:
+            store._conn.execute(
+                "INSERT INTO sessions "
+                "(session_id, user_id, owner_id, display_name, channel_ids, "
+                " created_at, last_activity, metadata) "
+                "VALUES (?, ?, NULL, '', '{}', ?, ?, '{}')",
+                ("legacy-session", "alice", 1.0, 1.0),
+            )
+            store._conn.commit()
+
+        assert store.get_for_requester("legacy-session", "alice") is None
+        assert all(
+            item.session_id != "legacy-session"
+            for item in store.list_for_requester("alice")
+        )
+        store.close()
+
     def test_get_existing_session(self, tmp_path):
         store = self._make_store(tmp_path)
         s1 = store.get_or_create("user1")
         s2 = store.get_or_create("user1")
         assert s1.session_id == s2.session_id
+        store.close()
+
+    def test_owner_mismatch_rejected_for_get_and_append(self, tmp_path):
+        store = self._make_store(tmp_path)
+        session = store.get_or_create(
+            "alice",
+            owner_id="alice",
+        )
+
+        assert store.get(session.session_id, requester_id="bob") is None
+        assert (
+            store.get(
+                session.session_id,
+                owner_id="bob",
+            )
+            is None
+        )
+        with pytest.raises(PermissionError):
+            store.save_message(
+                session.session_id,
+                "user",
+                "cross-owner",
+                requester_id="bob",
+            )
         store.close()
 
     def test_save_message(self, tmp_path):

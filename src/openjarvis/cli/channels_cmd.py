@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import sys
-
 import click
 from rich.console import Console
 from rich.table import Table
@@ -48,9 +46,21 @@ def channels_status() -> None:
     default=True,
     help="Run in background.",
 )
+@click.option(
+    "--allowed-chat-ids",
+    default="",
+    help="Comma-separated iMessage chat IDs.",
+)
+@click.option(
+    "--allowed-senders",
+    default="",
+    help="Comma-separated iMessage sender IDs.",
+)
 def imessage_start(
     chat_identifier: str,
     background: bool,
+    allowed_chat_ids: str,
+    allowed_senders: str,
 ) -> None:
     """Start the iMessage daemon for CHAT_IDENTIFIER.
 
@@ -59,6 +69,7 @@ def imessage_start(
     from openjarvis.channels.imessage_daemon import (
         is_running,
         run_daemon,
+        start_daemon,
     )
 
     console = Console()
@@ -68,23 +79,15 @@ def imessage_start(
         return
 
     if background:
-        import subprocess
-
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "openjarvis.channels.imessage_daemon",
-                "--chat",
-                chat_identifier,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
+        pid = start_daemon(
+            chat_identifier=chat_identifier,
+            owner_id="rest:local",
+            allowed_chat_ids=allowed_chat_ids,
+            allowed_senders=allowed_senders,
         )
         console.print(
             f"[green]iMessage daemon started[/green] "
-            f"(PID {proc.pid})\n"
+            f"(PID {pid})\n"
             f"Monitoring: {chat_identifier}\n"
             "Text this contact from your iPhone "
             "to chat with the agent."
@@ -103,6 +106,7 @@ def imessage_start(
         )
         from openjarvis.connectors.store import KnowledgeStore
         from openjarvis.core.config import load_config
+        from openjarvis.core.credentials import inject_credentials
         from openjarvis.core.events import EventBus
         from openjarvis.engine.ollama import OllamaEngine
         from openjarvis.security import setup_security
@@ -115,6 +119,7 @@ def imessage_start(
         from openjarvis.tools.scan_chunks import ScanChunksTool
         from openjarvis.tools.think import ThinkTool
 
+        inject_credentials()
         config = load_config()
         bus = EventBus(record_history=False)
         security = setup_security(config, OllamaEngine(), bus)
@@ -142,12 +147,18 @@ def imessage_start(
         )
 
         def handler(text: str) -> str:
+            # run_daemon() supplies the native sender as requester, while the
+            # configured owner remains separate.  Do not replace that context
+            # with the monitored chat identifier.
             result = agent.run(text)
             return result.content or "No results found."
 
         run_daemon(
             chat_identifier=chat_identifier,
             handler=handler,
+            owner_id="rest:local",
+            allowed_chat_ids=allowed_chat_ids,
+            allowed_senders=allowed_senders,
         )
 
 

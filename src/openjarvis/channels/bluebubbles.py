@@ -40,10 +40,22 @@ class BlueBubblesChannel(BaseChannel):
         *,
         password: str = "",
         bus: Optional[EventBus] = None,
+        allowed_chat_ids: str = "",
+        allowed_user_ids: str = "",
+        allowed_senders: str = "",
     ) -> None:
         self._url = url or os.environ.get("BLUEBUBBLES_URL", "")
         self._password = password or os.environ.get("BLUEBUBBLES_PASSWORD", "")
         self._bus = bus
+        self._allowed_chat_ids = str(
+            allowed_chat_ids or os.environ.get("BLUEBUBBLES_ALLOWED_CHAT_IDS", "")
+        ).strip()
+        self._allowed_user_ids = str(
+            allowed_user_ids or os.environ.get("BLUEBUBBLES_ALLOWED_USER_IDS", "")
+        ).strip()
+        self._allowed_senders = str(
+            allowed_senders or os.environ.get("BLUEBUBBLES_ALLOWED_SENDERS", "")
+        ).strip()
         self._handlers: List[ChannelHandler] = []
         self._status = ChannelStatus.DISCONNECTED
 

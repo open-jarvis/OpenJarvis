@@ -78,7 +78,7 @@ class OperatorManager:
 
         # Check if already active
         try:
-            existing = scheduler.list_tasks()
+            existing = scheduler.list_tasks(requester_id="rest:local")
             for t in existing:
                 if t.id == task_id and t.status == "active":
                     logger.info("Operator %s already active", operator_id)
@@ -103,6 +103,9 @@ class OperatorManager:
             agent="operative",
             tools=tools_str,
             metadata=metadata,
+            requester_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="operator-" + operator_id,
         )
 
         # Override the random ID with our deterministic one
@@ -119,7 +122,7 @@ class OperatorManager:
             raise RuntimeError("TaskScheduler not available.")
         task_id = f"operator:{operator_id}"
         try:
-            scheduler.cancel_task(task_id)
+            scheduler.cancel_task(task_id, requester_id="rest:local")
             logger.info("Deactivated operator %s", operator_id)
         except KeyError:
             logger.warning("No active task for operator %s", operator_id)
@@ -129,7 +132,10 @@ class OperatorManager:
         scheduler = self._system.scheduler
         if scheduler is None:
             raise RuntimeError("TaskScheduler not available.")
-        scheduler.pause_task(f"operator:{operator_id}")
+        scheduler.pause_task(
+            f"operator:{operator_id}",
+            requester_id="rest:local",
+        )
         logger.info("Paused operator %s", operator_id)
 
     def resume(self, operator_id: str) -> None:
@@ -137,7 +143,10 @@ class OperatorManager:
         scheduler = self._system.scheduler
         if scheduler is None:
             raise RuntimeError("TaskScheduler not available.")
-        scheduler.resume_task(f"operator:{operator_id}")
+        scheduler.resume_task(
+            f"operator:{operator_id}",
+            requester_id="rest:local",
+        )
         logger.info("Resumed operator %s", operator_id)
 
     def status(self) -> List[Dict[str, Any]]:
@@ -163,7 +172,7 @@ class OperatorManager:
             if scheduler is not None:
                 task_id = f"operator:{op_id}"
                 try:
-                    tasks = scheduler.list_tasks()
+                    tasks = scheduler.list_tasks(requester_id="rest:local")
                     for t in tasks:
                         if t.id == task_id:
                             info["status"] = t.status
@@ -185,14 +194,24 @@ class OperatorManager:
             raise KeyError(f"Operator not registered: {operator_id}")
 
         tools_list = manifest.tools if manifest.tools else None
-        result = self._system.ask(
-            _TICK_PROMPT,
-            agent="operative",
-            tools=tools_list,
-            system_prompt=manifest.system_prompt,
-            operator_id=operator_id,
-            temperature=manifest.temperature,
-        )
+        from openjarvis.tools.request_context import request_context
+
+        with request_context(
+            requester_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id=f"operator-{operator_id}",
+        ):
+            result = self._system.ask(
+                _TICK_PROMPT,
+                agent="operative",
+                tools=tools_list,
+                system_prompt=manifest.system_prompt,
+                operator_id=operator_id,
+                temperature=manifest.temperature,
+                requester_id="rest:local",
+                chat_id="rest:rest:local",
+                correlation_id=f"operator-{operator_id}",
+            )
         if isinstance(result, dict):
             return result.get("content", str(result))
         return str(result)

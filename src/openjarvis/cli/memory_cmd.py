@@ -107,7 +107,14 @@ def index(
                 description="Replacing sources...",
                 console=console,
             ):
-                replace_source(source, documents)
+                try:
+                    replace_source(
+                        source,
+                        documents,
+                        namespace="rest:local",
+                    )
+                except TypeError:
+                    replace_source(source, documents)
         else:
             for chunk in track(
                 chunks,
@@ -120,6 +127,7 @@ def index(
                     metadata={
                         "offset": chunk.offset,
                         "index": chunk.index,
+                        "_openjarvis_namespace": "rest:local",
                     },
                 )
     finally:
@@ -161,7 +169,11 @@ def search(
 
     mem = _get_backend(backend)
     try:
-        results = mem.retrieve(query_text, top_k=top_k)
+        results = mem.retrieve(
+            query_text,
+            top_k=top_k,
+            namespace="rest:local",
+        )
     finally:
         if hasattr(mem, "close"):
             mem.close()
@@ -210,7 +222,7 @@ def list_facts() -> None:
     console = Console()
 
     store = _get_fact_store()
-    facts = store.list()
+    facts = store.list(namespace="rest:local")
     if not facts:
         console.print("[yellow]No memory facts stored yet.[/yellow]")
         return
@@ -250,7 +262,7 @@ def trust_fact(index: int) -> None:
     console = Console()
 
     store = _get_fact_store()
-    facts = store.list()
+    facts = store.list(namespace="rest:local")
     if not 1 <= index <= len(facts):
         console.print(
             f"[red]No fact #{index}.[/red] "
@@ -262,7 +274,11 @@ def trust_fact(index: int) -> None:
     if fact.trusted_for_recall:
         console.print(f"[yellow]Fact #{index} is already recallable.[/yellow]")
         return
-    if not store.promote_reviewed(index - 1, fact.text):
+    if not store.promote_reviewed(
+        index - 1,
+        fact.text,
+        namespace="rest:local",
+    ):
         console.print(f"[red]Could not update fact #{index}.[/red]")
         raise SystemExit(1)
     console.print(f"[green]Fact #{index} is now trusted for recall:[/green]")
@@ -282,7 +298,7 @@ def clear(yes: bool) -> None:
     console = Console()
 
     store = _get_fact_store()
-    count = store.count()
+    count = store.count(namespace="rest:local")
     if count == 0:
         console.print("[yellow]No memory facts to clear.[/yellow]")
         return
@@ -292,7 +308,7 @@ def clear(yes: bool) -> None:
             console.print("[dim]Aborted.[/dim]")
             return
 
-    removed = store.clear()
+    removed = store.clear(namespace="rest:local")
     console.print(f"[green]Cleared {removed} memory fact(s).[/green]")
 
 
@@ -311,7 +327,10 @@ def stats(backend: str | None) -> None:
     try:
         count = 0
         if hasattr(mem, "count"):
-            count = mem.count()
+            try:
+                count = mem.count(namespace="rest:local")
+            except TypeError:
+                count = mem.count()
 
         table = Table(title="Memory Statistics")
         table.add_column("Property", style="cyan")

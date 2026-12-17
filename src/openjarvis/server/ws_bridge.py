@@ -73,6 +73,11 @@ def create_ws_router(event_bus: EventBus) -> Any:
             # Closing before accept rejects the HTTP upgrade request.
             await websocket.close(code=1008)
             return
+        if expected_key:
+            # A shared bearer API key cannot identify a requester and must not
+            # receive cross-user tool/trace broadcasts.
+            await websocket.close(code=1008)
+            return
         await websocket.accept(subprotocol=subprotocol)
         # Parse agent_id filter from query string
         agent_id = websocket.query_params.get("agent_id")

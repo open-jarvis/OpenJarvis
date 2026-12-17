@@ -37,9 +37,21 @@ CREATE TABLE IF NOT EXISTS traces (
     ended_at             REAL    NOT NULL DEFAULT 0.0,
     total_tokens         INTEGER NOT NULL DEFAULT 0,
     total_latency_seconds REAL   NOT NULL DEFAULT 0.0,
+    owner_id             TEXT    NOT NULL DEFAULT 'rest:local',
+    requester_id         TEXT    NOT NULL DEFAULT 'rest:local',
     metadata             TEXT    NOT NULL DEFAULT '{}',
     messages             TEXT    NOT NULL DEFAULT '[]'
 );
+"""
+
+_CREATE_OWNER_STARTED_INDEX = """\
+CREATE INDEX IF NOT EXISTS idx_traces_owner_started
+ON traces(owner_id, started_at DESC);
+"""
+
+_CREATE_REQUESTER_STARTED_INDEX = """\
+CREATE INDEX IF NOT EXISTS idx_traces_requester_started
+ON traces(requester_id, started_at DESC);
 """
 
 _CREATE_STEPS = """\
@@ -104,8 +116,9 @@ _INSERT_TRACE = """\
 INSERT INTO traces (
     trace_id, query, agent, model, engine, result,
     outcome, feedback, started_at, ended_at,
-    total_tokens, total_latency_seconds, metadata, messages
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    total_tokens, total_latency_seconds, owner_id, requester_id,
+    metadata, messages
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 _INSERT_STEP = """\
@@ -114,6 +127,29 @@ INSERT INTO trace_steps (
     duration_seconds, input, output, metadata
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 """
+
+_LOCAL_REQUESTER_ID = "rest:local"
+
+_TRACE_SELECT_COLUMNS = ", ".join(
+    [
+        "trace_id",
+        "query",
+        "agent",
+        "model",
+        "engine",
+        "result",
+        "outcome",
+        "feedback",
+        "started_at",
+        "ended_at",
+        "total_tokens",
+        "total_latency_seconds",
+        "metadata",
+        "messages",
+        "owner_id",
+        "requester_id",
+    ]
+)
 
 
 def _db_locked(func):
@@ -165,16 +201,45 @@ class TraceStore:
         )
         self._conn.execute(_FTS_SYNC_DELETE)
         self._conn.execute(_FTS_SYNC_UPDATE)
-        # Migrate: add messages column if missing (pre-existing databases)
-        try:
-            self._conn.execute(
-                "ALTER TABLE traces ADD COLUMN messages TEXT NOT NULL DEFAULT '[]'"
-            )
-        except sqlite3.OperationalError:
-            pass  # Column already exists
+        # Migrations for legacy databases created before new trace fields.
+        self._ensure_trace_column(
+            "messages",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )
+        self._ensure_trace_column(
+            "owner_id",
+            f"TEXT NOT NULL DEFAULT '{_LOCAL_REQUESTER_ID}'",
+        )
+        self._ensure_trace_column(
+            "requester_id",
+            f"TEXT NOT NULL DEFAULT '{_LOCAL_REQUESTER_ID}'",
+        )
+        self._conn.execute(
+            "UPDATE traces SET owner_id = COALESCE(NULLIF(TRIM(owner_id), ''), "
+            "NULLIF(TRIM(requester_id), ''), ?) "
+            "WHERE owner_id IS NULL OR TRIM(owner_id) = ''",
+            (_LOCAL_REQUESTER_ID,),
+        )
+        self._conn.execute(
+            "UPDATE traces SET requester_id = COALESCE(NULLIF(TRIM(requester_id), ''), "
+            "NULLIF(TRIM(owner_id), ''), ?) "
+            "WHERE requester_id IS NULL OR TRIM(requester_id) = ''",
+            (_LOCAL_REQUESTER_ID,),
+        )
+        self._conn.execute(_CREATE_OWNER_STARTED_INDEX)
+        self._conn.execute(_CREATE_REQUESTER_STARTED_INDEX)
         if needs_fts_rebuild:
             self._conn.execute("INSERT INTO traces_fts(traces_fts) VALUES('rebuild')")
         self._conn.commit()
+
+    def _ensure_trace_column(self, column: str, definition: str) -> None:
+        columns = {
+            str(r[1]).strip()
+            for r in self._conn.execute("PRAGMA table_info(traces)").fetchall()
+        }
+        if column in columns:
+            return
+        self._conn.execute(f"ALTER TABLE traces ADD COLUMN {column} {definition}")
 
     @_db_locked
     def save(self, trace: Trace) -> None:
@@ -187,6 +252,30 @@ class TraceStore:
         single writer — see ``server/app.py`` — rather than swallowing
         collisions here.
         """
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+                is_synthetic_principal,
+            )
+
+            if (
+                is_shared_personal_principal(trace.requester_id)
+                or is_shared_personal_principal(trace.owner_id)
+                or is_synthetic_principal(trace.requester_id)
+                or is_synthetic_principal(trace.owner_id)
+            ):
+                return
+        except Exception:
+            if any(
+                str(value or "")
+                .strip()
+                .startswith(
+                    ("rest:key:", "synthetic:", "process:", "daemon:", "worker:")
+                )
+                or str(value or "").strip() == "household:shared"
+                for value in (trace.requester_id, trace.owner_id)
+            ):
+                return
         with self._conn:
             self._conn.execute(
                 _INSERT_TRACE,
@@ -203,6 +292,8 @@ class TraceStore:
                     trace.ended_at,
                     trace.total_tokens,
                     trace.total_latency_seconds,
+                    trace.owner_id,
+                    trace.requester_id,
                     json.dumps(trace.metadata, default=_json_default),
                     json.dumps(trace.messages, default=_json_default),
                 ),
@@ -225,10 +316,27 @@ class TraceStore:
                 )
 
     @_db_locked
-    def get(self, trace_id: str) -> Optional[Trace]:
+    def get(
+        self,
+        trace_id: str,
+        *,
+        owner_id: Optional[str] = None,
+        requester_id: Optional[str] = None,
+    ) -> Optional[Trace]:
         """Retrieve a trace by id, or ``None`` if not found."""
+        clauses = ["trace_id = ?"]
+        params: list[Any] = [trace_id]
+        identity_clauses, identity_params = self._identity_clauses(
+            owner_id=owner_id,
+            requester_id=requester_id,
+            table_alias="",
+        )
+        clauses.extend(identity_clauses)
+        params.extend(identity_params)
+        where = " AND ".join(clauses)
         row = self._conn.execute(
-            "SELECT * FROM traces WHERE trace_id = ?", (trace_id,)
+            f"SELECT {_TRACE_SELECT_COLUMNS} FROM traces WHERE {where}",
+            params,
         ).fetchone()
         if row is None:
             return None
@@ -243,6 +351,8 @@ class TraceStore:
         outcome: Optional[str] = None,
         since: Optional[float] = None,
         until: Optional[float] = None,
+        owner_id: Optional[str] = None,
+        requester_id: Optional[str] = None,
         limit: int = 100,
     ) -> List[Trace]:
         """Query traces with optional filters."""
@@ -263,8 +373,18 @@ class TraceStore:
         if until is not None:
             clauses.append("started_at <= ?")
             params.append(until)
+        identity_clauses, identity_params = self._identity_clauses(
+            owner_id=owner_id,
+            requester_id=requester_id,
+            table_alias="",
+        )
+        clauses.extend(identity_clauses)
+        params.extend(identity_params)
         where = " AND ".join(clauses) if clauses else "1=1"
-        sql = f"SELECT * FROM traces WHERE {where} ORDER BY started_at DESC LIMIT ?"
+        sql = (
+            f"SELECT {_TRACE_SELECT_COLUMNS} FROM traces "
+            f"WHERE {where} ORDER BY started_at DESC LIMIT ?"
+        )
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
         return [self._row_to_trace(r) for r in rows]
@@ -281,6 +401,8 @@ class TraceStore:
         query: str,
         *,
         agent: str | None = None,
+        owner_id: str | None = None,
+        requester_id: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Full-text search across traces. Optionally filter by agent.
@@ -306,6 +428,14 @@ class TraceStore:
         if agent:
             sql += " AND t.agent = ?"
             params.append(agent)
+        identity_clauses, identity_params = self._identity_clauses(
+            owner_id=owner_id,
+            requester_id=requester_id,
+            table_alias="t",
+        )
+        if identity_clauses:
+            sql += " AND " + " AND ".join(identity_clauses)
+            params.extend(identity_params)
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
         rows = self._conn.execute(sql, params).fetchall()
@@ -332,14 +462,36 @@ class TraceStore:
             self.save(trace)
 
     @_db_locked
-    def update_feedback(self, trace_id: str, score: float) -> bool:
-        """Update the feedback score for a trace.
-
-        Returns True if the trace was found and updated, False otherwise.
-        """
+    def update_feedback(
+        self,
+        trace_id: str,
+        score: float,
+        *,
+        owner_id: Optional[str] = None,
+        requester_id: Optional[str] = None,
+    ) -> bool:
+        """Update feedback for a trace, optionally scoped by owner/requester."""
+        owner_scope = str(owner_id or "").strip() if owner_id is not None else None
+        requester_scope = (
+            str(requester_id or "").strip() if requester_id is not None else None
+        )
+        if owner_scope == "":
+            owner_scope = None
+        if requester_scope == "":
+            requester_scope = None
+        clauses = ["trace_id = ?"]
+        params: list[Any] = [trace_id]
+        identity_clauses, identity_params = self._identity_clauses(
+            owner_id=owner_scope,
+            requester_id=requester_scope,
+            table_alias="",
+        )
+        clauses.extend(identity_clauses)
+        params.extend(identity_params)
+        where = " AND ".join(clauses)
         cursor = self._conn.execute(
-            "UPDATE traces SET feedback = ? WHERE trace_id = ?",
-            (score, trace_id),
+            f"UPDATE traces SET feedback = ? WHERE {where}",
+            [score, *params],
         )
         self._conn.commit()
         return cursor.rowcount > 0
@@ -349,12 +501,30 @@ class TraceStore:
         """Close the underlying SQLite connection."""
         self._conn.close()
 
+    def _identity_clauses(
+        self,
+        *,
+        owner_id: Optional[str],
+        requester_id: Optional[str],
+        table_alias: str,
+    ) -> tuple[list[str], list[Any]]:
+        prefix = f"{table_alias}." if table_alias else ""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if owner_id is not None:
+            clauses.append(f"{prefix}owner_id = ?")
+            params.append(owner_id)
+        if requester_id is not None:
+            clauses.append(f"{prefix}requester_id = ?")
+            params.append(requester_id)
+        return clauses, params
+
     # -- internal helpers ------------------------------------------------------
 
     @_db_locked
     def _row_to_trace(self, row: tuple) -> Trace:
         """Convert a traces table row + its steps into a Trace object."""
-        trace_id = row[1]
+        trace_id = row[0]
         step_rows = self._conn.execute(
             "SELECT * FROM trace_steps WHERE trace_id = ? ORDER BY step_index",
             (trace_id,),
@@ -370,23 +540,27 @@ class TraceStore:
             )
             for sr in step_rows
         ]
-        # messages column (index 14) was added after metadata; handle
-        # databases created before the column existed.
-        messages_raw = row[14] if len(row) > 14 else "[]"
+        messages_raw = row[13] if len(row) > 13 else "[]"
+        owner_id = row[14] if len(row) > 14 else _LOCAL_REQUESTER_ID
+        requester_id = row[15] if len(row) > 15 else owner_id
         return Trace(
             trace_id=trace_id,
-            query=row[2],
-            agent=row[3],
-            model=row[4],
-            engine=row[5],
-            result=row[6],
-            outcome=row[7],
-            feedback=row[8],
-            started_at=row[9],
-            ended_at=row[10],
-            total_tokens=row[11],
-            total_latency_seconds=row[12],
-            metadata=json.loads(row[13]),
+            query=row[1],
+            agent=row[2],
+            model=row[3],
+            engine=row[4],
+            result=row[5],
+            outcome=row[6],
+            feedback=row[7],
+            started_at=row[8],
+            ended_at=row[9],
+            total_tokens=row[10],
+            total_latency_seconds=row[11],
+            owner_id=str(owner_id or "").strip() or _LOCAL_REQUESTER_ID,
+            requester_id=str(requester_id or "").strip()
+            or str(owner_id or "").strip()
+            or _LOCAL_REQUESTER_ID,
+            metadata=json.loads(row[12]),
             messages=json.loads(messages_raw),
             steps=steps,
         )

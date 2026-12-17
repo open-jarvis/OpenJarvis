@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
+
 import pytest
 
 pytest.importorskip("fastapi", reason="openjarvis[server] not installed")
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
-from openjarvis.server.auth_middleware import AuthMiddleware
+from openjarvis.server.auth_middleware import (
+    AuthMiddleware,
+    OriginGuardMiddleware,
+)
 
 
 def _make_app(api_key: str) -> FastAPI:
@@ -19,6 +24,14 @@ def _make_app(api_key: str) -> FastAPI:
     @app.get("/v1/models")
     async def models():
         return {"models": []}
+
+    @app.get("/v1/whoami")
+    async def whoami(request: Request):
+        return {
+            "requester_id": str(
+                getattr(getattr(request, "state", None), "requester_id", "") or ""
+            )
+        }
 
     @app.get("/health")
     async def health():
@@ -40,7 +53,102 @@ def client():
     return TestClient(_make_app("oj_sk_test123"))
 
 
+def test_oauth_callback_is_not_bearer_gated():
+    assert (
+        AuthMiddleware._requires_auth("/v1/connectors/gdrive/oauth/callback") is False
+    )
+
+
+def test_origin_guard_blocks_disallowed_mutation_and_allows_configured_origin():
+    app = FastAPI()
+    app.state.cors_origins = ["https://allowed.example"]
+    app.state.allowed_hosts = ["testserver", "127.0.0.1", "localhost"]
+    app.add_middleware(OriginGuardMiddleware)
+
+    @app.post("/mutate")
+    async def mutate():
+        return {"status": "executed"}
+
+    client = TestClient(app)
+    blocked = client.post(
+        "/mutate",
+        content="simple-cross-origin-body",
+        headers={
+            "Origin": "https://evil.example",
+            "Content-Type": "text/plain",
+        },
+    )
+    allowed = client.post(
+        "/mutate",
+        headers={"Origin": "https://allowed.example"},
+    )
+    assert blocked.status_code == 403
+    assert allowed.status_code == 200
+
+
+def test_origin_guard_blocks_disallowed_get_rebinding():
+    app = FastAPI()
+    app.state.cors_origins = ["http://127.0.0.1:8000"]
+    app.state.allowed_hosts = ["testserver", "127.0.0.1", "localhost"]
+    app.add_middleware(OriginGuardMiddleware)
+
+    @app.get("/read")
+    async def read():
+        return {"status": "ok"}
+
+    client = TestClient(app)
+    rebinding = client.get(
+        "/read",
+        headers={
+            "Origin": "http://evil.example",
+            "Host": "evil.example",
+        },
+    )
+    rebinding_host_only = client.get(
+        "/read",
+        headers={"Host": "evil.example"},
+    )
+    allowed = client.get(
+        "/read",
+        headers={
+            "Origin": "http://127.0.0.1:8000",
+            "Host": "testserver",
+        },
+    )
+    assert rebinding.status_code == 403
+    assert rebinding_host_only.status_code == 403
+    assert allowed.status_code == 200
+
+
 class TestAuthMiddleware:
+    def test_create_app_resolves_environment_api_key_before_middleware(
+        self,
+        monkeypatch,
+    ):
+        from openjarvis.core.config import JarvisConfig
+        from openjarvis.server.app import create_app
+
+        monkeypatch.setenv("OPENJARVIS_API_KEY", "env-secret")
+        config = JarvisConfig()
+        config.analytics.enabled = False
+        config.traces.enabled = False
+        engine = MagicMock()
+        engine.health.return_value = True
+        engine.list_models.return_value = ["test-model"]
+
+        app = create_app(engine, "test-model", config=config)
+        client = TestClient(app)
+
+        assert app.state.api_key == "env-secret"
+        assert client.get("/v1/models").status_code == 401
+        assert (
+            client.get(
+                "/v1/models",
+                headers={"Authorization": "Bearer env-secret"},
+            ).status_code
+            == 200
+        )
+
     def test_rejects_missing_auth_header(self, client):
         resp = client.get("/v1/models")
         assert resp.status_code == 401
@@ -60,6 +168,22 @@ class TestAuthMiddleware:
             headers={"Authorization": "Bearer oj_sk_test123"},
         )
         assert resp.status_code == 200
+
+    def test_valid_key_sets_trusted_requester_identity(self, client):
+        resp = client.get(
+            "/v1/whoami",
+            headers={"Authorization": "Bearer oj_sk_test123"},
+        )
+        assert resp.status_code == 200
+        requester_id = resp.json()["requester_id"]
+        assert requester_id.startswith("rest:key:")
+        assert "oj_sk_test123" not in requester_id
+
+    def test_no_key_sets_local_requester_identity(self):
+        client = TestClient(_make_app(""))
+        resp = client.get("/v1/whoami")
+        assert resp.status_code == 200
+        assert resp.json()["requester_id"] == "rest:local"
 
     def test_health_exempt(self, client):
         resp = client.get("/health")

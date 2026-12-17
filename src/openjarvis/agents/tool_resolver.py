@@ -211,6 +211,7 @@ def ensure_registries_populated() -> None:
                 module_name.startswith("openjarvis.tools.")
                 and not module_name.endswith("_stubs")
                 and not module_name.endswith("agent_tools")
+                and not module_name.endswith("request_context")
             ):
                 try:
                     importlib.reload(sys.modules[module_name])

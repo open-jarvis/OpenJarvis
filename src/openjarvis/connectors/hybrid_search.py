@@ -311,6 +311,7 @@ class HybridSearch:
         rrf_k: int = 60,
         recall_k: int = 200,
         thread_context_cap: int = 20,
+        namespace: str = "",
     ) -> None:
         self._store = store
         self._embedder = embedder
@@ -319,6 +320,21 @@ class HybridSearch:
         self._rrf_k = int(rrf_k)
         self._recall_k = int(recall_k)
         self._thread_context_cap = int(thread_context_cap)
+        self._namespace = str(namespace or "rest:local").strip() or "rest:local"
+        try:
+            from openjarvis.tools.request_context import is_shared_personal_principal
+
+            if is_shared_personal_principal(self._namespace):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot access personal knowledge"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            if self._namespace.startswith("rest:key:"):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot access personal knowledge"
+                )
 
     # ------------------------------------------------------------------
     # Filter SQL construction
@@ -331,6 +347,7 @@ class HybridSearch:
         time_range: Optional[Tuple[Optional[datetime], Optional[datetime]]],
         sources: Optional[Sequence[str]],
         alias: str = "",
+        namespace: str = "",
     ) -> Tuple[str, List[Any]]:
         """Return ``(where_fragment, params)`` for the structured filters.
 
@@ -345,6 +362,21 @@ class HybridSearch:
         prefix = f"{alias}." if alias else ""
         clauses: List[str] = [f"{prefix}deleted_at IS NULL"]
         params: List[Any] = []
+        if namespace:
+            metadata_column = f"{prefix}metadata"
+            if namespace == "rest:local":
+                clauses.append(
+                    f"(json_extract({metadata_column}, '$._openjarvis_namespace') "
+                    f"IS NULL OR json_extract({metadata_column}, "
+                    f"'$._openjarvis_namespace') = '' "
+                    f"OR json_extract({metadata_column}, "
+                    f"'$._openjarvis_namespace') = 'rest:local')"
+                )
+            else:
+                clauses.append(
+                    f"json_extract({metadata_column}, '$._openjarvis_namespace') = ?"
+                )
+                params.append(namespace)
 
         if person:
             clauses.append(
@@ -491,7 +523,10 @@ class HybridSearch:
     # ------------------------------------------------------------------
 
     def _thread_context(
-        self, thread_id: str, anchor_chunk_id: str
+        self,
+        thread_id: str,
+        anchor_chunk_id: str,
+        namespace: str = "",
     ) -> List[Dict[str, Any]]:
         """Fetch sibling chunks for ``thread_id`` (capped at ``thread_context_cap``).
 
@@ -500,14 +535,32 @@ class HybridSearch:
         """
         if not thread_id:
             return []
+        namespace_filter = ""
+        params: list[Any] = [thread_id]
+        if namespace:
+            if namespace == "rest:local":
+                namespace_filter = (
+                    " AND (json_extract(metadata, '$._openjarvis_namespace') IS NULL "
+                    "OR json_extract(metadata, '$._openjarvis_namespace') = '' "
+                    "OR json_extract(metadata, "
+                    "'$._openjarvis_namespace') = 'rest:local')"
+                )
+            else:
+                namespace_filter = (
+                    " AND json_extract(metadata, '$._openjarvis_namespace') = ?"
+                )
+                params.append(namespace)
         rows = self._store._conn.execute(
             """
             SELECT id, chunk_index, content, timestamp, author
             FROM knowledge_chunks
             WHERE thread_id = ? AND deleted_at IS NULL
+            """
+            + namespace_filter
+            + """
             ORDER BY timestamp ASC, chunk_index ASC
             """,
-            (thread_id,),
+            tuple(params),
         ).fetchall()
         if not rows:
             return []
@@ -585,12 +638,14 @@ class HybridSearch:
         time_range: Optional[Tuple[Optional[datetime], Optional[datetime]]],
         sources: Optional[Sequence[str]],
         limit: int,
+        namespace: str = "",
     ) -> List[str]:
         """Return gcalendar rows sorted by normalized event start time."""
         filter_sql, filter_params = self._build_filters(
             person=person,
             time_range=None,
             sources=sources,
+            namespace=namespace,
         )
         rows = self._store._conn.execute(
             f"""
@@ -665,6 +720,7 @@ class HybridSearch:
         time_range: Optional[Tuple[Optional[datetime], Optional[datetime]]] = None,
         sources: Optional[Sequence[str]] = None,
         limit: int = 20,
+        namespace: str = "",
     ) -> List[SearchHit]:
         """Run the hybrid pipeline and return up to ``limit`` hits.
 
@@ -675,6 +731,23 @@ class HybridSearch:
         structured filter is applied directly. Upcoming calendar timelines are
         returned nearest-first; other fallbacks return the most recent rows.
         """
+        namespace = str(namespace or self._namespace).strip()
+        if not namespace:
+            try:
+                from openjarvis.tools.request_context import get_requester_id
+
+                namespace = get_requester_id()
+            except Exception:
+                namespace = ""
+        namespace = str(namespace or "").strip() or "rest:local"
+        try:
+            from openjarvis.tools.request_context import is_synthetic_principal
+
+            if namespace.startswith("rest:key:") or is_synthetic_principal(namespace):
+                return []
+        except Exception:
+            if namespace.startswith("rest:key:"):
+                return []
         time_range, sources, chronological_order, metadata_only = (
             self._normalise_calendar_timeline_scope(query, time_range, sources)
         )
@@ -683,10 +756,17 @@ class HybridSearch:
         recall_time_range = None if calendar_timeline else time_range
 
         bm25_filter_sql, bm25_filter_params = self._build_filters(
-            person=person, time_range=recall_time_range, sources=sources, alias="kc"
+            person=person,
+            time_range=recall_time_range,
+            sources=sources,
+            alias="kc",
+            namespace=namespace,
         )
         unaliased_filter_sql, unaliased_filter_params = self._build_filters(
-            person=person, time_range=recall_time_range, sources=sources
+            person=person,
+            time_range=recall_time_range,
+            sources=sources,
+            namespace=namespace,
         )
 
         bm25 = (
@@ -718,6 +798,7 @@ class HybridSearch:
                     time_range=time_range,
                     sources=sources,
                     limit=limit,
+                    namespace=namespace,
                 )
                 fused = [(chunk_id, 0.0, 0.0, 0.0) for chunk_id in chunk_ids]
             else:
@@ -738,14 +819,28 @@ class HybridSearch:
             return []
         ids = [cid for cid, *_ in top]
         placeholders = ",".join("?" for _ in ids)
+        namespace_params: list[Any] = list(ids)
+        namespace_filter = ""
+        if namespace == "rest:local":
+            namespace_filter = (
+                " AND (json_extract(metadata, '$._openjarvis_namespace') IS NULL "
+                "OR json_extract(metadata, '$._openjarvis_namespace') = '' "
+                "OR json_extract(metadata, '$._openjarvis_namespace') = 'rest:local')"
+            )
+        else:
+            namespace_filter = (
+                " AND json_extract(metadata, '$._openjarvis_namespace') = ?"
+            )
+            namespace_params.append(namespace)
         meta_rows = self._store._conn.execute(
             f"""
             SELECT id, doc_id, content, source, title, author, participants,
                    timestamp, thread_id, chunk_index, url
             FROM knowledge_chunks
             WHERE id IN ({placeholders})
+              {namespace_filter}
             """,
-            ids,
+            namespace_params,
         ).fetchall()
         by_id = {r["id"]: r for r in meta_rows}
 
@@ -768,7 +863,11 @@ class HybridSearch:
                     bm25_score=bm25_score,
                     vector_score=vec_score,
                     thread_id=r["thread_id"] or "",
-                    thread_context=self._thread_context(r["thread_id"] or "", chunk_id),
+                    thread_context=self._thread_context(
+                        r["thread_id"] or "",
+                        chunk_id,
+                        namespace=namespace,
+                    ),
                     url=r["url"] or "",
                 )
             )

@@ -7,6 +7,8 @@ import stat
 import tempfile
 from pathlib import Path
 
+import pytest
+
 
 class TestSecureMkdir:
     """secure_mkdir should create directories with 0o700."""
@@ -72,3 +74,32 @@ class TestSecureCreate:
             secure_create(target)
             parent_mode = stat.S_IMODE(os.stat(target.parent).st_mode)
             assert parent_mode == 0o700
+
+    def test_rejects_symlink(self) -> None:
+        if os.name == "nt":
+            pytest.skip("POSIX symlink test")
+        from openjarvis.security.file_utils import secure_create
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp).parent / "outside-secure-file.db"
+            outside.write_text("outside")
+            target = Path(tmp) / "secure-link.db"
+            target.symlink_to(outside)
+            with pytest.raises(RuntimeError, match="symlink"):
+                secure_create(target)
+            outside.unlink(missing_ok=True)
+
+    def test_rejects_symlinked_parent_directory(self) -> None:
+        if os.name == "nt":
+            pytest.skip("POSIX symlink test")
+        from openjarvis.security.file_utils import secure_create
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp).parent / "outside-secure-dir"
+            outside.mkdir(exist_ok=True)
+            link = Path(tmp) / "linked-parent"
+            link.symlink_to(outside, target_is_directory=True)
+            target = link / "file.db"
+            with pytest.raises(RuntimeError, match="symlink"):
+                secure_create(target)
+            outside.rmdir()

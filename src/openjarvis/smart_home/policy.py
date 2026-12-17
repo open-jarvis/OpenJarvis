@@ -165,6 +165,24 @@ _ALLOWED_HA_SERVICES = frozenset(
     }
 )
 
+_KNOWN_HA_STATES = frozenset(
+    {
+        "on",
+        "off",
+        "open",
+        "closed",
+        "locked",
+        "unlocked",
+        "disarmed",
+        "armed_home",
+        "armed_away",
+        "armed_night",
+        "idle",
+        "home",
+        "not_home",
+    }
+)
+
 
 def classify_homeassistant_tool(tool_name: str) -> str:
     """Classify an HA tool as read-only, normal mutating, or sensitive."""
@@ -266,9 +284,7 @@ def _unwrap_nested_arguments(arguments: dict[str, Any]) -> tuple[str, dict[str, 
     if isinstance(nested, dict):
         inner_args = nested
         inner_name = str(
-            arguments.get("name")
-            or arguments.get("tool_name")
-            or ""
+            arguments.get("name") or arguments.get("tool_name") or ""
         ).strip()
     return inner_name, inner_args
 
@@ -315,6 +331,10 @@ def _validate_ha_write_arguments(
     allowed_entity_ids: frozenset[str],
 ) -> str:
     inner_name, inner_args = _unwrap_nested_arguments(arguments)
+    top_entity_id = str(arguments.get("entity_id", "")).strip()
+    nested_entity_id = str(inner_args.get("entity_id", "")).strip()
+    if top_entity_id and nested_entity_id and top_entity_id != nested_entity_id:
+        return "top-level/nested entity_id mismatch"
     entity_id = str(inner_args.get("entity_id", "")).strip()
     if not entity_id:
         compact = re.sub(
@@ -338,6 +358,20 @@ def _validate_ha_write_arguments(
     if entity_id not in allowed_entity_ids:
         return f"entity_id is not in the centralized allowlist: {entity_id}"
 
+    top_state = str(arguments.get("state", "")).strip().lower()
+    nested_state = str(inner_args.get("state", "")).strip().lower()
+    if top_state and nested_state and top_state != nested_state:
+        return "top-level/nested state mismatch"
+
+    top_domain = str(arguments.get("domain", "")).strip().lower()
+    nested_domain = str(inner_args.get("domain", "")).strip().lower()
+    if top_domain and nested_domain and top_domain != nested_domain:
+        return "top-level/nested domain mismatch"
+    top_service = str(arguments.get("service", "")).strip().lower()
+    nested_service = str(inner_args.get("service", "")).strip().lower()
+    if top_service and nested_service and top_service != nested_service:
+        return "top-level/nested service mismatch"
+
     domain = str(inner_args.get("domain", "")).strip().lower()
     entity_domain = entity_id.split(".", 1)[0].strip().lower()
     if domain and domain != entity_domain:
@@ -350,6 +384,51 @@ def _validate_ha_write_arguments(
         return "missing or unrecognized service"
     if service not in _ALLOWED_HA_SERVICES:
         return f"service is not allowed: {service}"
+    state_expectations = {
+        "turn_on": "on",
+        "turn_off": "off",
+        "lock": "locked",
+        "unlock": "unlocked",
+        "alarm_disarm": "disarmed",
+        "alarm_arm_home": "armed_home",
+        "alarm_arm_away": "armed_away",
+        "alarm_arm_night": "armed_night",
+    }
+    expected_state = state_expectations.get(service)
+    explicit_state = nested_state or top_state
+    if expected_state and explicit_state and explicit_state != expected_state:
+        return "state does not match the requested HA service"
+    return ""
+
+
+def _validate_ha_read_arguments(
+    tool_name: str,
+    arguments: dict[str, Any],
+    allowed_entity_ids: frozenset[str],
+) -> str:
+    """Require exact entity_id for read calls and apply the custom allowlist."""
+    inner_name, inner_args = _unwrap_nested_arguments(arguments)
+    top_entity_id = str(arguments.get("entity_id", "")).strip()
+    nested_entity_id = str(inner_args.get("entity_id", "")).strip()
+    if top_entity_id and nested_entity_id and top_entity_id != nested_entity_id:
+        return "top-level/nested entity_id mismatch"
+    top_state = str(arguments.get("state", "")).strip().lower()
+    nested_state = str(inner_args.get("state", "")).strip().lower()
+    if top_state and nested_state and top_state != nested_state:
+        return "top-level/nested state mismatch"
+    top_domain = str(arguments.get("domain", "")).strip().lower()
+    nested_domain = str(inner_args.get("domain", "")).strip().lower()
+    if top_domain and nested_domain and top_domain != nested_domain:
+        return "top-level/nested domain mismatch"
+    top_service = str(arguments.get("service", "")).strip().lower()
+    nested_service = str(inner_args.get("service", "")).strip().lower()
+    if top_service and nested_service and top_service != nested_service:
+        return "top-level/nested service mismatch"
+    entity_id = nested_entity_id or top_entity_id
+    if not entity_id:
+        return "missing exact entity_id"
+    if entity_id not in allowed_entity_ids:
+        return f"entity_id is not in the centralized allowlist: {entity_id}"
     return ""
 
 
@@ -377,8 +456,7 @@ def _action_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
     )
     if compact:
         parts.append(
-            "payload_sha256:"
-            + hashlib.sha256(compact.encode("utf-8")).hexdigest()[:16]
+            "payload_sha256:" + hashlib.sha256(compact.encode("utf-8")).hexdigest()[:16]
         )
     return ":".join(parts)
 
@@ -449,9 +527,7 @@ class SmartHomeToolPolicy:
         )
 
     def set_requester(self, requester_id: str) -> None:
-        self._requester_context.requester_id = str(
-            requester_id or ""
-        ).strip()
+        self._requester_context.requester_id = str(requester_id or "").strip()
 
     def __call__(
         self,
@@ -460,42 +536,63 @@ class SmartHomeToolPolicy:
     ) -> bool | ToolResult:
         if tool_name not in self.tool_names:
             return True
+        explicit_requester = str(
+            getattr(
+                self._requester_context,
+                "requester_id",
+                "",
+            )
+            or ""
+        ).strip()
         try:
-            from openjarvis.tools.request_context import get_requester_id
+            from openjarvis.tools.request_context import (
+                get_requester_id,
+                is_shared_personal_principal,
+                is_synthetic_principal,
+            )
 
-            requester_id = get_requester_id()
+            context_requester = get_requester_id()
         except Exception:
-            requester_id = ""
-        if not requester_id:
-            requester_id = str(
-                getattr(
-                    self._requester_context,
-                    "requester_id",
-                    "",
-                )
-                or ""
-            ).strip()
+            context_requester = ""
+        requester_id = explicit_requester or context_requester
         if not requester_id:
             return ToolResult(
                 tool_name=tool_name,
                 success=False,
                 content="Missing requester identity.",
             )
+        if is_shared_personal_principal(requester_id) or is_synthetic_principal(
+            requester_id
+        ):
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                content=(
+                    "Shared and synthetic principals cannot execute "
+                    "Home Assistant tools."
+                ),
+            )
 
         inner_name, inner_args = _unwrap_nested_arguments(arguments)
         risk = classify_homeassistant_tool(tool_name)
-        if risk != "read":
+        if risk == "read":
+            validation_error = _validate_ha_read_arguments(
+                tool_name,
+                arguments,
+                self.allowed_entity_ids,
+            )
+        else:
             validation_error = _validate_ha_write_arguments(
                 tool_name,
                 arguments,
                 self.allowed_entity_ids,
             )
-            if validation_error:
-                return ToolResult(
-                    tool_name=tool_name,
-                    success=False,
-                    content=f"פעולת בית חכם נדחתה: {validation_error}",
-                )
+        if validation_error:
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                content=f"פעולת בית חכם נדחתה: {validation_error}",
+            )
         if inner_name:
             domain = str(inner_args.get("domain", "")).strip().lower()
             service = str(inner_args.get("service", "")).strip().lower()
@@ -547,6 +644,7 @@ class SmartHomeToolPolicy:
                 payload={
                     "tool_name": tool_name,
                     "tool_arguments": arguments,
+                    "allowed_entity_ids": sorted(self.allowed_entity_ids),
                 },
                 permission_key=permission_key,
                 tier=TIER_HIGH,
@@ -556,10 +654,7 @@ class SmartHomeToolPolicy:
         return ToolResult(
             tool_name=tool_name,
             success=False,
-            content=(
-                f"פעולה רגישה ממתינה לאישור [{action.id}]. "
-                "הפעולה לא בוצעה."
-            ),
+            content=(f"פעולה רגישה ממתינה לאישור [{action.id}]. הפעולה לא בוצעה."),
         )
 
 
@@ -596,22 +691,87 @@ def _payload_entity_id(payload: Any) -> str:
             return ""
     if not isinstance(payload, dict):
         return ""
-    for key in ("entity_id", "verified_entity_id"):
-        value = payload.get(key)
-        if value:
-            return str(value).strip()
-    data = payload.get("data")
-    if isinstance(data, dict):
-        for key in ("entity_id", "verified_entity_id"):
-            value = data.get(key)
-            if value:
-                return str(value).strip()
-    return ""
+    candidates: list[str] = []
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            for key in ("entity_id", "verified_entity_id"):
+                item = value.get(key)
+                if item is not None:
+                    normalized = str(item).strip()
+                    if normalized:
+                        candidates.append(normalized)
+            for nested_key in (
+                "data",
+                "result",
+                "entity",
+                "state",
+                "attributes",
+            ):
+                if nested_key in value:
+                    visit(value.get(nested_key))
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(payload)
+    if not candidates:
+        return ""
+    unique = {candidate for candidate in candidates}
+    if len(unique) != 1:
+        return ""
+    return next(iter(unique))
+
+
+def _payload_state(payload: Any) -> str:
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            return ""
+    if not isinstance(payload, dict):
+        return ""
+    candidates: list[str] = []
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            for key in ("state", "verified_state"):
+                item = value.get(key)
+                if item is not None:
+                    raw = str(item)
+                    normalized = raw.strip()
+                    if (
+                        normalized
+                        and normalized == raw
+                        and normalized == normalized.lower()
+                        and normalized in _KNOWN_HA_STATES
+                    ):
+                        candidates.append(normalized)
+            for nested_key in (
+                "data",
+                "result",
+                "entity",
+                "attributes",
+            ):
+                if nested_key in value:
+                    visit(value.get(nested_key))
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(payload)
+    if not candidates:
+        return ""
+    unique = {candidate.strip() for candidate in candidates}
+    if len(unique) != 1:
+        return ""
+    return next(iter(unique))
 
 
 def execute_homeassistant_action(
     action: Any,
     homeassistant_tools: Iterable[Any],
+    allowed_entity_ids: Iterable[str] | None = None,
 ) -> Tuple[bool, str]:
     """Execute an approved pending action through its HA MCP adapter."""
     payload = getattr(action, "payload", {}) or {}
@@ -620,10 +780,20 @@ def execute_homeassistant_action(
     if not isinstance(tool_arguments, dict):
         return False, "Invalid Home Assistant action arguments"
 
+    effective_allowlist: Iterable[str] = (
+        allowed_entity_ids
+        if allowed_entity_ids is not None
+        else payload.get("allowed_entity_ids") or _DEFAULT_ALLOWED_HA_ENTITY_IDS
+    )
+    effective_allowlist = frozenset(
+        str(entity_id).strip()
+        for entity_id in effective_allowlist
+        if str(entity_id).strip()
+    )
     validation_error = _validate_ha_write_arguments(
         tool_name,
         tool_arguments,
-        _DEFAULT_ALLOWED_HA_ENTITY_IDS,
+        effective_allowlist,
     )
     if validation_error:
         return False, f"פעולת בית חכם נדחתה: {validation_error}"
@@ -632,8 +802,7 @@ def execute_homeassistant_action(
         if tool.spec.name == tool_name:
             try:
                 write_timeout = float(
-                    getattr(tool.spec, "timeout_seconds", 30.0)
-                    or 30.0
+                    getattr(tool.spec, "timeout_seconds", 30.0) or 30.0
                 )
                 result = _execute_tool_with_timeout(
                     tool,
@@ -650,6 +819,29 @@ def execute_homeassistant_action(
                     inner_args,
                 )
                 entity_id = str(inner_args.get("entity_id", "")).strip()
+                write_payload: Any = result.content
+                if isinstance(write_payload, str):
+                    try:
+                        write_payload = json.loads(write_payload)
+                    except (json.JSONDecodeError, TypeError):
+                        write_payload = None
+                if not isinstance(write_payload, dict):
+                    return (
+                        False,
+                        "לא התקבל payload מאומת מהפעולה",
+                    )
+                if isinstance(write_payload, dict):
+                    returned_write_entity = _payload_entity_id(write_payload)
+                    if not returned_write_entity:
+                        return (
+                            False,
+                            "לא התקבל מזהה ישות מאומת מהפעולה",
+                        )
+                    if returned_write_entity != entity_id:
+                        return (
+                            False,
+                            "לא אומת שהפעולה בוצעה על ישות המבוקשת",
+                        )
                 state_expectations = {
                     "turn_on": "on",
                     "turn_off": "off",
@@ -660,10 +852,19 @@ def execute_homeassistant_action(
                     "alarm_arm_away": "armed_away",
                 }
                 expected = state_expectations.get(service)
-                if (
-                    expected
-                    and entity_id
-                ):
+                if expected and isinstance(write_payload, dict):
+                    write_state = _payload_state(write_payload)
+                    if not write_state:
+                        return (
+                            False,
+                            "לא התקבל מצב מאומת מהפעולה",
+                        )
+                    if write_state != expected:
+                        return (
+                            False,
+                            "לא אומת מצב המכשיר שהוחזר מהפעולה",
+                        )
+                if expected and entity_id:
                     read_proxy = None
                     for candidate in homeassistant_tools:
                         if candidate.spec.name == "ha_call_read_tool":
@@ -675,8 +876,7 @@ def execute_homeassistant_action(
                             "לא ניתן לאמת את מצב המכשיר לאחר הפעולה",
                         )
                     read_timeout = float(
-                        getattr(read_proxy.spec, "timeout_seconds", 30.0)
-                        or 30.0
+                        getattr(read_proxy.spec, "timeout_seconds", 30.0) or 30.0
                     )
                     verified = False
                     deadline = time.monotonic() + 3.0
@@ -696,25 +896,17 @@ def execute_homeassistant_action(
                             except (json.JSONDecodeError, TypeError):
                                 read_payload = {}
                         returned_entity_id = _payload_entity_id(read_payload)
-                        if returned_entity_id and returned_entity_id != entity_id:
+                        if not returned_entity_id or returned_entity_id != entity_id:
                             return (
                                 False,
                                 "לא אומת שהמצב שייך לישות המבוקשת",
                             )
-                        state = ""
-                        if isinstance(read_payload, dict):
-                            data = read_payload.get("data")
-                            nested_state = (
-                                data.get("state")
-                                if isinstance(data, dict)
-                                else ""
+                        state = _payload_state(read_payload)
+                        if not state:
+                            return (
+                                False,
+                                "לא התקבל מצב מאומת מהמערכת",
                             )
-                            state = str(
-                                read_payload.get("state")
-                                or read_payload.get("verified_state")
-                                or nested_state
-                                or ""
-                            ).strip().lower()
                         if state == expected:
                             verified = True
                             break

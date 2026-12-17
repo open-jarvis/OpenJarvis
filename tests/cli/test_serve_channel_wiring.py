@@ -221,7 +221,12 @@ class TestWireChannelCanonicalContract:
         handler(cm)
 
         # Session was created under the channel:conversation_id key.
-        session = system.session_store.get_or_create("discord:chan-7")
+        session = system.session_store.get_or_create(
+            "discord:user:u1:chat:chan-7",
+            channel="discord",
+            channel_user_id="u1",
+            owner_id="discord:user:u1",
+        )
         assert any(m.content == "hi" for m in session.messages)
 
 
@@ -243,8 +248,18 @@ class TestWireChannelSessionIsolation:
         handler(_make_channel_message(content="222", conversation_id="222"))
 
         # Reload sessions — each chat must have only its own messages
-        s1 = system.session_store.get_or_create("telegram:111")
-        s2 = system.session_store.get_or_create("telegram:222")
+        s1 = system.session_store.get_or_create(
+            "telegram:user:42:chat:111",
+            channel="telegram",
+            channel_user_id="42",
+            owner_id="telegram:user:42",
+        )
+        s2 = system.session_store.get_or_create(
+            "telegram:user:42:chat:222",
+            channel="telegram",
+            channel_user_id="42",
+            owner_id="telegram:user:42",
+        )
         c1 = {m.content for m in s1.messages}
         c2 = {m.content for m in s2.messages}
 
@@ -262,11 +277,17 @@ class TestWireChannelSessionIsolation:
         handler(_make_channel_message(content="first"))
         handler(_make_channel_message(content="second"))
 
-        session = system.session_store.get_or_create("telegram:42")
+        session = system.session_store.get_or_create(
+            "telegram:user:42:chat:42",
+            channel="telegram",
+            channel_user_id="42",
+            owner_id="telegram:user:42",
+        )
         contents = [m.content for m in session.messages]
         # user + assistant alternating for two turns
         assert contents.count("first") == 1
         assert contents.count("second") == 1
+
 
 class TestWireChannelErrorHandling:
     """Handler sends a user-visible error message when ask() raises."""

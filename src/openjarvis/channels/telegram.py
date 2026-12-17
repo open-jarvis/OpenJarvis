@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import textwrap
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -20,6 +19,110 @@ from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.registry import ChannelRegistry
 
 logger = logging.getLogger(__name__)
+
+
+def normalize_telegram_allowlist(value: Any) -> set[str]:
+    """Normalize a Telegram chat/user/sender allowlist to non-empty strings."""
+    if value is None:
+        return set()
+    if isinstance(value, (list, tuple, set, frozenset)):
+        values = value
+    else:
+        values = str(value).split(",")
+    return {str(item).strip() for item in values if str(item).strip()}
+
+
+def is_telegram_sender_allowed(
+    chat_id: str,
+    sender_id: str,
+    chat_type: str = "",
+    *,
+    allowed_chat_ids: Any = "",
+    allowed_user_ids: Any = "",
+    allowed_senders: Any = "",
+    require_authorized_senders: bool = False,
+    require_chat_id: bool = False,
+) -> bool:
+    """Central Telegram inbound authorization rule.
+
+    Private chats fail closed unless an explicit chat or sender allowlist is
+    configured.  Group, supergroup, and channel chats additionally require an
+    explicit sender allowlist.  Modern chat/user allowlists and the legacy
+    ``allowed_senders`` bridge setting are kept in one place.
+    """
+    chat_id = str(chat_id or "").strip()
+    sender_id = str(sender_id or "").strip()
+    chat_type = str(chat_type or "").strip().lower()
+    if not sender_id:
+        return False
+    if require_chat_id and not chat_id:
+        return False
+
+    allowed_chats = normalize_telegram_allowlist(allowed_chat_ids)
+    allowed_users = normalize_telegram_allowlist(allowed_user_ids)
+    legacy_senders = normalize_telegram_allowlist(allowed_senders)
+
+    is_group = chat_type in {"group", "supergroup", "channel"}
+
+    if is_group:
+        if not chat_id:
+            return False
+        if allowed_users:
+            sender_allowed = sender_id in allowed_users
+            if allowed_chats:
+                return sender_allowed and chat_id in allowed_chats
+            return sender_allowed
+        if allowed_chats:
+            # A chat allowlist alone is not a sender allowlist.
+            if legacy_senders and legacy_senders != allowed_chats:
+                return chat_id in allowed_chats and sender_id in legacy_senders
+            return False
+        if legacy_senders:
+            return sender_id in legacy_senders
+        return False
+
+    # Private (and updates with an omitted chat type) require an explicit
+    # chat or sender allowlist.  No allowlist means fail closed.
+    if allowed_users and allowed_chats:
+        if not chat_id:
+            return False
+        return sender_id in allowed_users and chat_id in allowed_chats
+    if allowed_users:
+        return sender_id in allowed_users
+    if allowed_chats:
+        if not chat_id:
+            return False
+        if chat_id not in allowed_chats:
+            return False
+        if legacy_senders:
+            return sender_id in legacy_senders
+        return True
+    if legacy_senders:
+        return sender_id in legacy_senders
+    if require_authorized_senders:
+        return False
+    return False
+
+
+def is_telegram_recipient_allowed(
+    recipient: str,
+    *,
+    allowed_chat_ids: Any = "",
+    allowed_user_ids: Any = "",
+    allowed_senders: Any = "",
+) -> bool:
+    """Central Telegram outbound recipient rule."""
+    recipient = str(recipient or "").strip()
+    if not recipient:
+        return False
+    allowed_chats = normalize_telegram_allowlist(allowed_chat_ids)
+    allowed_users = normalize_telegram_allowlist(allowed_user_ids)
+    legacy_senders = normalize_telegram_allowlist(allowed_senders)
+    return (
+        recipient in allowed_chats
+        or recipient in allowed_users
+        or recipient in legacy_senders
+    )
 
 
 @ChannelRegistry.register("telegram")
@@ -46,17 +149,19 @@ class TelegramChannel(BaseChannel):
         *,
         allowed_chat_ids: str = "",
         allowed_user_ids: str = "",
+        allowed_senders: str = "",
         parse_mode: str = "Markdown",
         bus: Optional[EventBus] = None,
     ) -> None:
         self._token = bot_token or os.environ.get("TELEGRAM_BOT_TOKEN", "")
-        self._allowed_chat_ids = (
-            allowed_chat_ids
-            or os.environ.get("TELEGRAM_ALLOWED_CHAT_IDS", "")
+        self._allowed_chat_ids = allowed_chat_ids or os.environ.get(
+            "TELEGRAM_ALLOWED_CHAT_IDS", ""
         )
-        self._allowed_user_ids = (
-            allowed_user_ids
-            or os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "")
+        self._allowed_user_ids = allowed_user_ids or os.environ.get(
+            "TELEGRAM_ALLOWED_USER_IDS", ""
+        )
+        self._allowed_senders = allowed_senders or os.environ.get(
+            "TELEGRAM_ALLOWED_SENDERS", ""
         )
         self._parse_mode = parse_mode
         self._bus = bus
@@ -81,6 +186,12 @@ class TelegramChannel(BaseChannel):
         self._loop: Optional[Any] = None
         self._async_stop_event: Optional[asyncio.Event] = None
         self._runtime_lock = threading.Lock()
+        self._last_send_status: dict[str, Any] = {
+            "success": False,
+            "partial": False,
+            "delivered_chunks": 0,
+            "total_chunks": 0,
+        }
 
     # -- connection lifecycle ---------------------------------------------------
 
@@ -176,6 +287,14 @@ class TelegramChannel(BaseChannel):
         metadata: Dict[str, Any] | None = None,
     ) -> bool:
         """Send a message to a Telegram chat via the Bot API."""
+        self._last_send_status = {
+            "success": False,
+            "partial": False,
+            "delivered_chunks": 0,
+            "total_chunks": 0,
+        }
+        delivered_chunks = 0
+        total_chunks = 0
         if not self._token:
             logger.warning("Cannot send: no Telegram bot token")
             return False
@@ -187,6 +306,7 @@ class TelegramChannel(BaseChannel):
 
             _TELEGRAM_MAX_LEN = 4096
             url = f"https://api.telegram.org/bot{self._token}/sendMessage"
+
             def post_with_429_retry(payload: Dict[str, Any]) -> Any:
                 response = httpx.post(url, json=payload, timeout=10.0)
                 retries = 0
@@ -200,6 +320,7 @@ class TelegramChannel(BaseChannel):
                     retries += 1
                     response = httpx.post(url, json=payload, timeout=10.0)
                 return response
+
             # Canonical channel send contract (see BaseChannel.send): the first
             # positional ``channel`` arg is the DESTINATION (the Telegram chat
             # id).  ``conversation_id`` is the inbound message id used as a
@@ -211,19 +332,27 @@ class TelegramChannel(BaseChannel):
             chat_id = str(chat_id or "").strip()
             if not chat_id:
                 return False
+            if not is_telegram_recipient_allowed(
+                chat_id,
+                allowed_chat_ids=self._allowed_chat_ids,
+                allowed_user_ids=self._allowed_user_ids,
+                allowed_senders=self._allowed_senders,
+            ):
+                logger.warning("Refusing Telegram send to recipient outside allowlist")
+                return False
             reply_to = conversation_id if (channel and conversation_id) else ""
-            chunks = textwrap.wrap(
-                content,
-                width=_TELEGRAM_MAX_LEN,
-                break_long_words=True,
-                replace_whitespace=False,
-            )
+            chunks = []
+            remaining = str(content or "")
+            while remaining:
+                chunks.append(remaining[:_TELEGRAM_MAX_LEN])
+                remaining = remaining[_TELEGRAM_MAX_LEN:]
             if not chunks:
                 # Empty content wraps to an empty chunk list -- there is
                 # nothing to send, so this must not fall through to the
                 # success path below and report a message that was never
                 # transmitted (#783).
                 return False
+            total_chunks = len(chunks)
             for chunk in chunks:
                 payload: Dict[str, Any] = {
                     "chat_id": chat_id,
@@ -251,6 +380,8 @@ class TelegramChannel(BaseChannel):
                             "unsupported end tag",
                             "can't find end tag",
                             "find end-tag",
+                            "can't find end of the entity",
+                            "find end of the entity",
                             "corresponding",
                             "malformed",
                             "markdown",
@@ -272,11 +403,32 @@ class TelegramChannel(BaseChannel):
                             resp.status_code,
                             resp.text,
                         )
+                        self._last_send_status = {
+                            "success": False,
+                            "partial": delivered_chunks > 0,
+                            "delivered_chunks": delivered_chunks,
+                            "total_chunks": len(chunks),
+                        }
                         return False
-            self._publish_sent(channel, content, conversation_id)
+                    delivered_chunks += 1
+                else:
+                    delivered_chunks += 1
+            self._publish_sent(chat_id, content, conversation_id)
+            self._last_send_status = {
+                "success": True,
+                "partial": False,
+                "delivered_chunks": delivered_chunks,
+                "total_chunks": len(chunks),
+            }
             return True
         except Exception:
             logger.debug("Telegram send failed", exc_info=True)
+            self._last_send_status = {
+                "success": False,
+                "partial": delivered_chunks > 0,
+                "delivered_chunks": delivered_chunks,
+                "total_chunks": total_chunks,
+            }
             return False
 
     def status(self) -> ChannelStatus:
@@ -291,37 +443,121 @@ class TelegramChannel(BaseChannel):
         """Register a callback for incoming messages."""
         self._handlers.append(handler)
 
+    def get_last_send_status(self) -> dict[str, Any]:
+        """Return delivery accounting for the latest send attempt."""
+        return dict(self._last_send_status)
+
+    def is_telegram_recipient_allowed(
+        self,
+        recipient: str,
+        *,
+        requester_id: str = "",
+        chat_id: str = "",
+        owner_id: str = "",
+        **_kwargs: Any,
+    ) -> bool:
+        """Owner-aware recipient check for direct proactive notifications."""
+        try:
+            from openjarvis.tools.request_context import is_shared_personal_principal
+
+            if requester_id and is_shared_personal_principal(requester_id):
+                return False
+            if owner_id and is_shared_personal_principal(owner_id):
+                return False
+        except Exception:
+            normalized_requester = str(requester_id or "").lower()
+            normalized_owner = str(owner_id or "").lower()
+            for identity in (normalized_requester, normalized_owner):
+                if identity.startswith("rest:key:") or identity.startswith(
+                    (
+                        "process:",
+                        "daemon:",
+                        "worker:",
+                        "synthetic:",
+                        "shared:",
+                        "household:",
+                        "rest:shared:",
+                        "namespace:shared:",
+                    )
+                ):
+                    return False
+        recipient = str(recipient or "").strip()
+        chat_id = str(chat_id or recipient).strip()
+        if not recipient or recipient != chat_id:
+            return False
+        return is_telegram_recipient_allowed(
+            recipient,
+            allowed_chat_ids=self._allowed_chat_ids,
+            allowed_user_ids=self._allowed_user_ids,
+            allowed_senders=self._allowed_senders,
+        )
+
+    def send_to(
+        self,
+        channel: str,
+        recipient: str,
+        content: str,
+        *,
+        conversation_id: str = "",
+        requester_id: str = "",
+        chat_id: str = "",
+        correlation_id: str = "",
+        owner_id: str = "",
+        metadata: Dict[str, Any] | None = None,
+    ) -> bool:
+        """Send after owner-aware recipient authorization."""
+        del channel
+        if not self.is_telegram_recipient_allowed(
+            recipient,
+            requester_id=requester_id,
+            chat_id=chat_id or recipient,
+            owner_id=owner_id,
+        ):
+            return False
+        send_metadata = dict(metadata or {})
+        send_metadata.update(
+            {
+                "requester_id": requester_id,
+                "chat_id": chat_id or recipient,
+                "correlation_id": correlation_id,
+                "owner_id": owner_id or requester_id,
+            }
+        )
+        return self.send(
+            recipient,
+            content,
+            conversation_id=conversation_id,
+            metadata=send_metadata,
+        )
+
     def _is_update_allowed(
         self,
         chat_id: str,
         sender_id: str,
         chat_type: str = "",
     ) -> bool:
-        chat_id = str(chat_id or "").strip()
-        sender_id = str(sender_id or "").strip()
-        chat_type = str(chat_type or "").strip().lower()
-        if not sender_id:
-            return False
-        if self._allowed_chat_ids:
-            allowed_chats = {
-                cid.strip()
-                for cid in self._allowed_chat_ids.split(",")
-                if cid.strip()
-            }
-            if chat_id not in allowed_chats:
+        return is_telegram_sender_allowed(
+            chat_id,
+            sender_id,
+            chat_type,
+            allowed_chat_ids=self._allowed_chat_ids,
+            allowed_user_ids=self._allowed_user_ids,
+            allowed_senders=self._allowed_senders,
+            require_chat_id=True,
+        )
+
+    def _claim_update_id(self, update_id: str) -> bool:
+        """Claim a Telegram update once within this channel process."""
+        update_id = str(update_id or "").strip()
+        if not update_id:
+            return True
+        with self._update_ids_lock:
+            if update_id in self._processed_update_ids:
                 return False
-        if self._allowed_user_ids:
-            allowed_users = {
-                uid.strip()
-                for uid in self._allowed_user_ids.split(",")
-                if uid.strip()
-            }
-            if sender_id not in allowed_users:
-                return False
-        if chat_type in {"group", "supergroup", "channel"}:
-            if not self._allowed_user_ids:
-                return False
-        return True
+            if len(self._processed_update_ids) >= 10000:
+                self._processed_update_ids.pop()
+            self._processed_update_ids.add(update_id)
+            return True
 
     def _get_session_lock(self, session_key: str) -> asyncio.Lock:
         with self._session_locks_lock:
@@ -520,9 +756,7 @@ class TelegramChannel(BaseChannel):
             await async_stop_event.wait()
         finally:
             active_handlers = [
-                task
-                for task in list(self._active_handler_tasks)
-                if not task.done()
+                task for task in list(self._active_handler_tasks) if not task.done()
             ]
             if active_handlers:
                 done, pending = await asyncio.wait(
@@ -582,9 +816,10 @@ class TelegramChannel(BaseChannel):
                 msg = update.message
                 if msg is None:
                     return
-                chat_type = str(
-                    getattr(getattr(msg, "chat", None), "type", "") or ""
-                )
+                chat_type = str(getattr(getattr(msg, "chat", None), "type", "") or "")
+                update_id = str(getattr(update, "update_id", "") or "").strip()
+                if not self._claim_update_id(update_id):
+                    return
                 cm = ChannelMessage(
                     channel="telegram",
                     sender=str(msg.from_user.id) if msg.from_user else "",
@@ -593,9 +828,7 @@ class TelegramChannel(BaseChannel):
                     conversation_id=str(msg.chat.id),
                     metadata={
                         "chat_type": chat_type,
-                        "update_id": str(
-                            getattr(update, "update_id", "") or ""
-                        ),
+                        "update_id": update_id,
                     },
                 )
                 # Enforce chat and immutable-sender allowlists separately.
@@ -608,9 +841,7 @@ class TelegramChannel(BaseChannel):
                         "Ignoring Telegram message outside chat/sender allowlist",
                     )
                     return
-                session_key = (
-                    f"{cm.channel}:{cm.sender}:{cm.conversation_id}"
-                )
+                session_key = f"{cm.channel}:{cm.sender}:{cm.conversation_id}"
                 session_lock = self._get_session_lock(session_key)
                 await self._handle_channel_message(
                     cm,
@@ -637,15 +868,21 @@ class TelegramChannel(BaseChannel):
 
     def _publish_sent(self, channel: str, content: str, conversation_id: str) -> None:
         """Publish a CHANNEL_MESSAGE_SENT event on the bus."""
+        destination = str(channel or "").strip() or str(conversation_id or "").strip()
         if self._bus is not None:
             self._bus.publish(
                 EventType.CHANNEL_MESSAGE_SENT,
                 {
-                    "channel": channel,
+                    "channel": destination,
                     "content": content,
                     "conversation_id": conversation_id,
                 },
             )
 
 
-__all__ = ["TelegramChannel"]
+__all__ = [
+    "TelegramChannel",
+    "normalize_telegram_allowlist",
+    "is_telegram_sender_allowed",
+    "is_telegram_recipient_allowed",
+]

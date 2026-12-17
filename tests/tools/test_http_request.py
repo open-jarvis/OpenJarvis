@@ -8,7 +8,46 @@ import httpx
 import pytest
 import respx
 
-from openjarvis.tools.http_request import HttpRequestTool
+from openjarvis.tools.http_request import (
+    HttpRequestTool,
+    _PinnedNetworkBackend,
+)
+
+
+@pytest.fixture(autouse=True)
+def _mock_pinned_addresses(monkeypatch):
+    def resolve(url):
+        from urllib.parse import urlparse
+
+        hostname = urlparse(url).hostname or "api.example.com"
+        return hostname, ["93.184.216.34"]
+
+    monkeypatch.setattr(
+        "openjarvis.tools.http_request.resolve_public_addresses",
+        resolve,
+    )
+
+
+def test_pinned_backend_connects_to_resolved_ip(monkeypatch):
+    sock = MagicMock()
+    connect = MagicMock(return_value=sock)
+    monkeypatch.setattr(
+        "openjarvis.tools.http_request.socket.create_connection",
+        connect,
+    )
+    backend = _PinnedNetworkBackend(
+        {"api.example.com": "93.184.216.34"},
+    )
+    stream = backend.connect_tcp(
+        "api.example.com",
+        443,
+        timeout=5,
+    )
+    connect.assert_called_once_with(
+        ("93.184.216.34", 443),
+        timeout=5,
+    )
+    assert stream is not None
 
 
 @pytest.fixture(autouse=True)
@@ -241,6 +280,102 @@ class TestHttpRequestTool:
         assert result.success is True
         assert "done" in result.content
 
+    @respx.mock
+    def test_cross_origin_redirect_strips_sensitive_headers(self):
+        captured = {}
+
+        respx.get("https://public.example.com/start").mock(
+            return_value=httpx.Response(
+                302,
+                headers={"location": "https://target.example.com/final"},
+            )
+        )
+
+        def capture_target(request):
+            captured.update(dict(request.headers))
+            return httpx.Response(200, text="done")
+
+        respx.get("https://target.example.com/final").mock(side_effect=capture_target)
+        tool = HttpRequestTool()
+        with patch("openjarvis.tools.http_request.check_ssrf", return_value=None):
+            result = tool.execute(
+                url="https://public.example.com/start",
+                headers={
+                    "Authorization": "Bearer secret",
+                    "X-Github-Token": "github-secret",
+                    "PRIVATE-TOKEN": "private-secret",
+                    "X-Test": "kept",
+                },
+            )
+        assert result.success is True
+        assert "authorization" not in {key.lower() for key in captured}
+        assert "x-github-token" not in {key.lower() for key in captured}
+        assert "private-token" not in {key.lower() for key in captured}
+
+    @respx.mock
+    def test_cross_origin_301_clears_post_body(self):
+        captured = {}
+
+        respx.post("https://public.example.com/start").mock(
+            return_value=httpx.Response(
+                301,
+                headers={"location": "https://target.example.com/final"},
+            )
+        )
+
+        def capture_target(request):
+            captured["method"] = request.method
+            captured["content"] = request.content
+            return httpx.Response(200, text="done")
+
+        respx.get("https://target.example.com/final").mock(side_effect=capture_target)
+        tool = HttpRequestTool()
+        with patch("openjarvis.tools.http_request.check_ssrf", return_value=None):
+            result = tool.execute(
+                url="https://public.example.com/start",
+                method="POST",
+                body="secret-body",
+            )
+        assert result.success is True
+        assert captured["method"] == "GET"
+        assert captured["content"] in (b"", None)
+
+    @pytest.mark.parametrize("status", [307, 308])
+    @respx.mock
+    def test_cross_origin_preserving_redirect_preserves_post(self, status):
+        captured = {}
+
+        respx.post("https://public.example.com/start").mock(
+            return_value=httpx.Response(
+                status,
+                headers={"location": "https://target.example.com/final"},
+            )
+        )
+
+        def capture_target(request):
+            captured["method"] = request.method
+            captured["content"] = request.content
+            return httpx.Response(200, text="done")
+
+        respx.post("https://target.example.com/final").mock(side_effect=capture_target)
+        tool = HttpRequestTool()
+        with patch("openjarvis.tools.http_request.check_ssrf", return_value=None):
+            result = tool.execute(
+                url="https://public.example.com/start",
+                method="POST",
+                body="secret-body",
+            )
+        assert result.success is True
+        assert captured["method"] == "POST"
+        assert captured["content"] == b"secret-body"
+
+    @pytest.mark.parametrize("method", [None, 7, ["GET"]])
+    def test_method_must_be_string(self, method):
+        tool = HttpRequestTool()
+        result = tool.execute(url="https://example.com", method=method)
+        assert result.success is False
+        assert "string" in result.content.lower()
+
     def test_method_validation(self):
         """Invalid HTTP method should be rejected."""
         tool = HttpRequestTool()
@@ -287,6 +422,19 @@ class TestHttpRequestTool:
         assert result.success is True
         assert result.content == "hello world"
         assert result.metadata["truncated"] is False
+
+    @respx.mock
+    def test_unicode_response_truncates_by_utf8_bytes(self):
+        unicode_body = "界" * 600_000
+        respx.get("https://api.example.com/unicode").mock(
+            return_value=httpx.Response(200, text=unicode_body)
+        )
+        tool = HttpRequestTool()
+        with patch("openjarvis.tools.http_request.check_ssrf", return_value=None):
+            result = tool.execute(url="https://api.example.com/unicode")
+        assert result.success is True
+        assert result.metadata["truncated"] is True
+        assert len(result.content.encode("utf-8")) < 1_100_000
 
     @respx.mock
     def test_metadata_includes_headers(self):

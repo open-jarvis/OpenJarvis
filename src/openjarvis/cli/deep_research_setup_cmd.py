@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -261,13 +262,25 @@ def ingest_sources(
 
     Returns total chunks indexed across all sources.
     """
-    pipeline = IngestionPipeline(store, embedder=default_embedder())
+    from openjarvis.tools.request_context import request_context
+
+    pipeline = IngestionPipeline(
+        store,
+        embedder=default_embedder(),
+        namespace="rest:local",
+    )
     engine = SyncEngine(pipeline, state_db=state_db)
     total = 0
-    for src in sources:
-        connector = _instantiate_connector(src["connector_id"], src["config"])
-        chunks = engine.sync(connector)
-        total += chunks
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="deep-research-setup",
+        owner_id="rest:local",
+    ):
+        for src in sources:
+            connector = _instantiate_connector(src["connector_id"], src["config"])
+            chunks = engine.sync(connector, namespace="rest:local")
+            total += chunks
     return total
 
 
@@ -353,7 +366,17 @@ def _launch_chat(store: KnowledgeStore, console: Console) -> None:
             break
 
         try:
-            result = agent.run(query)
+            import uuid
+
+            from openjarvis.tools.request_context import request_context
+
+            with request_context(
+                requester_id="rest:local",
+                chat_id="rest:rest:local",
+                correlation_id=uuid.uuid4().hex,
+                owner_id="rest:local",
+            ):
+                result = agent.run(query)
             console.print(f"\n{result.content}\n")
             if result.metadata and result.metadata.get("sources"):
                 console.print("[dim]Sources:[/dim]")
@@ -379,6 +402,17 @@ def _launch_chat(store: KnowledgeStore, console: Console) -> None:
 @click.option("--skip-chat", is_flag=True, help="Ingest only, don't launch chat.")
 def deep_research_setup(obsidian_vault: Optional[str], skip_chat: bool) -> None:
     """Auto-detect local data sources, ingest, and launch Deep Research chat."""
+    from openjarvis.core.credentials import inject_credentials
+    from openjarvis.tools.request_context import (
+        set_chat_id,
+        set_correlation_id,
+        set_requester_id,
+    )
+
+    inject_credentials()
+    set_requester_id("rest:local")
+    set_chat_id("rest:rest:local")
+    set_correlation_id(uuid.uuid4().hex)
     console = Console()
     console.print("\n[bold]Deep Research Setup[/bold]\n")
 
@@ -433,18 +467,32 @@ def deep_research_setup(obsidian_vault: Optional[str], skip_chat: bool) -> None:
         )
 
     console.print("\n[bold]Ingesting...[/bold]")
-    for src in all_sources:
-        try:
-            connector = _instantiate_connector(
-                src["connector_id"],
-                src["config"],
-            )
-            pipeline = IngestionPipeline(store, embedder=embedder)
-            engine = SyncEngine(pipeline)
-            chunks = engine.sync(connector)
-            console.print(f"  {src['display_name']}: [green]{chunks} chunks[/green]")
-        except Exception as exc:  # noqa: BLE001
-            console.print(f"  {src['display_name']}: [red]error: {exc}[/red]")
+    from openjarvis.tools.request_context import request_context
+
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="deep-research-setup",
+        owner_id="rest:local",
+    ):
+        for src in all_sources:
+            try:
+                connector = _instantiate_connector(
+                    src["connector_id"],
+                    src["config"],
+                )
+                pipeline = IngestionPipeline(
+                    store,
+                    embedder=embedder,
+                    namespace="rest:local",
+                )
+                engine = SyncEngine(pipeline)
+                chunks = engine.sync(connector, namespace="rest:local")
+                console.print(
+                    f"  {src['display_name']}: [green]{chunks} chunks[/green]"
+                )
+            except Exception as exc:  # noqa: BLE001
+                console.print(f"  {src['display_name']}: [red]error: {exc}[/red]")
 
     total = store.count()
     console.print(

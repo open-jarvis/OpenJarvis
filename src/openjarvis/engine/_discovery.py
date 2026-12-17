@@ -194,6 +194,12 @@ def get_engine(
 
     Returns ``(key, engine_instance)`` or ``None`` if no engine is available.
     """
+    try:
+        from openjarvis.core.credentials import inject_credentials
+
+        inject_credentials()
+    except Exception:
+        pass
 
     def _usable(engine: InferenceEngine) -> bool:
         return engine.health() and (model is None or engine.can_serve(model))

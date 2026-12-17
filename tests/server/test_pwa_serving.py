@@ -73,6 +73,39 @@ def client_with_static(tmp_path, monkeypatch):
 
 
 class TestPWAServing:
+    def test_root_serves_spa_not_legacy_chat(self, client_with_static):
+        resp = client_with_static.get("/")
+        assert resp.status_code == 200
+        assert "SPA" in resp.text
+
+    def test_dashboard_serves_spa_not_legacy_dashboard(self, client_with_static):
+        resp = client_with_static.get("/dashboard")
+        assert resp.status_code == 200
+        assert "SPA" in resp.text
+
+    def test_unknown_api_path_does_not_return_spa_html(self, client_with_static):
+        resp = client_with_static.get("/v1/not-a-real-route")
+        assert resp.status_code == 404
+        assert "SPA" not in resp.text
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/v1",
+            "/api",
+            "/health/not-found",
+            "/webhooks/not-found",
+        ],
+    )
+    def test_reserved_unknown_paths_do_not_return_spa(
+        self,
+        client_with_static,
+        path,
+    ):
+        resp = client_with_static.get(path)
+        assert resp.status_code == 404
+        assert "SPA" not in resp.text
+
     def test_sw_js_served_as_file(self, client_with_static):
         """Service worker file should be served directly, not as index.html."""
         resp = client_with_static.get("/sw.js")

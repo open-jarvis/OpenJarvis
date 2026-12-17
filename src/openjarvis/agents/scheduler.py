@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
+import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
@@ -88,7 +90,42 @@ class AgentScheduler:
         if agent is None:
             raise ValueError(f"Agent {agent_id} not found")
 
-        config = agent.get("config", {})
+        config = agent.get("config", {}) or {}
+        owner_id = str(
+            agent.get("owner_id")
+            or config.get("_openjarvis_owner_id")
+            or config.get("_openjarvis_requester_id")
+            or ""
+        ).strip()
+        if not owner_id:
+            try:
+                pending = self._manager.get_pending_messages(agent_id)
+            except Exception:
+                pending = []
+            oldest_owner = ""
+            if pending:
+                oldest_owner = str(pending[0].get("owner_id") or "").strip()
+                if not oldest_owner:
+                    oldest_owner = str(pending[0].get("requester_id") or "").strip()
+            owner_id = oldest_owner
+        try:
+            from openjarvis.tools.request_context import is_shared_personal_principal
+
+            if is_shared_personal_principal(owner_id):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot own scheduled managed agents"
+                )
+        except PermissionError:
+            raise
+        except Exception:
+            if owner_id.startswith("rest:key:") or owner_id.startswith(
+                ("synthetic:", "process:", "daemon:", "worker:")
+            ):
+                raise PermissionError(
+                    "Shared or synthetic principals cannot own scheduled managed agents"
+                )
+        chat_id = str(config.get("_openjarvis_chat_id", "") or "").strip()
+        correlation_id = str(config.get("_openjarvis_correlation_id", "") or "").strip()
         schedule_type = config.get("schedule_type", "manual")
         schedule_value = config.get("schedule_value", 0)
         timezone_name = config.get("timezone") or None
@@ -101,12 +138,22 @@ class AgentScheduler:
         else:
             next_fire = float("inf")  # Manual: never auto-fires
 
+        # Owner is the authoritative scheduler identity.  Do not fall back to
+        # chat metadata or infer it after the config block.
+        requester_id = owner_id
+        chat_id = str(config.get("_openjarvis_chat_id") or "").strip()
+        correlation_id = str(config.get("_openjarvis_correlation_id") or "").strip()
+
         with self._lock:
             self._agents[agent_id] = {
                 "schedule_type": schedule_type,
                 "schedule_value": schedule_value,
                 "timezone": timezone_name,
                 "next_fire": next_fire,
+                "requester_id": requester_id,
+                "chat_id": chat_id,
+                "correlation_id": correlation_id,
+                "owner_id": owner_id,
             }
 
         logger.info(
@@ -206,7 +253,114 @@ class AgentScheduler:
 
             logger.info("Firing tick for agent %s", agent_id)
             try:
-                self._executor.execute_tick(agent_id)
+                from openjarvis.tools.request_context import request_context
+
+                config = agent.get("config", {}) or {}
+                owner_id = str(
+                    agent.get("owner_id")
+                    or info.get("owner_id")
+                    or config.get("_openjarvis_owner_id")
+                    or config.get("_openjarvis_requester_id")
+                    or ""
+                ).strip()
+                requester_id = str(info.get("requester_id") or "").strip()
+                chat_id = str(
+                    info.get("chat_id") or config.get("_openjarvis_chat_id") or ""
+                ).strip()
+                correlation_id = str(
+                    info.get("correlation_id")
+                    or config.get("_openjarvis_correlation_id")
+                    or ""
+                ).strip()
+                if not owner_id:
+                    owner_id = requester_id or "rest:local"
+                pending = self._manager.get_pending_messages(
+                    agent_id,
+                    requester_id=owner_id,
+                )
+                if pending:
+                    pending_by_age = sorted(
+                        pending,
+                        key=lambda message: float(message.get("created_at") or 0),
+                    )
+                    oldest = pending_by_age[0]
+                    pending_requester = str(oldest.get("requester_id") or "").strip()
+                    if pending_requester:
+                        requester_id = pending_requester
+                        chat_id = str(oldest.get("chat_id") or chat_id or "").strip()
+                        correlation_id = str(
+                            oldest.get("correlation_id") or correlation_id or ""
+                        ).strip()
+                elif not requester_id:
+                    requester_id = owner_id or "rest:local"
+                if not chat_id:
+                    chat_id = f"rest:{requester_id}"
+                if not correlation_id:
+                    correlation_id = uuid.uuid4().hex
+                try:
+                    from openjarvis.tools.request_context import (
+                        is_shared_personal_principal,
+                    )
+
+                    shared_principal = is_shared_personal_principal(requester_id)
+                    owner_shared_principal = is_shared_personal_principal(owner_id)
+                except Exception:
+                    shared_principal = requester_id.startswith("rest:key:")
+                    owner_shared_principal = owner_id.startswith("rest:key:")
+                if shared_principal or owner_shared_principal:
+                    logger.warning(
+                        "Skipping scheduled tick for shared or synthetic principal"
+                    )
+                    with self._lock:
+                        if agent_id in self._agents:
+                            if info["schedule_type"] == "cron":
+                                self._agents[agent_id]["next_fire"] = _next_cron_fire(
+                                    str(info["schedule_value"]),
+                                    now,
+                                    info.get("timezone"),
+                                )
+                            elif info["schedule_type"] == "interval":
+                                self._agents[agent_id]["next_fire"] = now + float(
+                                    info["schedule_value"]
+                                )
+                    continue
+                with request_context(
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=str(
+                        info.get("owner_id")
+                        or agent.get("owner_id")
+                        or config.get("_openjarvis_owner_id")
+                        or requester_id
+                    ).strip(),
+                ):
+                    execute_tick = getattr(self._executor, "execute_tick", None)
+                    if not callable(execute_tick):
+                        raise RuntimeError("Executor does not support execute_tick")
+                    try:
+                        signature = inspect.signature(execute_tick)
+                        accepts_context = "requester_id" in signature.parameters or any(
+                            parameter.kind == inspect.Parameter.VAR_KEYWORD
+                            for parameter in signature.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_context = False
+                    if accepts_context:
+                        execute_tick(
+                            agent_id,
+                            requester_id=requester_id,
+                            chat_id=chat_id,
+                            correlation_id=correlation_id,
+                            owner_id=str(
+                                info.get("owner_id")
+                                or agent.get("owner_id")
+                                or config.get("_openjarvis_owner_id")
+                                or requester_id
+                            ).strip(),
+                        )
+                    else:
+                        execute_tick(agent_id)
             except Exception:
                 logger.exception("Error executing tick for agent %s", agent_id)
 

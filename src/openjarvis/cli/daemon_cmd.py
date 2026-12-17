@@ -490,6 +490,22 @@ def stop() -> None:
     if frontend_pid is not None:
         console.print(f"[green]Frontend stopped[/green] (PID {frontend_pid}).")
 
+    # Channel listeners are sibling daemons, not children of the server.
+    # Stop them explicitly so SIGTERM of the OpenJarvis server never relies on
+    # process-global PID guessing.
+    try:
+        from openjarvis.channels.imessage_daemon import stop_daemon as stop_imessage
+
+        stop_imessage()
+    except Exception:
+        pass
+    try:
+        from openjarvis.channels.slack_daemon import stop_daemon as stop_slack
+
+        stop_slack()
+    except Exception:
+        pass
+
     pid = _read_pid()
     if pid is None:
         console.print("[yellow]No running server found.[/yellow]")

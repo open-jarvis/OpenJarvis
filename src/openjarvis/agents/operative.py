@@ -177,6 +177,11 @@ class OperativeAgent(ToolUsingAgent):
                         if context is not None
                         else ""
                     ),
+                    owner_id=(
+                        context.metadata.get("owner_id", "")
+                        if context is not None
+                        else ""
+                    ),
                 )
                 for i, tc in enumerate(raw_tool_calls)
             ]
@@ -285,7 +290,15 @@ class OperativeAgent(ToolUsingAgent):
             return ""
         state_key = f"operator:{self._operator_id}:state"
         try:
-            result = self._memory_backend.retrieve(state_key)
+            from openjarvis.tools.request_context import get_requester_id
+
+            namespace = get_requester_id() or "rest:local"
+            if namespace.startswith("rest:key:"):
+                return ""
+            result = self._memory_backend.retrieve(
+                state_key,
+                namespace=namespace,
+            )
             if result:
                 return result if isinstance(result, str) else str(result)
         except Exception:
@@ -341,7 +354,16 @@ class OperativeAgent(ToolUsingAgent):
         try:
             # Store a summary of the agent's response as state
             summary = content[:1000]
-            self._memory_backend.store(state_key, summary)
+            from openjarvis.tools.request_context import get_requester_id
+
+            namespace = get_requester_id() or "rest:local"
+            if namespace.startswith("rest:key:"):
+                return
+            self._memory_backend.store(
+                state_key,
+                summary,
+                metadata={"_openjarvis_namespace": namespace},
+            )
         except Exception:
             logger.debug(
                 "Could not auto-persist state for operator %s",

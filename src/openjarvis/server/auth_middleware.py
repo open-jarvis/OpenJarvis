@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
 import os
 import secrets
@@ -36,7 +37,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
     def __init__(self, app, api_key: str = "") -> None:  # noqa: ANN001
         super().__init__(app)
-        self._api_key = api_key or os.environ.get("OPENJARVIS_API_KEY", "")
+        self._api_key = str(api_key or "").strip()
+        if not self._api_key:
+            self._api_key = str(os.environ.get("OPENJARVIS_API_KEY", "") or "").strip()
 
     async def dispatch(self, request: Request, call_next):  # noqa: ANN001
         # Browser CORS preflights never carry Authorization, and rejecting
@@ -60,7 +63,26 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     {"detail": "Invalid API key"},
                     status_code=401,
                 )
+            request.state.requester_id = self._requester_id_for_key(token)
+            request.state.chat_id = f"rest:{request.state.requester_id}"
+            request.state.correlation_id = secrets.token_hex(16)
+        elif not self._api_key and self._requires_auth(request.url.path):
+            request.state.requester_id = "rest:local"
+            request.state.chat_id = "rest:rest:local"
+            request.state.correlation_id = secrets.token_hex(16)
         return await call_next(request)
+
+    @staticmethod
+    def _requester_id_for_key(api_key: str) -> str:
+        """Derive the stable shared identity represented by an API key.
+
+        A shared bearer key is not an independent user-authentication
+        principal.  It intentionally maps every holder of that key to the same
+        stable namespace.  Per-user identities require a trusted authentication
+        integration; request headers are never consulted here.
+        """
+        fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
+        return f"rest:key:{fingerprint}"
 
     @staticmethod
     def _is_cors_preflight(request: Request) -> bool:
@@ -85,6 +107,16 @@ class AuthMiddleware(BaseHTTPMiddleware):
         endpoints. This only applies when an API key is configured at all, so
         keyless local use is unchanged.
         """
+        parts = path.rstrip("/").split("/")
+        if (
+            len(parts) == 6
+            and parts[1] == "v1"
+            and parts[2] == "connectors"
+            and parts[4] == "oauth"
+            and parts[5] == "callback"
+        ):
+            return False
+
         return (
             path.startswith("/v1/")
             or path.startswith("/api/")
@@ -157,6 +189,100 @@ def _offered_websocket_auth(websocket) -> tuple[str, str | None]:  # noqa: ANN00
     return credentials[0], _WS_AUTH_PROTOCOL
 
 
+def websocket_origin_allowed(websocket) -> bool:  # noqa: ANN001
+    """Allow same-origin and configured CORS origins for WebSocket upgrades."""
+    origin = str(websocket.headers.get("origin", "") or "").strip()
+    if not origin:
+        return True
+
+    def normalize(value: str) -> str:
+        return str(value or "").strip().rstrip("/").lower()
+
+    normalized_origin = normalize(origin)
+    allowed_origins = getattr(websocket.app.state, "cors_origins", None)
+    if not isinstance(allowed_origins, (list, tuple, set)):
+        allowed_origins = [
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "https://localhost:8000",
+            "https://127.0.0.1:8000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ]
+
+    if normalized_origin in {normalize(value) for value in allowed_origins}:
+        return True
+    return False
+
+
+def _http_origin_allowed(request: Request) -> bool:
+    """Allow requests only from configured origins and canonical server hosts."""
+    host_header = str(request.headers.get("host", "") or "").strip()
+    if host_header:
+        try:
+            from urllib.parse import urlsplit
+
+            parsed_host = urlsplit(f"//{host_header}")
+            host_name = str(parsed_host.hostname or "").strip().lower()
+        except Exception:
+            host_name = host_header.split(":", 1)[0].strip().lower()
+        allowed_hosts = getattr(request.app.state, "allowed_hosts", None)
+        if not isinstance(allowed_hosts, (list, tuple, set)):
+            allowed_hosts = {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+                "testserver",
+            }
+        normalized_allowed_hosts = {
+            str(value or "").strip().lower().rstrip(".") for value in allowed_hosts
+        }
+        if host_name not in normalized_allowed_hosts:
+            return False
+
+    origin = str(request.headers.get("origin", "") or "").strip()
+    if not origin:
+        return True
+
+    def normalize(value: str) -> str:
+        return str(value or "").strip().rstrip("/").lower()
+
+    normalized_origin = normalize(origin)
+    allowed_origins = getattr(request.app.state, "cors_origins", None)
+    if not isinstance(allowed_origins, (list, tuple, set)):
+        allowed_origins = [
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+            "https://localhost:8000",
+            "https://127.0.0.1:8000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:5174",
+            "http://127.0.0.1:5174",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
+        ]
+    return normalized_origin in {normalize(value) for value in allowed_origins}
+
+
+class OriginGuardMiddleware(BaseHTTPMiddleware):
+    """Reject cross-origin and rebinding HTTP requests before dispatch."""
+
+    async def dispatch(self, request: Request, call_next):  # noqa: ANN001
+        if request.method.upper() != "OPTIONS" and not _http_origin_allowed(request):
+            return JSONResponse(
+                {"detail": "Disallowed Origin"},
+                status_code=403,
+            )
+        return await call_next(request)
+
+
 def authenticate_websocket(
     websocket,  # noqa: ANN001
     expected_key: str,
@@ -169,6 +295,8 @@ def authenticate_websocket(
     makes the credential valid subprotocol syntax; it does not make it secret.
     """
     credential_protocol, selected_protocol = _offered_websocket_auth(websocket)
+    if not websocket_origin_allowed(websocket):
+        return False, selected_protocol
 
     # Match AuthMiddleware's local, keyless behavior. If a stale client still
     # offers a well-formed auth protocol, negotiate it so the browser does not

@@ -22,6 +22,28 @@ from typing import Any, Dict, List, Optional
 
 from openjarvis.core.paths import get_config_dir
 
+
+def _is_disallowed_requester(requester_id: str) -> bool:
+    try:
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        return is_shared_personal_principal(requester_id)
+    except Exception:
+        normalized = str(requester_id or "").strip().lower()
+        return (
+            normalized.startswith("rest:key:")
+            or normalized == "household:shared"
+            or normalized in ("shared", "rest:shared", "namespace:shared")
+            or normalized.startswith(
+                ("shared:", "household:", "rest:shared:", "namespace:shared:")
+            )
+            or normalized.startswith("synthetic:")
+            or normalized.startswith("process:")
+            or normalized.startswith("daemon:")
+            or normalized.startswith("worker:")
+        )
+
+
 # ---------------------------------------------------------------------------
 # Decision constants
 # ---------------------------------------------------------------------------
@@ -157,9 +179,19 @@ class ApprovalStore:
         if not db_path:
             db_path = str(get_config_dir() / "approvals.db")
         self._db_path = db_path
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        if db_path != ":memory:":
+            from openjarvis.security.file_utils import secure_create
+
+            secure_create(Path(db_path), mode=0o600)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
+        if db_path != ":memory:":
+            import os
+
+            for suffix in ("", "-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.exists():
+                    os.chmod(sidecar, 0o600)
         self._lock = threading.RLock()
         self._create_tables()
         self._conn.commit()
@@ -225,6 +257,13 @@ class ApprovalStore:
         requester_id: str = "",
     ) -> PendingAction:
         """Create and persist a new pending action."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            requester_id = "rest:local"
+        if _is_disallowed_requester(requester_id):
+            raise ValueError(
+                "Shared or synthetic principals cannot queue personal approvals"
+            )
         now = datetime.now(timezone.utc)
         action = PendingAction(
             id=uuid.uuid4().hex[:12],
@@ -236,7 +275,7 @@ class ApprovalStore:
             status=STATUS_PENDING,
             created_at=now.isoformat(),
             expires_at=(now + timedelta(hours=ttl_hours)).isoformat(),
-            requester_id=requester_id or "",
+            requester_id=requester_id,
         )
         self._conn.execute(
             """
@@ -287,6 +326,8 @@ class ApprovalStore:
         requester_id = str(requester_id or "").strip()
         if not requester_id:
             return False
+        if _is_disallowed_requester(requester_id):
+            return False
         with self._lock:
             action = self.get_action(action_id)
             if (
@@ -319,6 +360,8 @@ class ApprovalStore:
         requester_id = str(requester_id or "").strip()
         if not requester_id:
             return False
+        if _is_disallowed_requester(requester_id):
+            return False
         with self._lock:
             action = self.get_action(action_id)
             if (
@@ -336,38 +379,95 @@ class ApprovalStore:
             self._conn.commit()
             return cur.rowcount == 1
 
-    def complete_execution(self, action_id: str) -> bool:
+    def complete_execution(
+        self,
+        action_id: str,
+        *,
+        requester_id: str,
+    ) -> bool:
         """Complete an executing lease after the side effect succeeded."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return False
         with self._lock:
+            action = self.get_action(action_id)
+            if (
+                action is None
+                or action.requester_id != requester_id
+                or action.status != STATUS_EXECUTING
+            ):
+                return False
             now = datetime.now(timezone.utc).isoformat()
             cur = self._conn.execute(
                 "UPDATE pending_actions SET status = ?, decision_at = ? "
-                "WHERE id = ? AND status = ?",
-                (STATUS_EXECUTED, now, action_id, STATUS_EXECUTING),
+                "WHERE id = ? AND status = ? AND requester_id = ?",
+                (
+                    STATUS_EXECUTED,
+                    now,
+                    action_id,
+                    STATUS_EXECUTING,
+                    requester_id,
+                ),
             )
             self._conn.commit()
             return cur.rowcount == 1
 
-    def fail_execution(self, action_id: str) -> None:
-        """Restore a live executing lease to approved or expire it."""
+    def fail_execution(
+        self,
+        action_id: str,
+        *,
+        requester_id: str,
+    ) -> bool:
+        """Restore a live executing lease to pending for retry or expire it."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return False
         with self._lock:
+            action = self.get_action(action_id)
+            if (
+                action is None
+                or action.requester_id != requester_id
+                or action.status != STATUS_EXECUTING
+            ):
+                return False
             now = datetime.now(timezone.utc).isoformat()
             cur = self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ? "
-                "WHERE id = ? AND status = ? AND expires_at > ?",
-                (STATUS_APPROVED, now, action_id, STATUS_EXECUTING, now),
+                "UPDATE pending_actions SET status = ?, decision_at = NULL "
+                "WHERE id = ? AND status = ? AND requester_id = ? AND expires_at > ?",
+                (
+                    STATUS_PENDING,
+                    action_id,
+                    STATUS_EXECUTING,
+                    requester_id,
+                    now,
+                ),
             )
             if cur.rowcount == 0:
-                self._conn.execute(
+                expired_cur = self._conn.execute(
                     "UPDATE pending_actions SET status = ?, decision_at = ? "
-                    "WHERE id = ? AND status = ?",
-                    (STATUS_EXPIRED, now, action_id, STATUS_EXECUTING),
+                    "WHERE id = ? AND status = ? AND requester_id = ?",
+                    (
+                        STATUS_EXPIRED,
+                        now,
+                        action_id,
+                        STATUS_EXECUTING,
+                        requester_id,
+                    ),
                 )
+                expired_rowcount = expired_cur.rowcount
+            else:
+                expired_rowcount = 0
             self._conn.commit()
+            return cur.rowcount == 1 or expired_rowcount == 1
 
     def list_pending(self, requester_id: str = "") -> List[PendingAction]:
         """Return all non-expired pending actions."""
         now = datetime.now(timezone.utc).isoformat()
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            return []
+        if _is_disallowed_requester(requester_id):
+            return []
         if requester_id:
             rows = self._conn.execute(
                 "SELECT id, action_type, description, payload, permission_key, "
@@ -379,12 +479,12 @@ class ApprovalStore:
             ).fetchall()
         else:
             rows = self._conn.execute(
-            "SELECT id, action_type, description, payload, permission_key, "
-            "tier, status, created_at, expires_at, notification_sent, "
-            "decision_at, requester_id "
-            "FROM pending_actions WHERE status = ? AND expires_at > ? "
-            "ORDER BY created_at",
-            (STATUS_PENDING, now),
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, "
+                "decision_at, requester_id "
+                "FROM pending_actions WHERE status = ? AND expires_at > ? "
+                "ORDER BY created_at",
+                (STATUS_PENDING, now),
             ).fetchall()
         return [PendingAction.from_row(r) for r in rows]
 
@@ -393,6 +493,8 @@ class ApprovalStore:
         now = datetime.now(timezone.utc).isoformat()
         requester_id = str(requester_id or "").strip()
         if not requester_id:
+            return []
+        if _is_disallowed_requester(requester_id):
             return []
         with self._lock:
             rows = self._conn.execute(
@@ -411,20 +513,33 @@ class ApprovalStore:
         status: str,
         *,
         notification_sent: Optional[bool] = None,
+        requester_id: str,
     ) -> None:
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return
+        action = self.get_action(action_id)
+        if action is None or action.requester_id != requester_id:
+            return
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             if notification_sent is not None:
                 self._conn.execute(
                     "UPDATE pending_actions SET status = ?, decision_at = ?, "
-                    "notification_sent = ? WHERE id = ?",
-                    (status, now, int(notification_sent), action_id),
+                    "notification_sent = ? WHERE id = ? AND requester_id = ?",
+                    (
+                        status,
+                        now,
+                        int(notification_sent),
+                        action_id,
+                        requester_id,
+                    ),
                 )
             else:
                 self._conn.execute(
                     "UPDATE pending_actions SET status = ?, decision_at = ? "
-                    "WHERE id = ?",
-                    (status, now, action_id),
+                    "WHERE id = ? AND requester_id = ?",
+                    (status, now, action_id, requester_id),
                 )
             self._conn.commit()
 
@@ -432,12 +547,21 @@ class ApprovalStore:
         self,
         action_id: str,
         notification_sent: bool = True,
+        *,
+        requester_id: str,
     ) -> None:
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return
+        action = self.get_action(action_id)
+        if action is None or action.requester_id != requester_id:
+            return
         """Update only notification metadata, never an approval status."""
         with self._lock:
             self._conn.execute(
-                "UPDATE pending_actions SET notification_sent = ? WHERE id = ?",
-                (int(notification_sent), action_id),
+                "UPDATE pending_actions SET notification_sent = ? "
+                "WHERE id = ? AND requester_id = ?",
+                (int(notification_sent), action_id, requester_id),
             )
             self._conn.commit()
 
@@ -473,20 +597,17 @@ class ApprovalStore:
         permission_key: str,
         requester_id: str = "",
     ) -> Optional[PermissionRule]:
-        if requester_id:
-            row = self._conn.execute(
-                "SELECT permission_key, decision, times_approved, "
-                "times_denied, last_updated, notes "
-                "FROM requester_permission_memory "
-                "WHERE requester_id = ? AND permission_key = ?",
-                (requester_id, permission_key),
-            ).fetchone()
-            if row:
-                return PermissionRule.from_row(row)
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            return None
+        if _is_disallowed_requester(requester_id):
+            return None
         row = self._conn.execute(
-            "SELECT permission_key, decision, times_approved, times_denied, "
-            "last_updated, notes FROM permission_memory WHERE permission_key = ?",
-            (permission_key,),
+            "SELECT permission_key, decision, times_approved, "
+            "times_denied, last_updated, notes "
+            "FROM requester_permission_memory "
+            "WHERE requester_id = ? AND permission_key = ?",
+            (requester_id, permission_key),
         ).fetchone()
         return PermissionRule.from_row(row) if row else None
 
@@ -500,56 +621,37 @@ class ApprovalStore:
         requester_id: str = "",
     ) -> None:
         """Upsert a permission rule, incrementing the relevant counter."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            raise ValueError("requester_id is required for permission memory")
+        if _is_disallowed_requester(requester_id):
+            raise ValueError(
+                "Shared or synthetic principals cannot store personal permission memory"
+            )
         now = datetime.now(timezone.utc).isoformat()
         approved_increment = 1 if approved else 0
         denied_increment = 0 if approved else 1
         with self._lock:
-            if requester_id:
-                self._conn.execute(
-                    "INSERT INTO requester_permission_memory "
-                    "(requester_id, permission_key, decision, "
-                    "times_approved, times_denied, last_updated, notes) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(requester_id, permission_key) "
-                    "DO UPDATE SET "
-                    "decision=excluded.decision, "
-                    "times_approved="
-                    "requester_permission_memory.times_approved"
-                    "+excluded.times_approved, "
-                    "times_denied="
-                    "requester_permission_memory.times_denied"
-                    "+excluded.times_denied, "
-                    "last_updated=excluded.last_updated, "
-                    "notes=CASE WHEN excluded.notes='' "
-                    "THEN requester_permission_memory.notes "
-                    "ELSE excluded.notes END",
-                    (
-                        requester_id,
-                        permission_key,
-                        decision,
-                        approved_increment,
-                        denied_increment,
-                        now,
-                        notes,
-                    ),
-                )
-                self._conn.commit()
-                return
             self._conn.execute(
-                "INSERT INTO permission_memory "
-                "(permission_key, decision, times_approved, times_denied, "
-                "last_updated, notes) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(permission_key) DO UPDATE SET "
+                "INSERT INTO requester_permission_memory "
+                "(requester_id, permission_key, decision, "
+                "times_approved, times_denied, last_updated, notes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(requester_id, permission_key) "
+                "DO UPDATE SET "
                 "decision=excluded.decision, "
                 "times_approved="
-                "permission_memory.times_approved+excluded.times_approved, "
+                "requester_permission_memory.times_approved"
+                "+excluded.times_approved, "
                 "times_denied="
-                "permission_memory.times_denied+excluded.times_denied, "
+                "requester_permission_memory.times_denied"
+                "+excluded.times_denied, "
                 "last_updated=excluded.last_updated, "
                 "notes=CASE WHEN excluded.notes='' "
-                "THEN permission_memory.notes ELSE excluded.notes END",
+                "THEN requester_permission_memory.notes "
+                "ELSE excluded.notes END",
                 (
+                    requester_id,
                     permission_key,
                     decision,
                     approved_increment,
@@ -565,34 +667,46 @@ class ApprovalStore:
         permission_key: str,
         requester_id: str = "",
     ) -> None:
-        if requester_id:
-            self._conn.execute(
-                "DELETE FROM requester_permission_memory "
-                "WHERE requester_id = ? AND permission_key = ?",
-                (requester_id, permission_key),
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            raise ValueError("requester_id is required for permission memory")
+        if _is_disallowed_requester(requester_id):
+            raise ValueError(
+                "Shared or synthetic principals cannot clear personal permission memory"
             )
-        else:
-            self._conn.execute(
-                "DELETE FROM permission_memory WHERE permission_key = ?",
-                (permission_key,),
-            )
+        self._conn.execute(
+            "DELETE FROM requester_permission_memory "
+            "WHERE requester_id = ? AND permission_key = ?",
+            (requester_id, permission_key),
+        )
         self._conn.commit()
 
-    def list_permissions(self) -> List[PermissionRule]:
+    def list_permissions(self, requester_id: str = "") -> List[PermissionRule]:
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return []
         rows = self._conn.execute(
             "SELECT permission_key, decision, times_approved, times_denied, "
-            "last_updated, notes FROM permission_memory ORDER BY last_updated DESC"
+            "last_updated, notes FROM requester_permission_memory "
+            "WHERE requester_id = ? ORDER BY last_updated DESC",
+            (requester_id,),
         ).fetchall()
         return [PermissionRule.from_row(r) for r in rows]
 
-    def get_seen_ids(self) -> set:
+    def get_seen_ids(self, requester_id: str = "") -> set:
         """Return all doc_ids and message_ids previously queued (any status).
 
         Used by ``ProactiveAgent`` to skip items it has already proposed so
         they don't resurface on every run while still unread/unanswered.
         """
         seen: set = set()
-        rows = self._conn.execute("SELECT payload FROM pending_actions").fetchall()
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return seen
+        rows = self._conn.execute(
+            "SELECT payload FROM pending_actions WHERE requester_id = ?",
+            (requester_id,),
+        ).fetchall()
         for (payload_json,) in rows:
             try:
                 payload = json.loads(payload_json) if payload_json else {}

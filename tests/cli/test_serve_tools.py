@@ -119,23 +119,29 @@ def test_build_serve_tools_wires_memory_llm_and_channel_deps():
     from unittest.mock import MagicMock
 
     from openjarvis.cli.serve import _build_serve_tools
+    from openjarvis.tools.request_context import request_context
     from openjarvis.tools.storage._stubs import MemoryBackend, RetrievalResult
 
     class _InMemoryBackend(MemoryBackend):
         backend_id = "in-memory-test"
 
         def __init__(self) -> None:
-            self._docs: dict[str, str] = {}
+            self._docs: dict[str, tuple[str, dict]] = {}
 
         def store(self, content: str, *, source: str = "", metadata=None) -> str:
             doc_id = f"doc-{len(self._docs) + 1}"
-            self._docs[doc_id] = content
+            self._docs[doc_id] = (content, dict(metadata or {}))
             return doc_id
 
         def retrieve(self, query: str, *, top_k: int = 5, **kwargs):
             return [
-                RetrievalResult(content=text, score=1.0, source=doc_id)
-                for doc_id, text in self._docs.items()
+                RetrievalResult(
+                    content=text,
+                    score=1.0,
+                    source=doc_id,
+                    metadata=dict(metadata),
+                )
+                for doc_id, (text, metadata) in self._docs.items()
                 if query.lower() in text.lower()
             ][:top_k]
 
@@ -178,14 +184,31 @@ def test_build_serve_tools_wires_memory_llm_and_channel_deps():
     assert by_name["llm"]._model == "test-model"
     assert by_name["channel_send"]._channel is channel
 
-    stored = by_name["memory_store"].execute(content="remember my car is a blue Beetle")
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        stored = by_name["memory_store"].execute(
+            content="remember my car is a blue Beetle"
+        )
     assert stored.success, stored.content
 
-    found = by_name["memory_search"].execute(query="blue Beetle")
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        found = by_name["memory_search"].execute(query="blue Beetle")
     assert found.success, found.content
     assert "blue Beetle" in found.content
 
-    retrieved = by_name["retrieval"].execute(query="blue Beetle")
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        retrieved = by_name["retrieval"].execute(query="blue Beetle")
     assert retrieved.success, retrieved.content
     assert "blue Beetle" in retrieved.content
 

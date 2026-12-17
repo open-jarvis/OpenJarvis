@@ -462,7 +462,7 @@ class TestMentionPolling:
 
 
 class TestEnvVarExpansion:
-    """Verify the http_request tool expands $ENV_VARS in headers."""
+    """Verify the http_request tool never expands environment variables in headers."""
 
     def test_github_token_expanded(self):
         """$GITHUB_TOKEN in Authorization header should be expanded."""
@@ -486,7 +486,7 @@ class TestEnvVarExpansion:
             ),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request.httpx.Client.request",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -502,7 +502,7 @@ class TestEnvVarExpansion:
 
         assert result.success is True
         actual_headers = mock_req.call_args[1]["headers"]
-        assert actual_headers["Authorization"] == "Bearer ghp_test123"
+        assert actual_headers["Authorization"] == "Bearer $GITHUB_TOKEN"
         assert actual_headers["Accept"] == "application/vnd.github+json"
 
     def test_unexpanded_var_without_env(self):
@@ -528,7 +528,7 @@ class TestEnvVarExpansion:
             ),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request.httpx.Client.request",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -563,7 +563,7 @@ class TestEnvVarExpansion:
             ),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request.httpx.Client.request",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -796,7 +796,7 @@ class TestGitHubIssueCreation:
             patch("openjarvis._rust_bridge.get_rust_module", return_value=mock_rust),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request.httpx.Client.request",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -825,7 +825,7 @@ class TestGitHubIssueCreation:
         actual_call = mock_req.call_args
         assert actual_call[0][0] == "POST"
         assert "api.github.com" in actual_call[0][1]
-        assert actual_call[1]["headers"]["Authorization"] == "Bearer ghp_testtoken123"
+        assert actual_call[1]["headers"]["Authorization"] == "Bearer $GITHUB_TOKEN"
 
         body = actual_call[1]["content"]
         parsed_body = json.loads(body)
@@ -850,7 +850,7 @@ class TestGitHubIssueCreation:
             patch("openjarvis._rust_bridge.get_rust_module", return_value=mock_rust),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request.httpx.Client.request",
                 return_value=mock_resp,
             ) as mock_req,
         ):

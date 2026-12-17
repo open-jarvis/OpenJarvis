@@ -29,8 +29,9 @@ from urllib.parse import urljoin
 from openjarvis import __version__
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
-from openjarvis.security.ssrf import check_ssrf
+from openjarvis.security.ssrf import check_ssrf, resolve_public_addresses
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+from openjarvis.tools.http_request import _PinnedHTTPTransport
 
 logger = logging.getLogger(__name__)
 
@@ -248,20 +249,40 @@ class WebSearchTool(BaseTool):
 
         url = WebSearchTool._normalize_url(url)
         current_url = url.strip()
-        # One client preserves cookie scope across redirect hops. Its lifetime
-        # is limited to this fetch so unrelated requests do not share cookies.
-        with httpx.Client(
-            follow_redirects=False,
-            timeout=30.0,
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible; OpenJarvis/1.0; +https://github.com/openjarvis)"
-            },
-        ) as client:
-            for _ in range(_MAX_FETCH_REDIRECTS + 1):
-                ssrf_error = check_ssrf(current_url)
-                if ssrf_error:
-                    raise ValueError(ssrf_error)
+        # Pinned transports change per redirect hop, but a shared cookie jar
+        # preserves Secure/cross-host scoping without sharing cookies across
+        # unrelated fetches.
+        cookies = httpx.Cookies()
+        for _ in range(_MAX_FETCH_REDIRECTS + 1):
+            ssrf_error = check_ssrf(current_url)
+            if ssrf_error:
+                raise ValueError(ssrf_error)
+            pinned_hostname, pinned_addresses = resolve_public_addresses(current_url)
+            if pinned_hostname is None:
+                raise ValueError(str(pinned_addresses))
+            pinned_ip = pinned_addresses[0]
+            transport = _PinnedHTTPTransport(
+                pinned_hostname,
+                pinned_ip,
+                verify=True,
+            )
+            with httpx.Client(
+                transport=transport,
+                follow_redirects=False,
+                timeout=30.0,
+                trust_env=False,
+                cookies=cookies,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (compatible; OpenJarvis/1.0; +https://github.com/openjarvis)"
+                },
+            ) as client:
                 resp = client.get(current_url)
+                try:
+                    cookies.extract_cookies(resp)
+                except (AttributeError, TypeError, ValueError, RuntimeError):
+                    # Mocked/streamed responses may not attach a real request.
+                    # Real httpx responses are processed above by this call.
+                    pass
                 if resp.status_code not in _REDIRECT_STATUS_CODES:
                     resp.raise_for_status()
                     break
@@ -270,10 +291,10 @@ class WebSearchTool(BaseTool):
                     resp.raise_for_status()
                     break
                 current_url = urljoin(str(resp.url), location)
-            else:
-                raise ValueError(
-                    f"URL exceeded the maximum of {_MAX_FETCH_REDIRECTS} redirects"
-                )
+        else:
+            raise ValueError(
+                f"URL exceeded the maximum of {_MAX_FETCH_REDIRECTS} redirects"
+            )
         content_type = resp.headers.get("content-type", "")
         if "application/pdf" in content_type:
             return (

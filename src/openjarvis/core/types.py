@@ -69,6 +69,36 @@ class ToolCall:
     requester_id: str = ""
     chat_id: str = ""
     correlation_id: str = ""
+    owner_id: str = ""
+
+    def __post_init__(self) -> None:
+        """Fill missing immutable identity fields from the active context.
+
+        Tool calls are created in several agent loops and direct engine paths.
+        Keeping this fallback at the dataclass boundary ensures a ToolCall
+        cannot lose requester/chat/correlation/owner context because a
+        particular loop omitted it.
+        """
+        try:
+            from openjarvis.tools.request_context import (
+                get_chat_id,
+                get_correlation_id,
+                get_owner_id,
+                get_requester_id,
+            )
+
+            if not self.requester_id:
+                self.requester_id = get_requester_id()
+            if not self.chat_id:
+                self.chat_id = get_chat_id()
+            if not self.correlation_id:
+                self.correlation_id = get_correlation_id()
+            if not self.owner_id:
+                self.owner_id = get_owner_id()
+        except Exception:
+            # Context propagation must never turn a locally constructed
+            # ToolCall into a failure at construction time.
+            pass
 
 
 @dataclass(slots=True)
@@ -287,8 +317,48 @@ class Trace:
     ended_at: float = 0.0
     total_tokens: int = 0
     total_latency_seconds: float = 0.0
+    owner_id: str = ""
+    requester_id: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
     messages: List[Dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        requester_id = str(self.requester_id or "").strip()
+        owner_id = str(self.owner_id or "").strip()
+
+        if owner_id and not requester_id:
+            requester_id = owner_id
+        if requester_id and not owner_id:
+            owner_id = requester_id
+
+        if requester_id and owner_id:
+            self.requester_id = requester_id
+            self.owner_id = owner_id
+            return
+
+        local_requester = "rest:local"
+        try:
+            from openjarvis.tools.request_context import (
+                LOCAL_REQUESTER_ID,
+                get_owner_id,
+                get_requester_id,
+            )
+
+            local_requester = LOCAL_REQUESTER_ID
+            if not requester_id:
+                requester_id = str(get_requester_id() or "").strip()
+            if not owner_id:
+                owner_id = str(get_owner_id() or requester_id).strip()
+        except Exception:
+            pass
+
+        if not requester_id:
+            requester_id = local_requester
+        if not owner_id:
+            owner_id = requester_id
+
+        self.requester_id = requester_id
+        self.owner_id = owner_id
 
     def add_step(self, step: TraceStep) -> None:
         """Append a step and update running totals."""

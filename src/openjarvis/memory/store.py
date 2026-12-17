@@ -24,6 +24,7 @@ from typing import Any, Iterable, Iterator, List
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import FactStoreRegistry
+from openjarvis.tools.request_context import is_shared_personal_principal
 
 if sys.platform != "win32":
     import fcntl
@@ -133,6 +134,8 @@ class Fact:
     created_at: float = 0.0
     # Provenance tier: one of the TRUST_* constants above ("" for legacy rows).
     trust: str = ""
+    # Stable requester/session namespace. Empty is legacy/untrusted for recall.
+    namespace: str = ""
 
     @property
     def trusted_for_recall(self) -> bool:
@@ -149,23 +152,47 @@ class FactStore(ABC):
     """Abstract persistent store for extracted memory facts."""
 
     @abstractmethod
-    def add(self, text: str, source: str = "") -> bool:
+    def add(
+        self,
+        text: str,
+        source: str = "",
+        *,
+        namespace: str = "",
+    ) -> bool:
         """Store *text* as a fact. Returns True if a new fact was stored."""
+        del namespace
 
     def set_trust(self, index: int, trust: str) -> bool:
         """Set the provenance tier of the *index*-th fact (0-based) as returned
         by :meth:`list`. Returns True if a fact was updated."""
         raise NotImplementedError
 
-    def add_many(self, texts: Iterable[str], source: str = "") -> int:
+    def add_many(
+        self,
+        texts: Iterable[str],
+        source: str = "",
+        *,
+        namespace: str = "",
+    ) -> int:
         """Store several facts, returning the count of newly stored ones."""
         added = 0
         for text in texts:
-            if self.add(text, source=source):
+            try:
+                stored = self.add(text, source=source, namespace=namespace)
+            except TypeError:
+                stored = self.add(text, source=source)
+            if stored:
                 added += 1
         return added
 
-    def add_with_trust(self, text: str, source: str = "", trust: str = "") -> bool:
+    def add_with_trust(
+        self,
+        text: str,
+        source: str = "",
+        trust: str = "",
+        *,
+        namespace: str = "",
+    ) -> bool:
         """Store a provenance-aware fact without breaking legacy backends.
 
         Third-party stores implementing the original ``add(text, source)``
@@ -176,21 +203,39 @@ class FactStore(ABC):
         """
         if (trust or "").strip().lower() not in _RECALLABLE_TIERS:
             return False
-        return self.add(text, source=source)
+        try:
+            return self.add(text, source=source, namespace=namespace)
+        except TypeError:
+            return self.add(text, source=source)
 
     def add_many_with_trust(
         self,
         texts: Iterable[str],
         source: str = "",
         trust: str = "",
+        *,
+        namespace: str = "",
     ) -> int:
         """Store several provenance-aware facts."""
         return sum(
-            bool(self.add_with_trust(text, source=source, trust=trust))
+            bool(
+                self.add_with_trust(
+                    text,
+                    source=source,
+                    trust=trust,
+                    namespace=namespace,
+                )
+            )
             for text in texts
         )
 
-    def promote_reviewed(self, index: int, expected_text: str) -> bool:
+    def promote_reviewed(
+        self,
+        index: int,
+        expected_text: str,
+        *,
+        namespace: str = "rest:local",
+    ) -> bool:
         """Promote the reviewed fact at *index* when it still matches.
 
         The default preserves compatibility with third-party implementations;
@@ -201,15 +246,15 @@ class FactStore(ABC):
         return self.set_trust(index, TRUST_TRUSTED)
 
     @abstractmethod
-    def list(self) -> List[Fact]:
-        """Return all stored facts, oldest first."""
+    def list(self, namespace: str | None = None) -> List[Fact]:
+        """Return stored facts, optionally filtered to one namespace."""
 
     @abstractmethod
-    def clear(self) -> int:
+    def clear(self, *, namespace: str = "rest:local") -> int:
         """Remove all stored facts, returning the number removed."""
 
     @abstractmethod
-    def count(self) -> int:
+    def count(self, *, namespace: str = "rest:local") -> int:
         """Return the number of stored facts."""
 
 
@@ -266,6 +311,7 @@ class LocalFactStore(FactStore):
                     source=str(obj.get("source", "")),
                     created_at=float(obj.get("created_at", 0.0) or 0.0),
                     trust=str(obj.get("trust", "")),
+                    namespace=str(obj.get("namespace", "")),
                 )
             )
         return facts
@@ -304,16 +350,30 @@ class LocalFactStore(FactStore):
 
     # -- FactStore API ------------------------------------------------------
 
-    def add(self, text: str, source: str = "", trust: str = "") -> bool:
+    def add(
+        self,
+        text: str,
+        source: str = "",
+        trust: str = "",
+        *,
+        namespace: str = "",
+    ) -> bool:
         text = (text or "").strip()
         if not text:
             return False
         trust = (trust or "").strip().lower()
+        namespace = str(namespace or "rest:local").strip() or "rest:local"
+        if is_shared_personal_principal(namespace):
+            return False
         with self._lock, _cross_process_lock(self._lock_path()):
             self._sync_from_disk_locked()
             lowered = text.lower()
             duplicate = next(
-                (fact for fact in self._facts if fact.text.lower() == lowered),
+                (
+                    fact
+                    for fact in self._facts
+                    if fact.text.lower() == lowered and fact.namespace == namespace
+                ),
                 None,
             )
             if duplicate is not None:
@@ -325,7 +385,13 @@ class LocalFactStore(FactStore):
                     self._flush()
                 return False  # dedupe
             self._facts.append(
-                Fact(text=text, source=source, created_at=time.time(), trust=trust)
+                Fact(
+                    text=text,
+                    source=source,
+                    created_at=time.time(),
+                    trust=trust,
+                    namespace=namespace,
+                )
             )
             # Enforce the cap by evicting the oldest entries. max_facts is
             # always positive (validated in __init__), so this slice can't
@@ -336,55 +402,145 @@ class LocalFactStore(FactStore):
             self._flush()
         return True
 
-    def add_with_trust(self, text: str, source: str = "", trust: str = "") -> bool:
-        return self.add(text, source=source, trust=trust)
+    def add_with_trust(
+        self,
+        text: str,
+        source: str = "",
+        trust: str = "",
+        *,
+        namespace: str = "",
+    ) -> bool:
+        return self.add(
+            text,
+            source=source,
+            trust=trust,
+            namespace=namespace,
+        )
 
-    def set_trust(self, index: int, trust: str) -> bool:
+    def set_trust(
+        self,
+        index: int,
+        trust: str,
+        *,
+        namespace: str = "rest:local",
+    ) -> bool:
         trust = (trust or "").strip().lower()
         if trust not in {TRUST_AUTO, TRUST_TRUSTED, TRUST_UNTRUSTED}:
             raise ValueError(f"Unknown fact trust tier: {trust!r}")
         with self._lock, _cross_process_lock(self._lock_path()):
             self._sync_from_disk_locked()
-            if not 0 <= index < len(self._facts):
+            namespace = str(namespace or "rest:local").strip() or "rest:local"
+            if is_shared_personal_principal(namespace):
                 return False
-            self._facts[index].trust = trust
+            visible_indices = [
+                i
+                for i, fact in enumerate(self._facts)
+                if (
+                    namespace == "rest:local"
+                    and (
+                        not str(fact.namespace or "").strip()
+                        or fact.namespace == "rest:local"
+                    )
+                )
+                or (namespace != "rest:local" and fact.namespace == namespace)
+            ]
+            if not 0 <= index < len(visible_indices):
+                return False
+            self._facts[visible_indices[index]].trust = trust
             self._flush()
         return True
 
-    def promote_reviewed(self, index: int, expected_text: str) -> bool:
+    def promote_reviewed(
+        self,
+        index: int,
+        expected_text: str,
+        *,
+        namespace: str = "rest:local",
+    ) -> bool:
         """Atomically promote exactly the fact a user reviewed."""
         with self._lock, _cross_process_lock(self._lock_path()):
             self._sync_from_disk_locked()
-            if not 0 <= index < len(self._facts):
+            namespace = str(namespace or "rest:local").strip() or "rest:local"
+            if is_shared_personal_principal(namespace):
                 return False
-            fact = self._facts[index]
+            visible_indices = [
+                i
+                for i, fact in enumerate(self._facts)
+                if (
+                    namespace == "rest:local"
+                    and (
+                        not str(fact.namespace or "").strip()
+                        or fact.namespace == "rest:local"
+                    )
+                )
+                or (namespace != "rest:local" and fact.namespace == namespace)
+            ]
+            if not 0 <= index < len(visible_indices):
+                return False
+            fact = self._facts[visible_indices[index]]
             if fact.text != expected_text or fact.trusted_for_recall:
                 return False
             fact.trust = TRUST_TRUSTED
             self._flush()
         return True
 
-    def list(self) -> List[Fact]:
+    def list(self, namespace: str | None = None) -> List[Fact]:
         with self._lock:
             self._sync_from_disk_locked()
-            return list(self._facts)
+            namespace = str(namespace or "rest:local").strip() or "rest:local"
+            if is_shared_personal_principal(namespace):
+                return []
+            if namespace == "rest:local":
+                return [
+                    fact
+                    for fact in self._facts
+                    if not str(fact.namespace or "").strip()
+                    or fact.namespace == "rest:local"
+                ]
+            return [fact for fact in self._facts if fact.namespace == namespace]
 
-    def clear(self) -> int:
+    def clear(self, *, namespace: str = "rest:local") -> int:
         with self._lock, _cross_process_lock(self._lock_path()):
             self._sync_from_disk_locked()
-            removed = len(self._facts)
-            self._facts = []
+            namespace = str(namespace or "rest:local").strip() or "rest:local"
+            if is_shared_personal_principal(namespace):
+                return 0
+            if namespace == "rest:local":
+                kept = [
+                    fact
+                    for fact in self._facts
+                    if str(fact.namespace or "").strip()
+                    and fact.namespace != "rest:local"
+                ]
+                removed = len(self._facts) - len(kept)
+            else:
+                kept = [fact for fact in self._facts if fact.namespace != namespace]
+                removed = len(self._facts) - len(kept)
+            self._facts = kept
             if self._path.exists():
                 try:
                     self._path.unlink()
                 except OSError:
                     self._flush()
+                else:
+                    if kept:
+                        self._flush()
         return removed
 
-    def count(self) -> int:
+    def count(self, *, namespace: str = "rest:local") -> int:
         with self._lock:
             self._sync_from_disk_locked()
-            return len(self._facts)
+            namespace = str(namespace or "rest:local").strip() or "rest:local"
+            if is_shared_personal_principal(namespace):
+                return 0
+            if namespace == "rest:local":
+                return sum(
+                    1
+                    for fact in self._facts
+                    if not str(fact.namespace or "").strip()
+                    or fact.namespace == "rest:local"
+                )
+            return sum(1 for fact in self._facts if fact.namespace == namespace)
 
     @property
     def path(self) -> Path:
@@ -420,7 +576,11 @@ def create_fact_store(
     return FactStoreRegistry.create(key, path, max_facts=max_facts)
 
 
-def load_configured_facts(config: Any) -> List[Fact]:
+def load_configured_facts(
+    config: Any,
+    *,
+    namespace: str = "rest:local",
+) -> List[Fact]:
     """Load automatic-memory facts from *config* when the service is enabled.
 
     Context injection is also used by short-lived commands such as
@@ -440,7 +600,21 @@ def load_configured_facts(config: Any) -> List[Fact]:
     # This helper feeds short-lived model paths (ask, SDK, system
     # orchestrator). Keep the full list available through FactStore.list() for
     # auditing/CLI use, but never return quarantined facts for model recall.
-    return [fact for fact in store.list() if fact.trusted_for_recall]
+    namespace = str(namespace or "rest:local").strip()
+    if is_shared_personal_principal(namespace):
+        return []
+    if namespace == "rest:local":
+        # Preserve upgrade compatibility for on-disk facts written before
+        # namespaces existed, but only in the explicit local namespace.
+        facts = [
+            fact
+            for fact in store.list()
+            if not str(getattr(fact, "namespace", "") or "").strip()
+            or str(getattr(fact, "namespace", "") or "").strip() == "rest:local"
+        ]
+    else:
+        facts = store.list(namespace=namespace)
+    return [fact for fact in facts if fact.trusted_for_recall]
 
 
 __all__ = [

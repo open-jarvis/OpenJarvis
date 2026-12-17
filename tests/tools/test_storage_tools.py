@@ -8,6 +8,7 @@ import tempfile
 import pytest
 
 from openjarvis.mcp.server import MCPServer
+from openjarvis.tools.request_context import request_context
 from openjarvis.tools.storage._stubs import MemoryBackend, RetrievalResult
 from openjarvis.tools.storage_tools import (
     MemoryIndexTool,
@@ -15,6 +16,16 @@ from openjarvis.tools.storage_tools import (
     MemorySearchTool,
     MemoryStoreTool,
 )
+
+
+@pytest.fixture(autouse=True)
+def _requester_context():
+    with request_context(
+        requester_id="rest:local",
+        chat_id="rest:rest:local",
+        correlation_id="test-correlation",
+    ):
+        yield
 
 
 class _InMemoryBackend(MemoryBackend):
@@ -29,18 +40,37 @@ class _InMemoryBackend(MemoryBackend):
     def store(self, content, *, source="", metadata=None):
         self._counter += 1
         doc_id = f"doc-{self._counter}"
-        self._data[doc_id] = {"content": content, "source": source}
+        stored_metadata = dict(metadata or {})
+        stored_metadata.setdefault(
+            "_openjarvis_namespace",
+            "rest:local",
+        )
+        self._data[doc_id] = {
+            "content": content,
+            "source": source,
+            "metadata": stored_metadata,
+        }
         return doc_id
 
     def retrieve(self, query, *, top_k=5, **kwargs):
         results = []
+        namespace = str(kwargs.get("namespace", "") or "").strip()
         for doc in self._data.values():
             if query.lower() in doc["content"].lower():
+                if (
+                    namespace
+                    and str(
+                        doc["metadata"].get("_openjarvis_namespace", "") or ""
+                    ).strip()
+                    != namespace
+                ):
+                    continue
                 results.append(
                     RetrievalResult(
                         content=doc["content"],
                         score=0.9,
                         source=doc["source"],
+                        metadata=dict(doc["metadata"]),
                     )
                 )
         return results[:top_k]
@@ -61,6 +91,12 @@ def backend():
 
 
 class TestMemoryStoreTool:
+    def test_missing_requester_identity_fails_closed(self, backend):
+        with request_context(requester_id=""):
+            result = MemoryStoreTool(backend).execute(content="secret")
+        assert result.success is False
+        assert "requester identity" in result.content.lower()
+
     def test_spec(self):
         tool = MemoryStoreTool()
         assert tool.spec.name == "memory_store"
@@ -89,6 +125,22 @@ class TestMemoryStoreTool:
 
 
 class TestMemoryRetrieveTool:
+    def test_missing_requester_identity_fails_closed(self, backend):
+        with request_context(requester_id=""):
+            result = MemoryRetrieveTool(backend).execute(query="Python")
+        assert result.success is False
+        assert "requester identity" in result.content.lower()
+
+    def test_retrieve_excludes_another_namespace(self, backend):
+        backend.store(
+            "Python secret",
+            source="private",
+            metadata={"_openjarvis_namespace": "rest:bob"},
+        )
+        result = MemoryRetrieveTool(backend).execute(query="Python")
+        assert result.success is True
+        assert "No results" in result.content
+
     def test_spec(self):
         tool = MemoryRetrieveTool()
         assert tool.spec.name == "memory_retrieve"

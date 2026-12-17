@@ -80,16 +80,28 @@ agents_router = APIRouter(prefix="/v1/agents", tags=["agents"])
 def _execute_agent_admin_tool(request: Request, tool: Any, params: Dict[str, Any]):
     """Execute an agent lifecycle operation through server security gates."""
     from openjarvis.security.runtime import execute_secured_tool
+    from openjarvis.tools.request_context import request_context
 
     state = request.app.state
-    return execute_secured_tool(
-        tool,
-        params,
-        bus=getattr(state, "bus", None),
-        capability_policy=getattr(state, "capability_policy", None),
-        rate_limiter=getattr(state, "rate_limiter", None),
-        agent_id="server:api",
-    )
+    request_state = getattr(request, "state", None)
+    requester_id = str(getattr(request_state, "requester_id", "") or "").strip()
+    owner_id = str(getattr(request_state, "owner_id", "") or requester_id).strip()
+    chat_id = str(getattr(request_state, "chat_id", "") or "").strip()
+    correlation_id = str(getattr(request_state, "correlation_id", "") or "").strip()
+    with request_context(
+        requester_id=requester_id,
+        owner_id=owner_id,
+        chat_id=chat_id,
+        correlation_id=correlation_id,
+    ):
+        return execute_secured_tool(
+            tool,
+            params,
+            bus=getattr(state, "bus", None),
+            capability_policy=getattr(state, "capability_policy", None),
+            rate_limiter=getattr(state, "rate_limiter", None),
+            agent_id="server:api",
+        )
 
 
 def _raise_agent_tool_failure(result: Any, *, not_found: bool = False) -> None:
@@ -135,11 +147,11 @@ async def list_agents(request: Request):
 
     running = []
     try:
-        from openjarvis.tools.agent_tools import _SPAWNED_AGENTS
+        import json
 
-        running = [{"id": k, **v} for k, v in _SPAWNED_AGENTS.items()]
-    except ImportError:
-        pass
+        running = json.loads(result.content) if result.success else []
+    except Exception:
+        running = []
 
     return {"registered": registered, "running": running}
 
@@ -232,6 +244,28 @@ def _get_memory_backend(request: Request):
     return backend
 
 
+def _memory_requester_namespace(request: Request) -> str:
+    """Derive the trusted memory namespace from server authentication state."""
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    if requester_id:
+        if requester_id.startswith("rest:key:"):
+            raise HTTPException(
+                status_code=403,
+                detail="Shared API-key principals cannot access personal memory",
+            )
+        return requester_id
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    api_key = str(getattr(app_state, "api_key", "") or "").strip()
+    if api_key:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated requester identity is required",
+        )
+    return "rest:local"
+
+
 @memory_router.post("/store")
 def memory_store(req: MemoryStoreRequest, request: Request):
     """Store content in memory."""
@@ -241,8 +275,13 @@ def memory_store(req: MemoryStoreRequest, request: Request):
         # 200 that silently discards the write (#502).
         raise HTTPException(status_code=503, detail="Memory is not configured")
     try:
-        backend.store(req.content, metadata=req.metadata or {})
+        namespace = _memory_requester_namespace(request)
+        metadata = dict(req.metadata or {})
+        metadata["_openjarvis_namespace"] = namespace
+        backend.store(req.content, metadata=metadata)
         return {"status": "stored"}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -254,7 +293,25 @@ def memory_search(req: MemorySearchRequest, request: Request):
     if backend is None:
         return {"results": []}
     try:
-        results = backend.retrieve(req.query, top_k=req.top_k)
+        namespace = _memory_requester_namespace(request)
+        results = backend.retrieve(
+            req.query,
+            top_k=max(req.top_k * 10, req.top_k),
+            namespace=namespace,
+        )
+        results = [
+            result
+            for result in results
+            if str(
+                (getattr(result, "metadata", {}) or {}).get(
+                    "_openjarvis_namespace",
+                    "",
+                )
+                or ""
+            ).strip()
+            == namespace
+        ]
+        results = results[: max(1, req.top_k)]
         items = [
             {
                 "content": r.content,
@@ -264,6 +321,8 @@ def memory_search(req: MemorySearchRequest, request: Request):
             for r in results
         ]
         return {"results": items}
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -271,6 +330,7 @@ def memory_search(req: MemorySearchRequest, request: Request):
 @memory_router.get("/stats")
 def memory_stats(request: Request):
     """Get memory backend statistics."""
+    _memory_requester_namespace(request)
     backend = _get_memory_backend(request)
     if backend is None:
         return {"entries": 0, "backend": "none", "status": "not_configured"}
@@ -292,6 +352,7 @@ async def memory_config(request: Request):
     unavailable.
     """
     try:
+        _memory_requester_namespace(request)
         config = getattr(request.app.state, "config", None)
         if config is None:
             from openjarvis.core.config import load_config
@@ -327,6 +388,8 @@ async def memory_config(request: Request):
             "context_max_tokens": config.memory.context_max_tokens,
             "context_from_memory": config.agent.context_from_memory,
         }
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -372,10 +435,12 @@ def memory_index(req: MemoryIndexRequest, request: Request):
 
         chunks = ingest_path(target)
         stored = 0
+        namespace = _memory_requester_namespace(request)
         for chunk in chunks:
             metadata = {"source": getattr(chunk, "source", str(target))}
             if hasattr(chunk, "metadata") and chunk.metadata:
                 metadata.update(chunk.metadata)
+            metadata["_openjarvis_namespace"] = namespace
             backend.store(chunk.content, metadata=metadata)
             stored += 1
 
@@ -398,6 +463,36 @@ def memory_index(req: MemoryIndexRequest, request: Request):
 # ---- Traces routes ----
 
 traces_router = APIRouter(prefix="/v1/traces", tags=["traces"])
+
+
+def _trace_requester_id(request: Request) -> str:
+    """Return trusted requester identity for personal trace access."""
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    if requester_id:
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            shared_principal = is_shared_personal_principal(requester_id)
+        except Exception:
+            shared_principal = requester_id.startswith("rest:key:")
+        if shared_principal:
+            raise HTTPException(
+                status_code=403,
+                detail="Shared API-key principals cannot access personal traces",
+            )
+        return requester_id
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    api_key = str(getattr(app_state, "api_key", "") or "").strip()
+    if api_key:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated requester identity is required",
+        )
+    return "rest:local"
 
 
 def _serialise_trace(trace) -> dict:
@@ -433,13 +528,19 @@ def _serialise_trace(trace) -> dict:
 @traces_router.get("")
 async def list_traces(request: Request, limit: int = 20):
     """List recent traces."""
+    requester_id = _trace_requester_id(request)
     try:
         store = getattr(request.app.state, "trace_store", None)
         if store is None:
             return {"traces": []}
-        traces = store.list_traces(limit=limit)
+        traces = store.list_traces(
+            owner_id=requester_id,
+            limit=max(1, int(limit)),
+        )
         items = [_serialise_trace(t) for t in traces]
         return {"traces": items}
+    except HTTPException:
+        raise
     except Exception as exc:
         return {"traces": [], "error": str(exc)}
 
@@ -447,11 +548,15 @@ async def list_traces(request: Request, limit: int = 20):
 @traces_router.get("/{trace_id}")
 async def get_trace(trace_id: str, request: Request):
     """Get a specific trace by ID."""
+    requester_id = _trace_requester_id(request)
     try:
         store = getattr(request.app.state, "trace_store", None)
         if store is None:
             raise HTTPException(status_code=404, detail="Trace not found")
-        trace = store.get(trace_id)
+        trace = store.get(
+            trace_id,
+            owner_id=requester_id,
+        )
         if trace is None:
             raise HTTPException(status_code=404, detail="Trace not found")
         return _serialise_trace(trace)
@@ -595,9 +700,40 @@ async def remove_skill(skill_name: str, request: Request):
 sessions_router = APIRouter(prefix="/v1/sessions", tags=["sessions"])
 
 
+def _session_requester_id(request: Request) -> str:
+    """Return the trusted REST principal; never accept one from a header."""
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    if requester_id:
+        try:
+            from openjarvis.tools.request_context import (
+                is_shared_personal_principal,
+            )
+
+            shared_principal = is_shared_personal_principal(requester_id)
+        except Exception:
+            shared_principal = requester_id.startswith("rest:key:")
+        if shared_principal:
+            raise HTTPException(
+                status_code=403,
+                detail="Shared API-key principals cannot access personal sessions",
+            )
+        return requester_id
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    api_key = str(getattr(app_state, "api_key", "") or "").strip()
+    if api_key:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated requester identity is required",
+        )
+    return "rest:local"
+
+
 @sessions_router.get("")
 async def list_sessions(request: Request, limit: int = 20):
-    """List active sessions."""
+    """List sessions owned by or explicitly shared with the requester."""
+    requester_id = _session_requester_id(request)
     try:
         from openjarvis.core.config import load_config
         from openjarvis.sessions.session import SessionStore
@@ -609,18 +745,25 @@ async def list_sessions(request: Request, limit: int = 20):
             consolidation_threshold=config.sessions.consolidation_threshold,
         )
         try:
-            sessions = store.recent(limit=limit)
+            sessions = store.list_for_requester(
+                requester_id,
+                active_only=False,
+                limit=max(1, int(limit)),
+            )
             items = [session.to_dict() for session in sessions]
             return {"sessions": items}
         finally:
             store.close()
+    except HTTPException:
+        raise
     except Exception as exc:
         return {"sessions": [], "error": str(exc)}
 
 
 @sessions_router.get("/{session_id}")
 async def get_session(session_id: str, request: Request):
-    """Get a specific session."""
+    """Get a session only when it belongs to or is shared with the requester."""
+    requester_id = _session_requester_id(request)
     try:
         from openjarvis.core.config import load_config
         from openjarvis.sessions.session import SessionStore
@@ -632,7 +775,7 @@ async def get_session(session_id: str, request: Request):
             consolidation_threshold=config.sessions.consolidation_threshold,
         )
         try:
-            session = store.get(session_id)
+            session = store.get_for_requester(session_id, requester_id)
             if session is None:
                 raise HTTPException(status_code=404, detail="Session not found")
             return session.to_dict()
@@ -771,6 +914,8 @@ def _record_ws_trace(
     model: str,
     started_at: float,
     ended_at: float,
+    requester_id: str = "",
+    owner_id: str = "",
 ) -> None:
     """Record a trace for a completed WebSocket chat (best-effort)."""
     if trace_store is None or not result:
@@ -784,6 +929,8 @@ def _record_ws_trace(
         model=model,
         started_at=started_at,
         ended_at=ended_at,
+        requester_id=requester_id,
+        owner_id=owner_id,
     )
 
 
@@ -801,7 +948,7 @@ async def websocket_chat_stream(websocket: WebSocket):
         {"type": "done",  "content": "..."}   -- final assembled response
         {"type": "error", "detail": "..."}    -- on failure
     """
-    from openjarvis.server.auth_middleware import authenticate_websocket
+    from openjarvis.server.auth_middleware import AuthMiddleware, authenticate_websocket
 
     expected_key = getattr(websocket.app.state, "api_key", "")
     authorized, subprotocol = authenticate_websocket(websocket, expected_key)
@@ -809,7 +956,16 @@ async def websocket_chat_stream(websocket: WebSocket):
         # Closing before accept rejects the HTTP upgrade request.
         await websocket.close(code=1008)
         return
+    if expected_key:
+        await websocket.close(code=1008)
+        return
     await websocket.accept(subprotocol=subprotocol)
+    requester_id = (
+        AuthMiddleware._requester_id_for_key(expected_key)
+        if expected_key
+        else "rest:local"
+    )
+    owner_id = requester_id
     try:
         while True:
             raw = await websocket.receive_text()
@@ -903,6 +1059,8 @@ async def websocket_chat_stream(websocket: WebSocket):
                         model=model,
                         started_at=_ws_started_at,
                         ended_at=_time.time(),
+                        requester_id=requester_id,
+                        owner_id=owner_id,
                     )
                 else:
                     # No stream method — single-shot generate. Blocking upstream
@@ -931,6 +1089,8 @@ async def websocket_chat_stream(websocket: WebSocket):
                         model=model,
                         started_at=_ws_started_at,
                         ended_at=_time.time(),
+                        requester_id=requester_id,
+                        owner_id=owner_id,
                     )
             except WebSocketDisconnect:
                 raise
@@ -1229,20 +1389,57 @@ async def tts_health(request: Request):
 feedback_router = APIRouter(prefix="/v1/feedback", tags=["feedback"])
 
 
+def _trace_db_path(request: Request) -> Path:
+    """Resolve trace storage path from active app config."""
+    config = getattr(request.app.state, "config", None)
+    traces = getattr(config, "traces", None)
+    configured_path = getattr(traces, "db_path", None)
+    if configured_path:
+        return Path(configured_path).expanduser()
+
+    from openjarvis.core.paths import get_config_dir
+
+    return get_config_dir() / "traces.db"
+
+
 @feedback_router.post("")
 async def submit_feedback(req: FeedbackScoreRequest, request: Request):
     """Submit feedback for a trace."""
+    requester_id = _trace_requester_id(request)
+    owner_id = (
+        str(
+            getattr(getattr(request, "state", None), "owner_id", "") or requester_id
+        ).strip()
+        or requester_id
+    )
     try:
-        from openjarvis.core.config import DEFAULT_CONFIG_DIR
+        from openjarvis.tools.request_context import is_shared_personal_principal
         from openjarvis.traces.store import TraceStore
 
-        db_path = DEFAULT_CONFIG_DIR / "traces.db"
-        if not db_path.exists():
-            raise HTTPException(status_code=404, detail="No trace database")
+        if owner_id and is_shared_personal_principal(owner_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Shared principals cannot update personal trace feedback",
+            )
 
-        store = TraceStore(db_path)
-        updated = store.update_feedback(req.trace_id, req.score)
-        store.close()
+        store = getattr(request.app.state, "trace_store", None)
+        close_store = False
+        if store is None:
+            db_path = _trace_db_path(request)
+            if not db_path.exists():
+                raise HTTPException(status_code=404, detail="No trace database")
+            store = TraceStore(db_path)
+            close_store = True
+        try:
+            updated = store.update_feedback(
+                req.trace_id,
+                req.score,
+                owner_id=owner_id,
+                requester_id=requester_id,
+            )
+        finally:
+            if close_store:
+                store.close()
 
         if not updated:
             raise HTTPException(

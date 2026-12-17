@@ -29,6 +29,10 @@ class AgentContext:
     tools: List[str] = field(default_factory=list)
     memory_results: List[Any] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    requester_id: str = ""
+    chat_id: str = ""
+    correlation_id: str = ""
+    owner_id: str = ""
 
 
 @dataclass(slots=True)

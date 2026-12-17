@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import uuid
 from typing import List, Optional
 
 import click
@@ -150,6 +151,22 @@ def chat(
     read back via text-to-speech (kokoro local or OpenAI TTS).
     """
     console = Console(stderr=True)
+
+    # Direct CLI execution is the explicitly trusted local principal.  This
+    # also establishes context for memory/knowledge/approval tools executed
+    # inside the interactive agent.
+    from openjarvis.core.credentials import inject_credentials
+
+    inject_credentials()
+    from openjarvis.tools.request_context import (
+        set_chat_id,
+        set_correlation_id,
+        set_requester_id,
+    )
+
+    set_requester_id("rest:local")
+    set_chat_id("rest:rest:local")
+    set_correlation_id(uuid.uuid4().hex)
 
     config = load_config()
     bus = EventBus(record_history=False)
@@ -498,9 +515,12 @@ def chat(
                 )
 
                 if memory_service is not None and hasattr(memory_service, "list_facts"):
-                    facts = memory_service.list_facts()
+                    facts = memory_service.list_facts("rest:local")
                 else:
-                    facts = load_configured_facts(config)
+                    facts = load_configured_facts(
+                        config,
+                        namespace="rest:local",
+                    )
                 ctx_cfg = ContextConfig(
                     top_k=config.memory.context_top_k,
                     min_score=config.memory.context_min_score,
@@ -512,6 +532,7 @@ def chat(
                     memory_backend,
                     config=ctx_cfg,
                     facts=facts,
+                    namespace="rest:local",
                 )
                 if agent is not None:
                     if context_messages:
@@ -561,6 +582,7 @@ def chat(
                 user_input,
                 content,
                 source="cli.chat",
+                namespace="rest:local",
             )
         except KeyboardInterrupt:
             console.print("\n[dim]Generation interrupted.[/dim]")

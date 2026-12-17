@@ -128,6 +128,20 @@ class TestSpeechHeaders:
         csp = SECURITY_HEADERS["Content-Security-Policy"]
         assert "media-src 'self' blob:" in csp
 
+    def test_csp_allows_local_ui_resources(self):
+        csp = SECURITY_HEADERS["Content-Security-Policy"]
+        assert "img-src 'self' data: blob:" in csp
+        assert "font-src 'self' data:" in csp
+        assert "connect-src 'self'" in csp
+        assert "http://127.0.0.1:*" in csp
+        assert "http://localhost:*" in csp
+
+    def test_csp_disallows_script_eval_and_inline(self):
+        csp = SECURITY_HEADERS["Content-Security-Policy"]
+        assert "script-src 'self'" in csp
+        assert "'unsafe-eval'" not in csp
+        assert "script-src 'self' 'unsafe-inline'" not in csp
+
     def test_microphone_allowed_for_same_origin(self):
         """An empty allowlist would block the chat UI's own voice input."""
         policy = SECURITY_HEADERS["Permissions-Policy"]

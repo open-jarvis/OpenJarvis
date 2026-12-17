@@ -18,7 +18,7 @@ from fastapi import FastAPI  # noqa: E402
 from starlette.testclient import TestClient  # noqa: E402
 from starlette.websockets import WebSocketDisconnect  # noqa: E402
 
-from openjarvis.core.events import EventBus, EventType  # noqa: E402
+from openjarvis.core.events import EventBus  # noqa: E402
 from openjarvis.server.api_routes import include_all_routes  # noqa: E402
 from openjarvis.server.auth_middleware import websocket_authorized  # noqa: E402
 from openjarvis.server.ws_bridge import create_ws_router  # noqa: E402
@@ -43,6 +43,36 @@ def _ws(query=None, headers=None, subprotocols=None):
 class TestWebsocketAuthorizedHelper:
     def test_no_key_allows_all(self):
         assert websocket_authorized(_ws(), "") is True
+
+    def test_no_key_rejects_disallowed_origin(self):
+        ws = _ws(headers={"origin": "https://evil.example"})
+        ws.app.state.cors_origins = ["https://allowed.example"]
+        assert websocket_authorized(ws, "") is False
+
+    def test_no_key_accepts_configured_origin(self):
+        ws = _ws(headers={"origin": "https://allowed.example"})
+        ws.app.state.cors_origins = ["https://allowed.example"]
+        assert websocket_authorized(ws, "") is True
+
+    def test_host_header_cannot_create_same_origin_trust(self):
+        ws = _ws(
+            headers={
+                "origin": "http://evil.example",
+                "host": "evil.example",
+            }
+        )
+        ws.app.state.cors_origins = ["http://127.0.0.1:8000"]
+        assert websocket_authorized(ws, "") is False
+
+    def test_keyless_loopback_origin_is_allowed(self):
+        ws = _ws(
+            headers={
+                "origin": "http://127.0.0.1:8000",
+                "host": "evil.example",
+            }
+        )
+        ws.app.state.cors_origins = ["http://127.0.0.1:8000"]
+        assert websocket_authorized(ws, "") is True
 
     def test_token_via_bearer_header(self):
         ws = _ws(headers={"authorization": "Bearer sek"})
@@ -139,24 +169,24 @@ class TestChatStreamAuth:
             with client.websocket_connect("/v1/chat/stream?token=secret") as ws:
                 ws.receive_text()
 
-    def test_accepted_with_correct_token(self):
+    def test_shared_key_chat_websocket_is_rejected_with_correct_token(self):
         api_key = "secret+/="
         client = TestClient(_make_app(api_key=api_key))
-        with client.websocket_connect(
-            "/v1/chat/stream", subprotocols=_auth_subprotocols(api_key)
-        ) as ws:
-            assert ws.accepted_subprotocol == AUTH_PROTOCOL
-            ws.send_text(json.dumps({"message": "hi"}))
-            assert ws.receive_json()["type"] in ("chunk", "done", "error")
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/v1/chat/stream",
+                subprotocols=_auth_subprotocols(api_key),
+            ) as ws:
+                ws.receive_text()
 
-    def test_accepted_with_authorization_header(self):
+    def test_shared_key_chat_websocket_is_rejected_with_auth_header(self):
         client = TestClient(_make_app(api_key="secret"))
-        with client.websocket_connect(
-            "/v1/chat/stream", headers={"Authorization": "Bearer secret"}
-        ) as ws:
-            assert ws.accepted_subprotocol is None
-            ws.send_text(json.dumps({"message": "hi"}))
-            assert ws.receive_json()["type"] in ("chunk", "done", "error")
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/v1/chat/stream",
+                headers={"Authorization": "Bearer secret"},
+            ) as ws:
+                ws.receive_text()
 
     def test_allowed_when_no_key_configured(self):
         client = TestClient(_make_app(api_key=""))
@@ -193,29 +223,28 @@ class TestAgentEventsAuth:
             with client.websocket_connect("/v1/agents/events?token=secret") as ws:
                 ws.receive_text()
 
-    def test_accepted_with_correct_token(self):
+    def test_shared_key_websocket_is_rejected_even_with_correct_token(self):
         bus = EventBus()
         app = FastAPI()
         api_key = "secret+/="
         app.state.api_key = api_key
         app.include_router(create_ws_router(bus))
         client = TestClient(app)
-        with client.websocket_connect(
-            "/v1/agents/events", subprotocols=_auth_subprotocols(api_key)
-        ) as ws:
-            assert ws.accepted_subprotocol == AUTH_PROTOCOL
-            bus.publish(EventType.AGENT_TICK_START, {"agent_id": "a"})
-            assert ws.receive_json()["data"]["agent_id"] == "a"
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/v1/agents/events", subprotocols=_auth_subprotocols(api_key)
+            ) as ws:
+                ws.receive_text()
 
-    def test_accepted_with_authorization_header(self):
+    def test_shared_key_websocket_is_rejected_with_authorization_header(self):
         bus = EventBus()
         app = FastAPI()
         app.state.api_key = "secret"
         app.include_router(create_ws_router(bus))
         client = TestClient(app)
-        with client.websocket_connect(
-            "/v1/agents/events", headers={"Authorization": "Bearer secret"}
-        ) as ws:
-            assert ws.accepted_subprotocol is None
-            bus.publish(EventType.AGENT_TICK_START, {"agent_id": "a"})
-            assert ws.receive_json()["data"]["agent_id"] == "a"
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(
+                "/v1/agents/events",
+                headers={"Authorization": "Bearer secret"},
+            ) as ws:
+                ws.receive_text()

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 from pathlib import Path
 from typing import Any, List, Optional
+from urllib.parse import urlparse
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
@@ -32,6 +34,39 @@ class _BrowserSession:
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(headless=True)
         self._page = self._browser.new_page()
+        try:
+            from openjarvis.security.ssrf import check_ssrf
+
+            def guard(route, request):
+                ssrf_error = _browser_url_allowed(request.url)
+                if not ssrf_error:
+                    ssrf_error = check_ssrf(request.url)
+                if ssrf_error:
+                    route.abort("blockedbyclient")
+                else:
+                    route.continue_()
+
+            self._page.route("**/*", guard)
+            if not hasattr(self._page, "route_web_socket"):
+                self._page.close()
+                self._browser.close()
+                self._playwright.stop()
+                self._playwright = self._browser = self._page = None
+                raise RuntimeError(
+                    "Playwright route_web_socket API is required "
+                    "for browser SSRF safety"
+                )
+
+            def block_websocket(ws):
+                ws.close()
+
+            self._page.route_web_socket("**/*", block_websocket)
+        except Exception:
+            self._page.close()
+            self._browser.close()
+            self._playwright.stop()
+            self._playwright = self._browser = self._page = None
+            raise
 
     @property
     def page(self):
@@ -47,6 +82,21 @@ class _BrowserSession:
 
 
 _session = _BrowserSession()
+
+
+def _browser_url_allowed(url: str) -> str:
+    """Allow only public IP literals; hostnames are rejected to prevent rebinding."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return "Only http and https browser URLs are allowed"
+    hostname = parsed.hostname
+    if not hostname:
+        return "No hostname in browser URL"
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return "Browser navigation requires a public IP literal; hostnames are disabled"
+    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +158,13 @@ class BrowserNavigateTool(BaseTool):
         # uncompiled extension must not silently disable SSRF protection.
         from openjarvis.security.ssrf import check_ssrf
 
+        literal_error = _browser_url_allowed(url)
+        if literal_error:
+            return ToolResult(
+                tool_name="browser_navigate",
+                content=f"SSRF blocked: {literal_error}",
+                success=False,
+            )
         ssrf_error = check_ssrf(url)
         if ssrf_error:
             return ToolResult(
@@ -119,6 +176,21 @@ class BrowserNavigateTool(BaseTool):
         try:
             page = _session.page
             response = page.goto(url, wait_until=wait_for)
+            final_url = response.url if response else page.url
+            literal_error = _browser_url_allowed(final_url)
+            if literal_error:
+                return ToolResult(
+                    tool_name="browser_navigate",
+                    content=f"SSRF blocked redirect target: {literal_error}",
+                    success=False,
+                )
+            ssrf_error = check_ssrf(final_url)
+            if ssrf_error:
+                return ToolResult(
+                    tool_name="browser_navigate",
+                    content=f"SSRF blocked redirect target: {ssrf_error}",
+                    success=False,
+                )
             title = page.title()
             text_content = page.inner_text("body")
             if len(text_content) > 5000:

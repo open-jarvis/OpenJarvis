@@ -73,7 +73,10 @@ class MemoryHandle:
             doc_id = backend.store(
                 chunk.content,
                 source=chunk.source,
-                metadata={"index": chunk.index},
+                metadata={
+                    "index": chunk.index,
+                    "_openjarvis_namespace": "rest:local",
+                },
             )
             doc_ids.append(doc_id)
 
@@ -86,7 +89,11 @@ class MemoryHandle:
     def search(self, query: str, *, top_k: int = 5) -> List[Dict[str, Any]]:
         """Search memory for relevant chunks."""
         backend = self._get_backend()
-        results = backend.retrieve(query, top_k=top_k)
+        results = backend.retrieve(
+            query,
+            top_k=top_k,
+            namespace="rest:local",
+        )
         return [
             {
                 "content": r.content,
@@ -102,7 +109,7 @@ class MemoryHandle:
         backend = self._get_backend()
         if hasattr(backend, "count"):
             return {
-                "count": backend.count(),
+                "count": backend.count(namespace="rest:local"),
                 "backend": self._config.memory.default_backend,
             }
         return {"backend": self._config.memory.default_backend}
@@ -575,6 +582,7 @@ class Jarvis:
                         backend,
                         config=ctx_cfg,
                         facts=facts,
+                        namespace="rest:local",
                     )
                     for msg in context_messages:
                         ctx.conversation.add(msg)
@@ -622,6 +630,7 @@ class Jarvis:
                     backend,
                     config=ctx_cfg,
                     facts=facts,
+                    namespace="rest:local",
                 )
         except Exception as exc:
             logger.warning("Failed to inject memory context: %s", exc)

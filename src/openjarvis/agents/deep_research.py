@@ -219,6 +219,26 @@ class DeepResearchAgent(ToolUsingAgent):
         context: Optional[AgentContext] = None,
         **kwargs: Any,
     ) -> AgentResult:
+        # Direct/standalone callers do not automatically pass through server
+        # authentication.  Establish the explicit local CLI namespace rather
+        # than allowing knowledge/memory tools to run with an empty identity.
+        from openjarvis.tools.request_context import (
+            get_requester_id,
+            set_chat_id,
+            set_correlation_id,
+            set_requester_id,
+        )
+
+        if not get_requester_id():
+            import uuid
+
+            set_requester_id("rest:local")
+            set_chat_id("rest:rest:local")
+            correlation_id = (
+                kwargs.pop("_deep_research_correlation_id", "") or uuid.uuid4().hex
+            )
+            set_correlation_id(correlation_id)
+
         self._emit_turn_start(input)
 
         # Build system prompt with current date/time injected
@@ -313,6 +333,11 @@ class DeepResearchAgent(ToolUsingAgent):
                         if context is not None
                         else ""
                     ),
+                    owner_id=(
+                        context.metadata.get("owner_id", "")
+                        if context is not None
+                        else ""
+                    ),
                 )
                 for tc in tool_calls_raw
             ]
@@ -342,6 +367,11 @@ class DeepResearchAgent(ToolUsingAgent):
                     ),
                     correlation_id=(
                         context.metadata.get("correlation_id", "")
+                        if context is not None
+                        else ""
+                    ),
+                    owner_id=(
+                        context.metadata.get("owner_id", "")
                         if context is not None
                         else ""
                     ),

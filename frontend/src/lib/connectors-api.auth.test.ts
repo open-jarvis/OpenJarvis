@@ -160,6 +160,7 @@ describe('connectors-api sends the Bearer auth header', () => {
     vi.stubGlobal('window', { open });
     try {
       fetchMock
+        .mockResolvedValueOnce(okJson({ authorization_url: 'https://provider.example/auth' }))
         .mockResolvedValueOnce(okJson({ connected: false }))
         .mockResolvedValueOnce(okJson({ connected: true }));
       const { startServerOAuth } = await freshConnectorsApi();
@@ -174,7 +175,7 @@ describe('connectors-api sends the Bearer auth header', () => {
       await flow;
 
       expect(resolved).toBe(true);
-      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
       expect(open).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();

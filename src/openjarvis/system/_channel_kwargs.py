@@ -26,6 +26,12 @@ def _telegram(c: Any) -> Dict[str, Any]:
     )
     if allowed_user_ids:
         kw["allowed_user_ids"] = allowed_user_ids
+    allowed_senders = getattr(c, "allowed_senders", "") or os.environ.get(
+        "TELEGRAM_ALLOWED_SENDERS",
+        "",
+    )
+    if allowed_senders:
+        kw["allowed_senders"] = allowed_senders
     return kw
 
 
@@ -39,6 +45,24 @@ def _slack(c: Any) -> Dict[str, Any]:
         kw["bot_token"] = c.bot_token
     if c.app_token:
         kw["app_token"] = c.app_token
+    allowed_user_ids = getattr(c, "allowed_user_ids", "") or os.environ.get(
+        "SLACK_ALLOWED_USER_IDS",
+        "",
+    )
+    if allowed_user_ids:
+        kw["allowed_user_ids"] = allowed_user_ids
+    allowed_channel_ids = getattr(c, "allowed_channel_ids", "") or os.environ.get(
+        "SLACK_ALLOWED_CHANNEL_IDS",
+        "",
+    )
+    if allowed_channel_ids:
+        kw["allowed_channel_ids"] = allowed_channel_ids
+    allowed_senders = getattr(c, "allowed_senders", "") or os.environ.get(
+        "SLACK_ALLOWED_SENDERS",
+        "",
+    )
+    if allowed_senders:
+        kw["allowed_senders"] = allowed_senders
     return kw
 
 
@@ -81,7 +105,7 @@ def _whatsapp(c: Any) -> Dict[str, Any]:
     kw["require_authorized_senders"] = getattr(
         c,
         "require_authorized_senders",
-        False,
+        True,
     )
     return kw
 
@@ -158,6 +182,24 @@ def _bluebubbles(c: Any) -> Dict[str, Any]:
         kw["url"] = c.url
     if c.password:
         kw["password"] = c.password
+    allowed_chat_ids = getattr(c, "allowed_chat_ids", "") or os.environ.get(
+        "BLUEBUBBLES_ALLOWED_CHAT_IDS",
+        "",
+    )
+    if allowed_chat_ids:
+        kw["allowed_chat_ids"] = allowed_chat_ids
+    allowed_user_ids = getattr(c, "allowed_user_ids", "") or os.environ.get(
+        "BLUEBUBBLES_ALLOWED_USER_IDS",
+        "",
+    )
+    if allowed_user_ids:
+        kw["allowed_user_ids"] = allowed_user_ids
+    allowed_senders = getattr(c, "allowed_senders", "") or os.environ.get(
+        "BLUEBUBBLES_ALLOWED_SENDERS",
+        "",
+    )
+    if allowed_senders:
+        kw["allowed_senders"] = allowed_senders
     return kw
 
 
@@ -167,12 +209,16 @@ def _whatsapp_baileys(c: Any) -> Dict[str, Any]:
         kw["auth_dir"] = c.auth_dir
     if c.assistant_name:
         kw["assistant_name"] = c.assistant_name
-    if getattr(c, "allowed_senders", ""):
-        kw["allowed_senders"] = c.allowed_senders
+    allowed_senders = getattr(c, "allowed_senders", "") or os.environ.get(
+        "WHATSAPP_ALLOWED_SENDERS",
+        "",
+    )
+    if allowed_senders:
+        kw["allowed_senders"] = allowed_senders
     kw["require_authorized_senders"] = getattr(
         c,
         "require_authorized_senders",
-        False,
+        True,
     )
     return kw
 

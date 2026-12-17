@@ -47,15 +47,7 @@ from openjarvis.tools.approval_store import (
 
 def _resolved_requester_id(tool: Any) -> str:
     """Resolve trusted request context, with legacy setter compatibility."""
-    try:
-        from openjarvis.tools.request_context import get_requester_id
-
-        context_requester_id = get_requester_id()
-    except Exception:
-        context_requester_id = ""
-    if context_requester_id:
-        return context_requester_id
-    return str(
+    setter_requester_id = str(
         getattr(
             getattr(tool, "_requester_context", None),
             "requester_id",
@@ -63,6 +55,69 @@ def _resolved_requester_id(tool: Any) -> str:
         )
         or ""
     ).strip()
+    try:
+        from openjarvis.tools.request_context import (
+            LOCAL_REQUESTER_ID,
+            get_requester_id,
+        )
+
+        context_requester_id = get_requester_id()
+    except Exception:
+        LOCAL_REQUESTER_ID = "rest:local"
+        context_requester_id = ""
+    try:
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        if is_shared_personal_principal(setter_requester_id):
+            return ""
+        if is_shared_personal_principal(context_requester_id):
+            return ""
+    except Exception:
+        pass
+    # Explicit legacy setters are used by direct CLI/tests and should remain
+    # authoritative for the tool instance.  Live request context is used when
+    # no setter was installed.
+    if setter_requester_id:
+        requester_id = setter_requester_id
+    elif context_requester_id:
+        requester_id = context_requester_id
+    else:
+        requester_id = ""
+    if not requester_id:
+        requester_id = LOCAL_REQUESTER_ID
+    try:
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        if is_shared_personal_principal(requester_id):
+            return ""
+    except Exception:
+        if requester_id.startswith("rest:key:"):
+            return ""
+        normalized = requester_id.lower()
+        if normalized.startswith(
+            ("shared:", "household:", "rest:shared:", "namespace:shared:")
+        ):
+            return ""
+    if requester_id.startswith("rest:key:"):
+        return ""
+    return requester_id
+
+
+def _required_bool(params: Dict[str, Any], key: str) -> tuple[bool, Optional[str]]:
+    value = params.get(key)
+    if type(value) is not bool:
+        return False, f"Invalid {key}: expected a boolean."
+    return bool(value), None
+
+
+def _optional_bool(params: Dict[str, Any], key: str) -> tuple[bool, Optional[str]]:
+    if key not in params:
+        return False, None
+    value = params.get(key)
+    if type(value) is not bool:
+        return False, f"Invalid {key}: expected a boolean."
+    return bool(value), None
+
 
 # ---------------------------------------------------------------------------
 # Shared store (lazily initialised, one per process)
@@ -94,9 +149,7 @@ class CheckPermissionTool(BaseTool):
         self._requester_context = threading.local()
 
     def set_requester(self, requester_id: str) -> None:
-        self._requester_context.requester_id = str(
-            requester_id or ""
-        ).strip()
+        self._requester_context.requester_id = str(requester_id or "").strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -158,9 +211,7 @@ class QueueActionTool(BaseTool):
         self._requester_context = threading.local()
 
     def set_requester(self, requester_id: str) -> None:
-        self._requester_context.requester_id = str(
-            requester_id or ""
-        ).strip()
+        self._requester_context.requester_id = str(requester_id or "").strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -219,8 +270,17 @@ class QueueActionTool(BaseTool):
                 success=False,
                 content="Missing requester identity.",
             )
-        if params["action_type"] == "sms_draft_reply":
-            fields, error = _validated_sms_draft_fields(params.get("payload", {}))
+        payload = params.get("payload")
+        if not isinstance(payload, dict):
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="Invalid payload: expected an object.",
+                metadata={"status": "rejected"},
+            )
+        action_type = str(params.get("action_type", "")).strip()
+        if action_type in ("sms_draft_reply", "sms_send"):
+            fields, error = _validated_sms_draft_fields(payload)
             if fields is None:
                 return ToolResult(
                     tool_name=self.spec.name,
@@ -229,9 +289,9 @@ class QueueActionTool(BaseTool):
                     metadata={"status": "rejected"},
                 )
         action = store.queue_action(
-            action_type=params["action_type"],
+            action_type=action_type,
             description=params["description"],
-            payload=params.get("payload", {}),
+            payload=payload,
             permission_key=params["permission_key"],
             tier=params["tier"],
             requester_id=requester_id,
@@ -260,9 +320,7 @@ class GetPendingActionsTool(BaseTool):
         self._requester_context = threading.local()
 
     def set_requester(self, requester_id: str) -> None:
-        self._requester_context.requester_id = str(
-            requester_id or ""
-        ).strip()
+        self._requester_context.requester_id = str(requester_id or "").strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -283,9 +341,7 @@ class GetPendingActionsTool(BaseTool):
                 success=False,
                 content="Missing requester identity.",
             )
-        actions = store.list_pending(
-            requester_id=requester_id
-        )
+        actions = store.list_pending(requester_id=requester_id)
         data = [
             {
                 "id": a.id,
@@ -321,9 +377,7 @@ class RecordDecisionTool(BaseTool):
         self._requester_context = threading.local()
 
     def set_requester(self, requester_id: str) -> None:
-        self._requester_context.requester_id = str(
-            requester_id or ""
-        ).strip()
+        self._requester_context.requester_id = str(requester_id or "").strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -349,6 +403,13 @@ class RecordDecisionTool(BaseTool):
                         "type": "boolean",
                         "description": "Save decision to permission memory for this pattern.",
                     },
+                    "human_approval": {
+                        "type": "boolean",
+                        "description": (
+                            "Must be true for a high-tier approval; set only "
+                            "by an authenticated human approval endpoint."
+                        ),
+                    },
                     "notes": {
                         "type": "string",
                         "description": "Optional note to store alongside the permission rule.",
@@ -369,8 +430,27 @@ class RecordDecisionTool(BaseTool):
                 content="Missing requester identity.",
             )
         action_id = params["action_id"]
-        approved = bool(params.get("approved", False))
-        remember = bool(params.get("remember", False))
+        approved, approved_error = _required_bool(params, "approved")
+        if approved_error:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=approved_error,
+            )
+        remember, remember_error = _optional_bool(params, "remember")
+        if remember_error:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=remember_error,
+            )
+        human_approval, human_error = _optional_bool(params, "human_approval")
+        if human_error:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=human_error,
+            )
         notes = params.get("notes", "")
 
         action = store.get_action(action_id)
@@ -385,6 +465,12 @@ class RecordDecisionTool(BaseTool):
                 tool_name=self.spec.name,
                 success=False,
                 content="Action is not authorized for this requester.",
+            )
+        if approved and action.tier == TIER_HIGH and not human_approval:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content="High-tier actions require explicit human approval.",
             )
 
         new_status = STATUS_APPROVED if approved else STATUS_DENIED
@@ -447,9 +533,7 @@ class ExecutePendingActionsTool(BaseTool):
         self._requester_context = threading.local()
 
     def set_requester(self, requester_id: str) -> None:
-        self._requester_context.requester_id = str(
-            requester_id or ""
-        ).strip()
+        self._requester_context.requester_id = str(requester_id or "").strip()
 
     @property
     def spec(self) -> ToolSpec:
@@ -468,6 +552,13 @@ class ExecutePendingActionsTool(BaseTool):
                         "description": "Optional list of specific action IDs to execute. "
                         "If omitted, executes all approved actions.",
                     },
+                    "human_approval": {
+                        "type": "boolean",
+                        "description": (
+                            "Must be true when executing high-tier actions; "
+                            "set only by an authenticated human approval flow."
+                        ),
+                    },
                 },
             },
             category="proactive",
@@ -483,13 +574,19 @@ class ExecutePendingActionsTool(BaseTool):
                 content="Missing requester identity.",
             )
         action_ids: Optional[List[str]] = params.get("action_ids")
+        human_approval, human_error = _optional_bool(params, "human_approval")
+        if human_error:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=human_error,
+            )
 
         if action_ids:
             actions = [
                 a
                 for a in store.list_approved(requester_id=requester_id)
-                if a.id in set(action_ids)
-                and a.requester_id == requester_id
+                if a.id in set(action_ids) and a.requester_id == requester_id
             ]
         else:
             actions = [
@@ -500,6 +597,17 @@ class ExecutePendingActionsTool(BaseTool):
 
         results: List[Dict[str, Any]] = []
         for action in actions:
+            if action.tier == TIER_HIGH and not human_approval:
+                results.append(
+                    {
+                        "id": action.id,
+                        "action_type": action.action_type,
+                        "description": action.description,
+                        "success": False,
+                        "message": "High-tier action requires explicit human approval.",
+                    }
+                )
+                continue
             if not store.claim_for_execution(
                 action.id,
                 requester_id=requester_id,
@@ -507,9 +615,9 @@ class ExecutePendingActionsTool(BaseTool):
                 continue
             success, message = self._run_action(action)
             if success:
-                store.complete_execution(action.id)
+                store.complete_execution(action.id, requester_id=requester_id)
             else:
-                store.fail_execution(action.id)
+                store.fail_execution(action.id, requester_id=requester_id)
             results.append(
                 {
                     "id": action.id,
@@ -618,14 +726,22 @@ def _exec_email_archive(payload: Dict[str, Any]) -> Tuple[bool, str]:
 
 
 def _exec_sms_send(payload: Dict[str, Any]) -> Tuple[bool, str]:
+    if not isinstance(payload, dict):
+        return False, "Invalid payload: expected an object"
     contact = payload.get("contact", "")
     body = payload.get("body", "")
-    if not contact or not body:
-        return False, "Missing contact or body in payload"
+    if not isinstance(contact, str) or not contact.strip():
+        return False, "Missing contact in payload"
+    if not isinstance(body, str) or not body.strip():
+        return False, "Missing body in payload"
+    contact = contact.strip()
+    body = body.strip()
     try:
         from openjarvis.channels.imessage_daemon import send_imessage
 
-        send_imessage(contact, body)
+        sent = send_imessage(contact, body)
+        if not sent:
+            return False, f"iMessage send failed for {contact}"
         return True, f"Sent iMessage to {contact}"
     except Exception as exc:
         return False, str(exc)
@@ -689,6 +805,20 @@ def parse_approval_response(
     """
     requester_id = str(requester_id or "").strip()
     if not requester_id:
+        return []
+    try:
+        from openjarvis.tools.request_context import is_shared_personal_principal
+
+        if is_shared_personal_principal(requester_id):
+            return []
+    except Exception:
+        if requester_id.startswith("rest:key:"):
+            return []
+        if requester_id.lower().startswith(
+            ("shared:", "household:", "rest:shared:", "namespace:shared:")
+        ):
+            return []
+    if requester_id.startswith("rest:key:"):
         return []
 
     s = store or get_store()

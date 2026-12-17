@@ -32,7 +32,7 @@ TestCommonChannel = make_common_channel_tests(
 
 @pytest.mark.parametrize(
     ("allowlist", "accepted"),
-    [("111, -222", ["111", "-222"]), ("", ["999", "111", "-222"])],
+    [("111, -222", ["111", "-222"]), ("", [])],
 )
 def test_configured_allowlist_gates_handlers_and_events(
     tmp_path, monkeypatch, allowlist, accepted
@@ -140,7 +140,10 @@ class TestInit:
 
 class TestSend:
     def test_send_success(self):
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -160,7 +163,11 @@ class TestSend:
             assert payload["parse_mode"] == "Markdown"
 
     def test_send_plain_text_when_parse_mode_is_empty(self):
-        ch = TelegramChannel(bot_token="123:ABC", parse_mode="")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+            parse_mode="",
+        )
 
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -173,8 +180,46 @@ class TestSend:
             assert payload["text"] == "שלום"
             assert "parse_mode" not in payload
 
+    def test_send_long_hebrew_message_is_chunked_mock_only(self):
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
+        text = "שלום" * 5000
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+
+        with patch("httpx.post", return_value=mock_response) as mock_post:
+            result = ch.send("12345678", text)
+
+        assert result is True
+        assert mock_post.call_count >= 2
+        chunks = [call.kwargs["json"]["text"] for call in mock_post.call_args_list]
+        assert "".join(chunks) == text
+        assert all(len(chunk) <= 4096 for chunk in chunks)
+
+    def test_long_text_preserves_tabs_spaces_and_newlines(self):
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
+        text = ("A" * 4090) + "\t \n " + ("B" * 10)
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+
+        with patch("httpx.post", return_value=mock_response) as mock_post:
+            result = ch.send("12345678", text)
+
+        assert result is True
+        chunks = [call.kwargs["json"]["text"] for call in mock_post.call_args_list]
+        assert "".join(chunks) == text
+
     def test_send_failure(self):
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         mock_response = MagicMock()
         mock_response.status_code = 400
@@ -185,7 +230,10 @@ class TestSend:
             assert result is False
 
     def test_send_retries_429_with_retry_after(self):
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         rate_limited = MagicMock()
         rate_limited.status_code = 429
@@ -206,7 +254,10 @@ class TestSend:
         mock_sleep.assert_called_once()
 
     def test_send_stops_after_bounded_429_retries(self):
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         rate_limited = MagicMock()
         rate_limited.status_code = 429
@@ -222,11 +273,101 @@ class TestSend:
         assert mock_post.call_count == 3
 
     def test_send_exception(self):
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         with patch("httpx.post", side_effect=ConnectionError("refused")):
             result = ch.send("12345678", "Hello!")
             assert result is False
+
+    def test_send_partial_delivery_is_reported(self):
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
+        text = "A" * 4096 + "B"
+        first = MagicMock(status_code=200, text='{"ok":true}')
+        second = MagicMock(status_code=400, text="Bad Request")
+
+        with patch("httpx.post", side_effect=[first, second]):
+            assert ch.send("12345678", text) is False
+
+        status = ch.get_last_send_status()
+        assert status["partial"] is True
+        assert status["delivered_chunks"] == 1
+        assert status["total_chunks"] == 2
+
+    def test_send_rejects_recipient_outside_allowlist(self):
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
+
+        with patch("httpx.post") as mock_post:
+            result = ch.send("-999", "Hello!")
+
+        assert result is False
+        mock_post.assert_not_called()
+
+    def test_send_allowed_user_recipient(self):
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_user_ids="111",
+        )
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+
+        with patch("httpx.post", return_value=mock_response):
+            assert ch.send("111", "Hello!") is True
+
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_user_ids="111",
+        )
+        with patch("httpx.post") as mock_post:
+            assert ch.send("222", "Hello!") is False
+        mock_post.assert_not_called()
+
+    def test_send_to_rejects_shared_owner(self):
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
+        with patch("httpx.post") as mock_post:
+            assert (
+                ch.send_to(
+                    "telegram",
+                    "12345678",
+                    "Hello!",
+                    requester_id="household:shared",
+                    chat_id="12345678",
+                    owner_id="household:shared",
+                    correlation_id="test",
+                )
+                is False
+            )
+        mock_post.assert_not_called()
+
+    def test_metadata_cannot_bypass_recipient_allowlist(self):
+        ch = TelegramChannel(bot_token="123:ABC", allowed_chat_ids="-111")
+
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+
+        with patch("httpx.post", return_value=mock_response) as mock_post:
+            assert (
+                ch.send(
+                    "-222",
+                    "Reply!",
+                    conversation_id="55",
+                    metadata={"telegram_recipient_authorized": True},
+                )
+                is False
+            )
+        mock_post.assert_not_called()
 
     def test_send_no_token(self):
         ch = TelegramChannel()
@@ -235,7 +376,11 @@ class TestSend:
 
     def test_send_publishes_event(self):
         bus = EventBus(record_history=True)
-        ch = TelegramChannel(bot_token="123:ABC", bus=bus)
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+            bus=bus,
+        )
 
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -250,7 +395,10 @@ class TestSend:
         """Canonical contract (#515/#516): the first positional ``channel``
         arg is the chat destination, and ``conversation_id`` is the inbound
         message id used as ``reply_to_message_id`` — not the chat id."""
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -264,8 +412,60 @@ class TestSend:
             # conversation_id becomes the reply reference, not the chat id.
             assert payload["reply_to_message_id"] == "55"
 
+    def test_legacy_send_publishes_resolved_chat_id(self):
+        bus = EventBus(record_history=True)
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+            bus=bus,
+        )
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+
+        with patch("httpx.post", return_value=mock_response) as mock_post:
+            result = ch.send("", "Reply!", conversation_id="12345678")
+
+        assert result is True
+        payload = mock_post.call_args[1]["json"]
+        assert payload["chat_id"] == "12345678"
+        sent_events = [
+            event
+            for event in bus.history
+            if event.event_type == EventType.CHANNEL_MESSAGE_SENT
+        ]
+        assert sent_events
+        assert sent_events[-1].data["channel"] == "12345678"
+
+    def test_retries_plain_text_for_entity_offset_parse_error(self):
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
+        markdown_failure = MagicMock()
+        markdown_failure.status_code = 400
+        markdown_failure.text = (
+            '{"ok":false,"description":"Bad Request: can\'t find end of '
+            'the entity starting at byte offset 4"}'
+        )
+        plain_success = MagicMock()
+        plain_success.status_code = 200
+
+        with patch(
+            "httpx.post",
+            side_effect=[markdown_failure, plain_success],
+        ) as mock_post:
+            result = ch.send("12345678", "hello_world")
+
+        assert result is True
+        assert mock_post.call_count == 2
+        retry_payload = mock_post.call_args_list[1][1]["json"]
+        assert "parse_mode" not in retry_payload
+
     def test_send_whitespace_content_returns_false_without_request(self):
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         with patch("httpx.post") as mock_post:
             result = ch.send("12345678", " \n\t ")
@@ -280,7 +480,11 @@ class TestSend:
         True, falsely reporting success for a message that was never
         transmitted."""
         bus = EventBus(record_history=True)
-        ch = TelegramChannel(bot_token="123:ABC", bus=bus)
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+            bus=bus,
+        )
 
         with patch("httpx.post") as mock_post:
             result = ch.send("12345678", "")
@@ -296,7 +500,10 @@ class TestSend:
         code fences, snake_case identifiers). The old code treated this
         the same as any other failure and dropped the message outright
         instead of retrying as plain text."""
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         markdown_failure = MagicMock()
         markdown_failure.status_code = 400
@@ -324,7 +531,10 @@ class TestSend:
     def test_send_non_markdown_failure_does_not_retry(self):
         """A 4xx/5xx that isn't a Markdown parse error must still fail
         outright, not silently retry and mask a real problem."""
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         server_error = MagicMock()
         server_error.status_code = 500
@@ -338,7 +548,10 @@ class TestSend:
     def test_send_legacy_conversation_id_only_still_targets_chat(self):
         """Backwards compatibility: a legacy caller passing the chat id via
         ``conversation_id`` (with an empty ``channel``) still delivers."""
-        ch = TelegramChannel(bot_token="123:ABC")
+        ch = TelegramChannel(
+            bot_token="123:ABC",
+            allowed_chat_ids="12345678",
+        )
 
         mock_response = MagicMock()
         mock_response.status_code = 200
@@ -793,9 +1006,7 @@ class TestAllowedChatIds:
             return False
         if ch._allowed_user_ids:
             _allowed_users = {
-                uid.strip()
-                for uid in ch._allowed_user_ids.split(",")
-                if uid.strip()
+                uid.strip() for uid in ch._allowed_user_ids.split(",") if uid.strip()
             }
             if cm.sender not in _allowed_users:
                 return False
@@ -806,6 +1017,7 @@ class TestAllowedChatIds:
     def test_missing_sender_is_rejected_even_without_allowlist(self):
         ch = TelegramChannel(bot_token="tok")
         assert ch._is_update_allowed("-222", "", "group") is False
+        assert ch._is_update_allowed("111", "", "private") is False
 
     def test_group_chat_requires_explicit_sender_allowlist(self):
         ch = TelegramChannel(
@@ -816,6 +1028,7 @@ class TestAllowedChatIds:
 
         ch._allowed_user_ids = "111"
         assert ch._is_update_allowed("-222", "111", "group") is True
+        assert ch._is_update_allowed("-222", "222", "group") is False
 
     def test_private_chat_can_use_chat_allowlist(self):
         ch = TelegramChannel(
@@ -823,6 +1036,34 @@ class TestAllowedChatIds:
             allowed_chat_ids="111",
         )
         assert ch._is_update_allowed("111", "111", "private") is True
+        assert ch._is_update_allowed("222", "111", "private") is False
+
+    def test_private_chat_legacy_sender_allowlist_is_not_equal_chat_bypass(self):
+        ch = TelegramChannel(
+            bot_token="tok",
+            allowed_chat_ids="111",
+            allowed_senders="111",
+        )
+        assert ch._is_update_allowed("111", "111", "private") is True
+        assert ch._is_update_allowed("111", "222", "private") is False
+
+    def test_private_chat_can_use_sender_allowlist(self):
+        ch = TelegramChannel(
+            bot_token="tok",
+            allowed_user_ids="111",
+        )
+        assert ch._is_update_allowed("111", "111", "private") is True
+        assert ch._is_update_allowed("111", "222", "private") is False
+
+    def test_private_chat_with_chat_and_sender_allowlists_requires_both(self):
+        ch = TelegramChannel(
+            bot_token="tok",
+            allowed_chat_ids="-222",
+            allowed_user_ids="111",
+        )
+        assert ch._is_update_allowed("-222", "111", "private") is True
+        assert ch._is_update_allowed("-222", "222", "private") is False
+        assert ch._is_update_allowed("-333", "111", "private") is False
 
     def test_session_locks_are_per_session(self):
         ch = TelegramChannel(bot_token="tok")
@@ -832,14 +1073,20 @@ class TestAllowedChatIds:
         assert first is first_again
         assert first is not second
 
-    def test_no_allowlist_accepts_any(self):
-        """When allowed_chat_ids is empty every chat is dispatched."""
+    def test_duplicate_update_id_is_claimed_once(self):
+        ch = TelegramChannel(bot_token="tok")
+        assert ch._claim_update_id("update-55") is True
+        assert ch._claim_update_id("update-55") is False
+        assert ch._claim_update_id("update-56") is True
+
+    def test_no_allowlist_rejects_private_chat(self):
+        """Private chats fail closed when no chat or sender allowlist exists."""
         ch = TelegramChannel(bot_token="tok", allowed_chat_ids="")
         handler = MagicMock()
         ch.on_message(handler)
         dispatched = self._invoke_handle_msg(ch, "99999")
-        assert dispatched is True
-        handler.assert_called_once()
+        assert dispatched is False
+        handler.assert_not_called()
 
     def test_allowlist_passes_listed_chat(self):
         """A chat ID present in the allow-list is dispatched to handlers."""

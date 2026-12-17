@@ -510,6 +510,14 @@ class TestFetchRedirectSession:
 
         guard = MagicMock(return_value=None)
         monkeypatch.setattr(web_search, "check_ssrf", guard)
+        monkeypatch.setattr(
+            web_search,
+            "resolve_public_addresses",
+            lambda url: (
+                url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0],
+                ["93.184.216.34"],
+            ),
+        )
         return guard
 
     @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
@@ -732,6 +740,14 @@ class TestExecuteWithUrl:
             lambda self, request: handler(request),
         )
         monkeypatch.setattr(_ws, "check_ssrf", guard)
+        monkeypatch.setattr(
+            _ws,
+            "resolve_public_addresses",
+            lambda url: (
+                url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0],
+                ["93.184.216.34"],
+            ),
+        )
         result = WebSearchTool(engine="youcom").execute(
             query="https://public.example.com/start"
         )
@@ -775,6 +791,14 @@ class TestExecuteWithUrl:
             lambda self, request: handler(request),
         )
         monkeypatch.setattr(_ws, "check_ssrf", guard)
+        monkeypatch.setattr(
+            _ws,
+            "resolve_public_addresses",
+            lambda url: (
+                url.split("://", 1)[1].split("/", 1)[0].split(":", 1)[0],
+                ["93.184.216.34"],
+            ),
+        )
         result = WebSearchTool(engine="youcom").execute(
             query="https://public.example.com/start"
         )
