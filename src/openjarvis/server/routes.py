@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import threading
@@ -15,7 +16,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
@@ -56,14 +57,15 @@ def _inference_http_error(exc: Exception) -> HTTPException:
 _AGENT_TOOL_INTENT_RE = re.compile(
     r"\b(?:run|execute|search|browse|send|notify|write|delete|upload|download|"
     r"open|close|turn|switch|light|lamp|climate|temperature|thermostat|lock|"
-    r"read|"
+    r"read|what|which|active|running|working|device|devices|on|off|state|status|"
     r"door|sensor|alarm|security|camera|email|mail|calendar|file|folder|"
     r"weather|news|meeting|telegram|whatsapp|slack|tool|memory|remember|"
     r"my|favorite|prefer|preferred|personal|color)\b|"
     r"(?:פתח|סגור|הדלק|תדליק|כבה|הפעל|עצור|שלח|שליחה|התראה|חפש|חיפוש|"
     r"נורה|אור|מזגן|דלת|חיישן|אזעקה|מצלמה|דוא.?ל|יומן|קובץ|תיקייה|"
     r"כתוב|מחק|הורד|העלה|מזג.?אויר|חדשות|פגישה|טלגרם|וואטסאפ|סלאק|"
-    r"זכור|זיכרון|מצב|סטטוס|מי אני|מה שמי|העדפ|האישי)",
+    r"זכור|זיכרון|מצב|סטטוס|מי אני|מה שמי|העדפ|האישי|"
+    r"דולק|דולקים|פועל|פועלים|עובד|עובדים|מכשיר|מכשירים)",
     re.IGNORECASE,
 )
 
@@ -79,6 +81,7 @@ def _should_bypass_server_agent(
     complexity_info: Any,
     agent: Any = None,
     allow_bypass: bool = True,
+    prior_messages: Any = None,
 ) -> bool:
     """Use the direct engine for low-risk simple chat, retain agent routing."""
     if not allow_bypass:
@@ -99,6 +102,18 @@ def _should_bypass_server_agent(
         return False
     if len(str(query)) > 240:
         return False
+    try:
+        from openjarvis.smart_home.policy import (
+            looks_like_homeassistant_follow_up,
+            looks_like_homeassistant_read,
+        )
+
+        if looks_like_homeassistant_read(str(query)):
+            return False
+        if looks_like_homeassistant_follow_up(str(query), prior_messages):
+            return False
+    except Exception:
+        pass
     if _AGENT_TOOL_INTENT_RE.search(str(query)):
         return False
     if _AGENT_IDENTITY_INTENT_RE.search(str(query)):
@@ -426,6 +441,7 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
         complexity_info,
         agent,
         allow_bypass=len(request_body.messages) <= 1,
+        prior_messages=request_body.messages[:-1],
     ):
         use_server_agent = False
 
@@ -1936,12 +1952,173 @@ async def server_info(request: Request):
 
 @router.get("/health")
 async def health(request: Request):
-    """Health check endpoint."""
-    engine = request.app.state.engine
-    healthy = engine.health()
-    if not healthy:
-        raise HTTPException(status_code=503, detail="Engine unhealthy")
+    """Process liveness check; dependency health belongs to readiness endpoints."""
+    del request
     return {"status": "ok"}
+
+
+async def _bounded_sync_or_async_call(
+    callable_value: Any,
+    *,
+    timeout: float = 1.0,
+) -> Any:
+    if inspect.iscoroutinefunction(callable_value):
+        return await asyncio.wait_for(callable_value(), timeout)
+    return await asyncio.wait_for(asyncio.to_thread(callable_value), timeout)
+
+
+@router.get("/ready")
+@router.get("/v1/ready")
+async def readiness(request: Request):
+    """Dependency-aware readiness report for local and authenticated probes."""
+    app_state = request.app.state
+
+    engine = getattr(app_state, "engine", None)
+    engine_status = "ok"
+    engine_ready = True
+    if engine is None:
+        engine_status = "missing"
+        engine_ready = False
+    else:
+        health_probe = getattr(engine, "health", None)
+        if callable(health_probe):
+            try:
+                healthy = await _bounded_sync_or_async_call(health_probe)
+                if not bool(healthy):
+                    engine_status = "unhealthy"
+                    engine_ready = False
+            except asyncio.TimeoutError:
+                engine_status = "timeout"
+                engine_ready = False
+            except Exception:
+                engine_status = "error"
+                engine_ready = False
+
+    memory_backend = getattr(app_state, "memory_backend", None)
+    memory_service = getattr(app_state, "memory_service", None)
+    persistence_status = "disabled"
+    persistence_ready = True
+    if memory_service is not None:
+        running_probe = getattr(memory_service, "is_running", None)
+        if isinstance(running_probe, bool):
+            persistence_ready = running_probe
+        elif callable(running_probe):
+            try:
+                persistence_ready = bool(running_probe())
+            except Exception:
+                persistence_ready = False
+        else:
+            thread = getattr(memory_service, "_thread", None)
+            if thread is not None:
+                try:
+                    persistence_ready = bool(thread.is_alive())
+                except Exception:
+                    persistence_ready = False
+        persistence_status = "ok" if persistence_ready else "stopped"
+    elif memory_backend is not None:
+        persistence_status = "ok"
+
+    scheduler = getattr(app_state, "agent_scheduler", None)
+    scheduler_status = "disabled"
+    scheduler_ready = True
+    if scheduler is not None:
+        running_probe = getattr(scheduler, "is_running", None)
+        if callable(running_probe):
+            try:
+                scheduler_ready = bool(running_probe())
+            except Exception:
+                scheduler_ready = False
+        elif isinstance(running_probe, bool):
+            scheduler_ready = running_probe
+        else:
+            scheduler_thread = getattr(scheduler, "_thread", None)
+            if scheduler_thread is not None:
+                try:
+                    scheduler_ready = bool(
+                        getattr(scheduler_thread, "is_alive", lambda: False)()
+                    )
+                except Exception:
+                    scheduler_ready = False
+            else:
+                scheduler_ready = False
+        scheduler_status = "ok" if scheduler_ready else "stopped"
+
+    mcp_clients = getattr(app_state, "_mcp_clients", None)
+    mcp_status = "disabled"
+    mcp_ready = True
+    if mcp_clients:
+        mcp_ready = True
+        for client in mcp_clients:
+            closed = getattr(client, "_closed", None)
+            transport_closed = getattr(client, "_transport_closed", None)
+            if closed is not None and callable(getattr(closed, "is_set", None)):
+                if closed.is_set():
+                    mcp_ready = False
+                    break
+            if (
+                transport_closed is not None
+                and callable(getattr(transport_closed, "is_set", None))
+                and transport_closed.is_set()
+            ):
+                mcp_ready = False
+                break
+        mcp_status = "ok" if mcp_ready else "closed"
+
+    channel_bridge = getattr(app_state, "channel_bridge", None)
+    channel_status = "disabled"
+    channel_ready = True
+    if channel_bridge is not None:
+        channels = getattr(channel_bridge, "_channels", None)
+        if isinstance(channels, dict) and channels:
+            channel_ready = True
+            for channel in channels.values():
+                status_probe = getattr(channel, "status", None)
+                status_value = None
+                if callable(status_probe):
+                    try:
+                        status_value = status_probe()
+                    except Exception:
+                        channel_ready = False
+                        break
+                if status_value is None:
+                    status_value = getattr(channel, "_status", None)
+                status_text = str(
+                    getattr(status_value, "value", status_value or "")
+                ).strip().lower()
+                if "connected" not in status_text:
+                    channel_ready = False
+                    break
+            channel_status = "connected" if channel_ready else "disconnected"
+        else:
+            channel_status = "disconnected"
+            channel_ready = False
+
+    components = {
+        "engine": {"status": engine_status, "ready": engine_ready},
+        "persistence": {
+            "status": persistence_status,
+            "ready": persistence_ready,
+        },
+        "scheduler": {"status": scheduler_status, "ready": scheduler_ready},
+        "mcp": {"status": mcp_status, "ready": mcp_ready},
+        "channels": {"status": channel_status, "ready": channel_ready},
+    }
+    ready = all(
+        component["ready"] for component in components.values()
+    )
+    payload = {
+        "status": "ready" if ready else "degraded",
+        "ready": ready,
+        "engine": components["engine"],
+        "persistence": components["persistence"],
+        "scheduler": components["scheduler"],
+        "mcp": components["mcp"],
+        "channels": components["channels"],
+        "components": components,
+    }
+    if not ready:
+        return JSONResponse(payload, status_code=503)
+    return payload
 
 
 def _get_transit_feed():
@@ -2333,6 +2510,70 @@ async def list_channels(request: Request):
         return {"channels": [], "message": "Channel bridge not configured"}
     channels = bridge.list_channels()
     return {"channels": channels, "status": bridge.status().value}
+
+
+@router.get("/v1/channels/telegram/activity")
+async def telegram_activity(request: Request):
+    """List recent Telegram conversation activity for the trusted local UI."""
+    requester_id = str(
+        getattr(getattr(request, "state", None), "requester_id", "") or ""
+    ).strip()
+    if not requester_id:
+        api_key = str(
+            getattr(getattr(request.app, "state", None), "api_key", "") or ""
+        ).strip()
+        if api_key:
+            raise HTTPException(
+                status_code=403,
+                detail="Authenticated requester identity is required",
+            )
+        requester_id = "rest:local"
+    try:
+        from openjarvis.tools.request_context import (
+            is_shared_personal_principal,
+        )
+
+        if is_shared_personal_principal(requester_id):
+            raise HTTPException(
+                status_code=403,
+                detail="Shared and synthetic principals cannot access channel activity",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        if requester_id.startswith("rest:key:"):
+            raise HTTPException(
+                status_code=403,
+                detail="Shared principals cannot access channel activity",
+            )
+
+    bridge = getattr(request.app.state, "channel_bridge", None)
+    store = (
+        getattr(bridge, "session_store", None)
+        if bridge is not None
+        else None
+    )
+    if store is None and bridge is not None:
+        store = getattr(bridge, "_session_store", None)
+    if store is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Channel session store not configured",
+        )
+    list_sessions = getattr(store, "list_channel_sessions", None)
+    if not callable(list_sessions):
+        raise HTTPException(
+            status_code=503,
+            detail="Channel activity not supported",
+        )
+    try:
+        limit = int(request.query_params.get("limit", "50"))
+    except (TypeError, ValueError):
+        limit = 50
+    return {
+        "sessions": list_sessions("telegram", limit=limit),
+        "channel": "telegram",
+    }
 
 
 @router.post("/v1/channels/send")

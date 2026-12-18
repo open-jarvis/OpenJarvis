@@ -53,6 +53,50 @@ def test_serve_defaults_tools_when_no_selection_is_configured():
     assert explicit is False
 
 
+def test_channel_context_limits_mcp_tools_to_essential_ha_proxies():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from openjarvis.cli.serve import _build_serve_tools
+
+    class _FakeMCPTool:
+        def __init__(self, name):
+            self.spec = SimpleNamespace(
+                name=name,
+                description=name,
+                parameters={"type": "object", "properties": {}},
+            )
+
+        def execute(self, **_kwargs):
+            return None
+
+    config = JarvisConfig()
+    config.agent.tools = "*"
+    config.tools.enabled = "*"
+    managed = [
+        _FakeMCPTool("ha_search"),
+        _FakeMCPTool("ha_call_read_tool"),
+        _FakeMCPTool("ha_call_write_tool"),
+        _FakeMCPTool("ha_report_issue"),
+        _FakeMCPTool("ha_manage_backup"),
+        _FakeMCPTool("israel_transport_get_departures_by_name"),
+    ]
+
+    tools = _build_serve_tools(
+        config,
+        engine=MagicMock(),
+        model_name="test-model",
+        managed_mcp_tools=managed,
+        channel_context=True,
+    )
+    names = {tool.spec.name for tool in tools}
+
+    assert {"ha_search", "ha_call_read_tool", "ha_call_write_tool"} <= names
+    assert "ha_report_issue" not in names
+    assert "ha_manage_backup" not in names
+    assert "israel_transport_get_departures_by_name" in names
+
+
 def test_cors_environment_overrides_configured_defaults(monkeypatch):
     monkeypatch.setenv(
         "OPENJARVIS_CORS_ORIGINS",

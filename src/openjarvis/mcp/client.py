@@ -10,6 +10,40 @@ from openjarvis.mcp.protocol import MCPError, MCPRequest, MCPResponse
 from openjarvis.mcp.transport import MCPTransport
 from openjarvis.tools._stubs import ToolSpec
 
+_CONCISE_MCP_DESCRIPTIONS = {
+    "ha_search": (
+        "Read-only Home Assistant entity/state discovery. Use natural-language "
+        "query or domain_filter/area_filter/state_filter and result_fields "
+        "entity_id, friendly_name, domain, and state."
+    ),
+    "ha_get_overview": (
+        "Read-only Home Assistant overview of domains, entity types, states, "
+        "notifications, and system availability."
+    ),
+    "ha_call_read_tool": (
+        "Execute a read-only Home Assistant tool. Use ha_get_state with "
+        "arguments.entity_id to read one entity; never modify state."
+    ),
+    "ha_call_write_tool": (
+        "Execute a Home Assistant service or write operation only after "
+        "authorization and validation."
+    ),
+    "ha_call_delete_tool": (
+        "Execute a Home Assistant delete/remove operation only after explicit "
+        "authorization."
+    ),
+}
+
+
+def _concise_mcp_description(name: str, description: str) -> str:
+    concise = _CONCISE_MCP_DESCRIPTIONS.get(str(name or "").strip())
+    if concise:
+        return concise
+    text = str(description or "").strip()
+    if len(text) <= 500:
+        return text
+    return text[:497].rstrip() + "..."
+
 
 class MCPClient:
     """Client that communicates with an MCP server via a transport.
@@ -110,7 +144,10 @@ class MCPClient:
         return [
             ToolSpec(
                 name=t["name"],
-                description=t.get("description", ""),
+                description=_concise_mcp_description(
+                    str(t.get("name") or ""),
+                    str(t.get("description") or ""),
+                ),
                 parameters=t.get("inputSchema", {}),
                 timeout_seconds=600.0,
             )

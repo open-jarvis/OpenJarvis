@@ -585,7 +585,7 @@ class ChannelBridge:
                     "explicit channel/user/session configuration"
                 )
                 return False
-        return ch.send(
+        sent = ch.send(
             recipient,
             content,
             conversation_id=conversation_id,
@@ -603,6 +603,7 @@ class ChannelBridge:
                 "owner_id": owner_id,
             },
         )
+        return sent
 
     def on_message(self, handler: Any) -> None:
         """Register an external ChannelMessage callback."""
@@ -615,6 +616,11 @@ class ChannelBridge:
     def _on_channel_message(self, msg: Any) -> Optional[str]:
         """Route an adapter ChannelMessage through the same chat bridge."""
         metadata = getattr(msg, "metadata", {}) or {}
+        update_id = str(
+            metadata.get("update_id", "")
+            if isinstance(metadata, dict)
+            else ""
+        ).strip()
         owner_id = str(
             ((metadata or {}).get("owner_id") if isinstance(metadata, dict) else "")
             or ""
@@ -657,12 +663,18 @@ class ChannelBridge:
                 if msg.channel in {"slack", "imessage"} and chat_id
                 else sender_id
             )
-        if not self._sender_allowed(
+        sender_allowed = self._sender_allowed(
             authorization_id,
             msg.channel,
             chat_id=chat_id,
             chat_type=chat_type,
-        ):
+        )
+        correlation_id = str(
+            msg.message_id
+            or (update_id if msg.channel == "telegram" else "")
+            or uuid.uuid4().hex
+        ).strip()
+        if not sender_allowed:
             return None
         if not owner_id:
             owner_id = requester_principal or authorization_id or sender_id
@@ -676,11 +688,7 @@ class ChannelBridge:
             authorization_id=authorization_id,
             chat_id=chat_id,
             requester_id=requester_principal,
-            correlation_id=str(
-                msg.message_id
-                or (update_id if msg.channel == "telegram" else "")
-                or uuid.uuid4().hex
-            ),
+            correlation_id=correlation_id,
             owner_id=owner_id,
         )
         if not str(response or "").strip():
@@ -707,11 +715,7 @@ class ChannelBridge:
             conversation_id=msg.message_id,
             requester_id=requester_principal,
             chat_id=chat_id or msg.conversation_id or sender_id,
-            correlation_id=str(
-                msg.message_id
-                or (update_id if msg.channel == "telegram" else "")
-                or uuid.uuid4().hex
-            ),
+            correlation_id=correlation_id,
             owner_id=owner_id,
         )
         for handler in self._handlers:
@@ -2022,6 +2026,7 @@ class ChannelBridge:
             prior_messages.append(
                 Message(role=role, content=str(item.get("content", "")))
             )
+        prior_messages = prior_messages[-6:]
         self._session_store.append_message(
             sender_id,
             channel_type,
@@ -2139,6 +2144,51 @@ class ChannelBridge:
                 owner_id=owner_id,
             )
             return response_text
+
+        try:
+            get_orchestrator = getattr(self._system, "_get_orchestrator", None)
+            if callable(get_orchestrator):
+                ha_read = get_orchestrator()._try_home_assistant_read(
+                    content,
+                    prior_messages=prior_messages,
+                )
+                if isinstance(ha_read, dict) and ha_read:
+                    response_text = _normalize_channel_response(
+                        ha_read.get("content", "")
+                    )
+                    if len(response_text) > max_length:
+                        self._session_store.set_pending_response(
+                            sender_id,
+                            channel_type,
+                            response_text,
+                            requester_id=requester_id,
+                            owner_id=owner_id,
+                        )
+                        response_text = (
+                            response_text[:max_length].rsplit("\n", 1)[0]
+                            + "\n... "
+                            + "Send /more for the rest."
+                        )
+                    else:
+                        self._session_store.clear_pending_response(
+                            sender_id,
+                            channel_type,
+                            requester_id=requester_id,
+                            owner_id=owner_id,
+                        )
+                    self._session_store.append_message(
+                        sender_id,
+                        channel_type,
+                        "assistant",
+                        response_text,
+                        correlation_id=correlation_id,
+                        action_outcome="verified",
+                        requester_id=requester_id,
+                        owner_id=owner_id,
+                    )
+                    return response_text
+        except Exception:
+            logger.exception("Channel HA live-read routing failed")
 
         # Try DeepResearchAgent first
         if self._deep_research_agent is not None:

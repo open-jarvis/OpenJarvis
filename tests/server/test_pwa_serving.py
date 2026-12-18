@@ -106,6 +106,22 @@ class TestPWAServing:
         assert resp.status_code == 404
         assert "SPA" not in resp.text
 
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/ready-room",
+            "/healthcare",
+            "/apiary",
+        ],
+    )
+    def test_shared_prefix_spa_paths_remain_available(
+        self,
+        client_with_static,
+        path,
+    ):
+        resp = client_with_static.get(path)
+        assert resp.status_code == 200
+
     def test_sw_js_served_as_file(self, client_with_static):
         """Service worker file should be served directly, not as index.html."""
         resp = client_with_static.get("/sw.js")

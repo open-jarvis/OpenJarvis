@@ -730,6 +730,9 @@ def build_tool_descriptions(
     for t in tools:
         s = t.spec
         desc = get_tool_description_override(s.name) or s.description
+        desc = str(desc or "").strip()
+        if len(desc) > 500:
+            desc = desc[:497].rstrip() + "..."
         lines = [f"### {s.name}", desc]
 
         if include_category and s.category:
@@ -749,9 +752,13 @@ def build_tool_descriptions(
             for pname, pinfo in props.items():
                 ptype = pinfo.get("type", "any")
                 req_mark = ", required" if pname in required else ""
-                desc = pinfo.get("description", "")
-                if desc:
-                    lines.append(f"  - {pname} ({ptype}{req_mark}): {desc}")
+                param_desc = str(pinfo.get("description", "") or "").strip()
+                if len(param_desc) > 200:
+                    param_desc = param_desc[:197].rstrip() + "..."
+                if param_desc:
+                    lines.append(
+                        f"  - {pname} ({ptype}{req_mark}): {param_desc}"
+                    )
                 else:
                     lines.append(f"  - {pname} ({ptype}{req_mark})")
 

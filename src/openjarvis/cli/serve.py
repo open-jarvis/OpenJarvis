@@ -93,6 +93,7 @@ def _build_serve_tools(
     channel_backend: object = None,
     managed_mcp_tools: list | None = None,
     approval_executor: object = None,
+    channel_context: bool = False,
 ) -> list:
     """Instantiate configured tools for ``jarvis serve`` and wire dependencies."""
     import openjarvis.tools  # noqa: F401  # trigger registration
@@ -134,6 +135,29 @@ def _build_serve_tools(
                 ]
             except Exception:
                 mcp_tools = [tool for tool in mcp_tools if tool.spec.name in allowed]
+    if channel_context:
+        # Channel replies run on a small CPU model, so only the curated
+        # ``agent.tools`` set is offered; ``tools.enabled = "*"`` would add
+        # dozens of schemas and push replies past the model timeout.
+        curated = getattr(config.agent, "tools", "")
+        if isinstance(curated, str):
+            curated = [name.strip() for name in curated.split(",")]
+        curated_names = {name for name in (curated or []) if name}
+        if curated_names and "*" not in curated_names:
+            tools = [tool for tool in tools if tool.spec.name in curated_names]
+        channel_mcp_names = {
+            "ha_search",
+            "ha_call_read_tool",
+            "ha_call_write_tool",
+            "ha_call_delete_tool",
+            "ha_get_overview",
+        }
+        mcp_tools = [
+            tool
+            for tool in mcp_tools
+            if tool.spec.name in channel_mcp_names
+            or tool.spec.name.startswith("israel_transport_")
+        ]
     if mcp_tools:
         existing = {t.spec.name for t in tools}
         for t in mcp_tools:
@@ -589,6 +613,7 @@ def serve(
                             channel_backend=channel_bridge,
                             managed_mcp_tools=managed_mcp_tools,
                             approval_executor=_approval_executor,
+                            channel_context=True,
                         )
             except Exception as exc:
                 logger.warning("Channel tools failed to load: %s", exc)

@@ -38,14 +38,17 @@ THOUGHT: <analyze the result>
 FINAL_ANSWER: <your final answer>
 
 === CRITICAL RULES ===
-1. You MUST use at least one tool for EVERY task - never answer directly
+1. Use tools only when the task requires live/external information or a tool
+   capability. Answer general conversation directly.
 2. Match the tool to the task type (see guide above)
 3. For LLM tools, write clear prompts that will get good responses
 4. Prefer specialized tools when available \
 (calculator for math, code_interpreter for code)
 5. For simple factual questions, use fast/cheap tools when available
+6. For current Home Assistant entity/device/room state, use live read tools
+   such as ha_search and ha_call_read_tool. Never infer live state from memory.
 
-NOW SOLVE THE TASK. You MUST use at least one tool - choose the best one for the task.
+NOW SOLVE THE TASK. Use a tool when needed; otherwise answer directly.
 """
 
 # ---------------------------------------------------------------------------
@@ -253,6 +256,24 @@ def build_system_prompt(
             guide.append(f"{label}:")
             for n in names:
                 guide.append(f"- {n}")
+            guide.append("")
+
+        ha_names = {
+            name
+            for name in (
+                "ha_search",
+                "ha_call_read_tool",
+                "ha_call_write_tool",
+                "ha_call_delete_tool",
+            )
+            if name in {t.spec.name for t in tools}
+        }
+        if ha_names:
+            guide.append("HOME ASSISTANT:")
+            guide.append(
+                "- Current devices/entities/rooms/states -> ha_search and "
+                "ha_call_read_tool; never infer live state from memory"
+            )
             guide.append("")
 
         return SYSTEM_PROMPT_TEMPLATE.format(

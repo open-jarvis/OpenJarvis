@@ -291,6 +291,57 @@ class TestOrchestratorAgent:
         ]
         engine.generate.assert_not_called()
 
+    def test_general_ha_live_state_read_bypasses_engine(self):
+        engine = _make_engine_no_tools("This stale model answer must not be used")
+
+        class _HASearchProxy(BaseTool):
+            tool_id = "ha_search"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="ha_search",
+                    description="Read live HA entity states",
+                    parameters={"type": "object", "properties": {}},
+                )
+
+            def execute(self, **params) -> ToolResult:
+                domain = str(params.get("domain_filter") or "")
+                entities = (
+                    [
+                        {
+                            "entity_id": "climate.midea_3",
+                            "friendly_name": "סלון",
+                            "domain": "climate",
+                            "state": "heat",
+                        }
+                    ]
+                    if domain == "climate"
+                    else []
+                )
+                return ToolResult(
+                    tool_name="ha_search",
+                    success=True,
+                    content=json.dumps(
+                        {"success": True, "entities": entities},
+                        ensure_ascii=False,
+                    ),
+                )
+
+        result = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[_HASearchProxy()],
+        ).run(
+            "מה דולק?",
+            context=AgentContext(),
+        )
+
+        assert "סלון" in result.content
+        assert "חימום" in result.content
+        assert result.metadata["home_assistant_read"] is True
+        engine.generate.assert_not_called()
+
     def test_explicit_ha_read_requires_exact_returned_entity_id(self):
         engine = _make_engine_no_tools("stale")
 

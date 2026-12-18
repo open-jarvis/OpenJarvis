@@ -256,6 +256,19 @@ class BaseAgent(ABC):
         system_parts = []
         if effective_system_prompt and not identity_already_applied:
             system_parts.append(effective_system_prompt)
+        ha_tools = [
+            getattr(getattr(tool, "spec", None), "name", "")
+            for tool in getattr(self, "_tools", []) or []
+        ]
+        if {"ha_search", "ha_call_read_tool"} & set(ha_tools):
+            system_parts.append(
+                "## Live Home Assistant State\n\n"
+                "For questions about current devices, rooms, entities, lights, "
+                "climate, sensors, or active/on states, use live Home Assistant "
+                "read tools. Use ha_search for discovery and ha_call_read_tool "
+                "with ha_get_state for one entity. Report unavailable or unknown "
+                "states honestly. Do not answer current state from memory."
+            )
         system_parts.extend(
             message.text
             for message in context_messages

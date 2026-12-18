@@ -185,6 +185,64 @@ class TestAPIServerRoundtrip:
         assert msg == "API response!"
         assert data["object"] == "chat.completion"
 
+    def test_loopback_roundtrip_with_api_key(self):
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        from openjarvis.server.app import create_app
+
+        engine = _make_engine("API response!")
+        app = create_app(
+            engine,
+            "test-model",
+            api_key="fixture-key",
+        )
+        client = TestClient(
+            app,
+            client=("127.0.0.1", 50000),
+            base_url="http://127.0.0.1:8000",
+        )
+
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer fixture-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["choices"][0]["message"]["content"] == "API response!"
+
+    def test_remote_shared_key_chat_is_rejected(self):
+        pytest.importorskip("fastapi")
+        from fastapi.testclient import TestClient
+
+        from openjarvis.server.app import create_app
+
+        engine = _make_engine("API response!")
+        app = create_app(
+            engine,
+            "test-model",
+            api_key="fixture-key",
+        )
+        client = TestClient(app)
+
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": "Bearer fixture-key"},
+            json={
+                "model": "test-model",
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                ],
+            },
+        )
+        assert resp.status_code == 403
+        assert "shared" in resp.json()["detail"].lower()
+
     def test_models_endpoint(self):
         pytest.importorskip("fastapi")
         from fastapi.testclient import TestClient

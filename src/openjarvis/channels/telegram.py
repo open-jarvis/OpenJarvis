@@ -573,6 +573,13 @@ class TelegramChannel(BaseChannel):
             return
         worker = threading.current_thread()
         self._active_handler_threads.add(worker)
+        done = threading.Event()
+        if cm.conversation_id and self._token:
+            threading.Thread(
+                target=self._signal_processing,
+                args=(str(cm.conversation_id), str(cm.message_id or ""), done),
+                daemon=True,
+            ).start()
         try:
             for handler in self._handlers:
                 try:
@@ -590,7 +597,48 @@ class TelegramChannel(BaseChannel):
                     },
                 )
         finally:
+            done.set()
             self._active_handler_threads.discard(worker)
+
+    def _signal_processing(
+        self,
+        chat_id: str,
+        message_id: str,
+        done: threading.Event,
+    ) -> None:
+        """Show Telegram's typing indicator, plus one notice for slow replies."""
+        import httpx
+
+        base = f"https://api.telegram.org/bot{self._token}"
+
+        def post(method: str, payload: Dict[str, Any]) -> None:
+            try:
+                httpx.post(f"{base}/{method}", json=payload, timeout=5.0)
+            except Exception:
+                logger.debug("Telegram progress signal failed", exc_info=True)
+
+        # Fast replies finish before the first signal, so nothing extra is sent.
+        if done.wait(1.0):
+            return
+        started = time.monotonic()
+        notified = False
+        while not done.is_set() and not self._stop_event.is_set():
+            post("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+            if not notified and time.monotonic() - started >= 8.0:
+                payload: Dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "text": "⏳ מעבד את הבקשה, עוד רגע...",
+                }
+                if message_id:
+                    payload["reply_to_message_id"] = message_id
+                post("sendMessage", payload)
+                notified = True
+            if done.wait(4.0):
+                return
+            # Typing expires after ~5s, so it is refreshed every 4s; stop after
+            # 2 minutes to stay bounded.
+            if time.monotonic() - started > 120.0:
+                return
 
     async def _handle_channel_message(
         self,
@@ -818,14 +866,17 @@ class TelegramChannel(BaseChannel):
                     return
                 chat_type = str(getattr(getattr(msg, "chat", None), "type", "") or "")
                 update_id = str(getattr(update, "update_id", "") or "").strip()
+                message_id = str(getattr(msg, "message_id", "") or "").strip()
+                sender_id = str(getattr(msg.from_user, "id", "") or "").strip()
+                chat_id = str(getattr(msg.chat, "id", "") or "").strip()
                 if not self._claim_update_id(update_id):
                     return
                 cm = ChannelMessage(
                     channel="telegram",
-                    sender=str(msg.from_user.id) if msg.from_user else "",
+                    sender=sender_id,
                     content=msg.text or "",
-                    message_id=str(msg.message_id),
-                    conversation_id=str(msg.chat.id),
+                    message_id=message_id,
+                    conversation_id=chat_id,
                     metadata={
                         "chat_type": chat_type,
                         "update_id": update_id,

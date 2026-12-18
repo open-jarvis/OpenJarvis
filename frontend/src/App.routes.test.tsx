@@ -85,6 +85,9 @@ vi.mock('./pages/DataSourcesPage', () => ({
 vi.mock('./pages/LogsPage', () => ({
   LogsPage: () => <div>logs-page</div>,
 }));
+vi.mock('./pages/TelegramPage', () => ({
+  TelegramPage: () => <div>telegram-page</div>,
+}));
 
 import App from './App';
 
@@ -103,5 +106,9 @@ describe('app chat routes', () => {
 
   it('serves chat at /chat as a direct-route alias', () => {
     expect(renderAt('/chat')).toContain('chat-page');
+  });
+
+  it('serves Telegram activity at /telegram', () => {
+    expect(renderAt('/telegram')).toContain('telegram-page');
   });
 });

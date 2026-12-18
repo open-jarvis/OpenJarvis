@@ -93,6 +93,56 @@ class TestListChannels:
         assert "not configured" in data.get("message", "").lower()
 
 
+class TestTelegramActivity:
+    def test_lists_telegram_history_for_trusted_local_request(
+        self,
+        client_with_bridge,
+        mock_bridge,
+        tmp_path,
+    ):
+        from openjarvis.server.session_store import SessionStore
+
+        store = SessionStore(db_path=str(tmp_path / "telegram-sessions.db"))
+        try:
+            store.get_or_create(
+                "telegram:user:111",
+                "telegram",
+                requester_id="telegram:user:111",
+                owner_id="telegram:user:111",
+            )
+            store.append_message(
+                "telegram:user:111",
+                "telegram",
+                "user",
+                "incoming",
+                requester_id="telegram:user:111",
+                owner_id="telegram:user:111",
+            )
+            store.append_message(
+                "telegram:user:111",
+                "telegram",
+                "assistant",
+                "outgoing",
+                requester_id="telegram:user:111",
+                owner_id="telegram:user:111",
+            )
+            mock_bridge.session_store = store
+            mock_bridge._session_store = store
+
+            resp = client_with_bridge.get(
+                "/v1/channels/telegram/activity?limit=20"
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["channel"] == "telegram"
+            assert len(data["sessions"]) == 1
+            assert [
+                item["role"] for item in data["sessions"][0]["conversation_history"]
+            ] == ["user", "assistant"]
+        finally:
+            store.close()
+
+
 class TestChannelSend:
     def test_send_success(self, client_with_bridge, mock_bridge):
         resp = client_with_bridge.post(

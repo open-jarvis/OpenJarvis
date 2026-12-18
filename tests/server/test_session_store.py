@@ -192,6 +192,34 @@ class TestGetOrCreate:
         store.close()
 
 
+class TestListChannelSessions:
+    def test_lists_telegram_history_and_excludes_other_channels(self, store):
+        store.get_or_create("telegram-user", "telegram")
+        store.append_message(
+            "telegram-user",
+            "telegram",
+            "user",
+            "incoming",
+        )
+        store.append_message(
+            "telegram-user",
+            "telegram",
+            "assistant",
+            "outgoing",
+        )
+        store.get_or_create("slack-user", "slack")
+        store.append_message("slack-user", "slack", "user", "not telegram")
+
+        sessions = store.list_channel_sessions("telegram", limit=50)
+
+        assert len(sessions) == 1
+        assert sessions[0]["sender_id"] == "telegram-user"
+        assert [item["role"] for item in sessions[0]["conversation_history"]] == [
+            "user",
+            "assistant",
+        ]
+
+
 class TestAppendMessage:
     def test_appends_message(self, store):
         store.get_or_create("user1", "slack")

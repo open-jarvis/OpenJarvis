@@ -179,6 +179,76 @@ class TestAuthMiddleware:
         assert requester_id.startswith("rest:key:")
         assert "oj_sk_test123" not in requester_id
 
+    def test_loopback_valid_key_sets_direct_local_requester_identity(self):
+        client = TestClient(
+            _make_app("oj_sk_test123"),
+            client=("127.0.0.1", 50000),
+            base_url="http://127.0.0.1:8000",
+        )
+        resp = client.get(
+            "/v1/whoami",
+            headers={"Authorization": "Bearer oj_sk_test123"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["requester_id"] == "rest:local"
+
+    def test_loopback_peer_with_forwarded_header_remains_shared(self):
+        client = TestClient(
+            _make_app("oj_sk_test123"),
+            client=("127.0.0.1", 50000),
+            base_url="http://127.0.0.1:8000",
+        )
+        resp = client.get(
+            "/v1/whoami",
+            headers={
+                "Authorization": "Bearer oj_sk_test123",
+                "X-Forwarded-For": "203.0.113.10",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["requester_id"].startswith("rest:key:")
+
+    def test_configured_public_host_is_allowed(self):
+        app = _make_app("oj_sk_test123")
+        app.state.allowed_hosts = {"jarvis.example.com"}
+        client = TestClient(
+            app,
+            client=("127.0.0.1", 50000),
+            base_url="https://jarvis.example.com",
+        )
+        resp = client.get(
+            "/v1/whoami",
+            headers={"Authorization": "Bearer oj_sk_test123"},
+        )
+        assert resp.status_code == 200
+
+    @pytest.mark.parametrize(
+        "header_name",
+        [
+            "CF-Connecting-IP",
+            "True-Client-IP",
+            "X-Client-IP",
+            "X-Cluster-Client-IP",
+            "X-Original-Forwarded-For",
+            "Via",
+        ],
+    )
+    def test_additional_proxy_headers_remain_shared(self, header_name):
+        client = TestClient(
+            _make_app("oj_sk_test123"),
+            client=("127.0.0.1", 50000),
+            base_url="http://127.0.0.1:8000",
+        )
+        resp = client.get(
+            "/v1/whoami",
+            headers={
+                "Authorization": "Bearer oj_sk_test123",
+                header_name: "203.0.113.10",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["requester_id"].startswith("rest:key:")
+
     def test_no_key_sets_local_requester_identity(self):
         client = TestClient(_make_app(""))
         resp = client.get("/v1/whoami")

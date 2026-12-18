@@ -247,6 +247,35 @@ class TestChatRouting:
         assert prior_messages[0].content == "שלום"
         assert prior_messages[1].role.value == "assistant"
 
+    def test_caps_prior_messages_for_bounded_prompt_context(
+        self,
+        bridge,
+        store,
+        mock_system,
+    ):
+        store.get_or_create("user1", "fake")
+        for index in range(10):
+            role = "user" if index % 2 == 0 else "assistant"
+            store.append_message(
+                "user1",
+                "fake",
+                role,
+                f"message-{index}",
+            )
+
+        bridge.handle_incoming("user1", "מה דולק?", "fake")
+
+        prior_messages = mock_system.ask.call_args.kwargs["prior_messages"]
+        assert len(prior_messages) == 6
+        assert [message.content for message in prior_messages] == [
+            "message-4",
+            "message-5",
+            "message-6",
+            "message-7",
+            "message-8",
+            "message-9",
+        ]
+
     def test_stores_conversation_history(self, bridge, store, mock_system):
         bridge.handle_incoming("user1", "hello", "fake")
         session = store.get_or_create("user1", "fake")

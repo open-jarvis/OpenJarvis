@@ -974,6 +974,46 @@ async def test_channel_message_dispatch_does_not_run_handler_on_event_loop():
     assert worker_threads[0] != threading.get_ident()
 
 
+def _processing_cm():
+    return SimpleNamespace(
+        channel="telegram",
+        sender="111",
+        content="hello",
+        message_id="7",
+        conversation_id="222",
+    )
+
+
+def test_fast_reply_sends_no_processing_signal():
+    ch = TelegramChannel(bot_token="tok")
+    ch.on_message(lambda _cm: None)
+
+    with patch("httpx.post") as post:
+        ch._dispatch_channel_message(_processing_cm())
+
+    post.assert_not_called()
+
+
+def test_slow_reply_shows_typing_indicator_then_stops():
+    ch = TelegramChannel(bot_token="tok")
+    release = threading.Event()
+    ch.on_message(lambda _cm: release.wait(timeout=5))
+    calls: list[str] = []
+
+    def fake_post(url, **_kwargs):
+        calls.append(url.rsplit("/", 1)[1])
+        release.set()
+        return MagicMock()
+
+    with patch("httpx.post", side_effect=fake_post):
+        ch._dispatch_channel_message(_processing_cm())
+        count = len(calls)
+        threading.Event().wait(0.3)
+
+    assert calls[0] == "sendChatAction"
+    assert len(calls) == count
+
+
 class TestAllowedChatIds:
     """Tests for the allowed_chat_ids enforcement in _poll_loop."""
 

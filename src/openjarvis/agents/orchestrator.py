@@ -714,114 +714,212 @@ class OrchestratorAgent(ToolUsingAgent):
         input_text: str,
         context: Optional[AgentContext] = None,
     ) -> Optional[AgentResult]:
-        """Handle explicit Home Assistant state reads outside the LLM loop."""
+        """Handle live Home Assistant state reads outside the LLM loop."""
         input_text = extract_current_turn(input_text)
-        if not re.search(
-            r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|"
-            r"what\s+is\s+the\s+state|status\s+of)",
-            input_text,
-            re.IGNORECASE,
-        ):
+        try:
+            from openjarvis.smart_home.policy import (
+                filter_homeassistant_appliances,
+                format_homeassistant_active_summary,
+                homeassistant_entity_in_room,
+                idle_homeassistant_media,
+                infer_homeassistant_read_domains,
+                infer_homeassistant_room,
+                is_active_homeassistant_state,
+                looks_like_homeassistant_follow_up,
+                looks_like_homeassistant_read,
+                parse_homeassistant_search_entities,
+            )
+        except Exception:
             return None
+        if not looks_like_homeassistant_read(input_text):
+            prior_messages = (
+                context.conversation.messages[-6:]
+                if context is not None
+                else None
+            )
+            if not looks_like_homeassistant_follow_up(input_text, prior_messages):
+                return None
 
         entity_match = re.search(
             r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
-            r"cover|fan|media_player|alarm_control_panel)\.[a-zA-Z0-9_-]+\b",
+            r"cover|fan|media_player|alarm_control_panel|lock)\.[a-zA-Z0-9_-]+\b",
             input_text,
         )
-        if entity_match is None:
-            return None
-        entity_id = entity_match.group(0)
-
-        read_proxy = None
-        for tool in self._tools:
-            spec = getattr(tool, "spec", None)
-            if getattr(spec, "name", "") == "ha_call_read_tool":
-                read_proxy = tool
-                break
-        if read_proxy is None:
-            return None
-
-        read_call = ToolCall(
-            id=f"ha_read_{entity_id}",
-            name="ha_call_read_tool",
-            arguments=json.dumps(
-                {
-                    "name": "ha_get_state",
-                    "arguments": {"entity_id": entity_id},
-                },
-                ensure_ascii=False,
-            ),
-            requester_id=(
-                context.metadata.get("requester_id", "") if context is not None else ""
-            ),
-            chat_id=(
-                context.metadata.get("chat_id", "") if context is not None else ""
-            ),
-            correlation_id=(
-                context.metadata.get("correlation_id", "")
-                if context is not None
-                else ""
-            ),
-            owner_id=(
-                context.metadata.get("owner_id", "") if context is not None else ""
-            ),
-        )
-        result = self._executor.execute(read_call)
-        if not result.success:
-            return AgentResult(
-                content=f"לא הצלחתי לקרוא את המצב של {entity_id}.",
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_read": True},
+        if entity_match is not None:
+            entity_id = entity_match.group(0)
+            read_proxy = None
+            for tool in self._tools:
+                spec = getattr(tool, "spec", None)
+                if getattr(spec, "name", "") == "ha_call_read_tool":
+                    read_proxy = tool
+                    break
+            if read_proxy is None:
+                return None
+            read_call = ToolCall(
+                id=f"ha_read_{entity_id}",
+                name="ha_call_read_tool",
+                arguments=json.dumps(
+                    {
+                        "name": "ha_get_state",
+                        "arguments": {"entity_id": entity_id},
+                    },
+                    ensure_ascii=False,
+                ),
+                requester_id=(
+                    context.metadata.get("requester_id", "")
+                    if context is not None
+                    else ""
+                ),
+                chat_id=(
+                    context.metadata.get("chat_id", "")
+                    if context is not None
+                    else ""
+                ),
+                correlation_id=(
+                    context.metadata.get("correlation_id", "")
+                    if context is not None
+                    else ""
+                ),
+                owner_id=(
+                    context.metadata.get("owner_id", "")
+                    if context is not None
+                    else ""
+                ),
             )
-
-        payload: Any = result.content
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except (json.JSONDecodeError, TypeError):
-                payload = {}
-        data = payload.get("data", payload) if isinstance(payload, dict) else {}
-        if not isinstance(data, dict):
-            data = {}
-        returned_entity_id = str(
-            data.get("entity_id")
-            or data.get("verified_entity_id")
-            or (payload.get("entity_id") if isinstance(payload, dict) else "")
-            or (payload.get("verified_entity_id") if isinstance(payload, dict) else "")
-        ).strip()
-        if not returned_entity_id or returned_entity_id != entity_id:
-            return AgentResult(
-                content=f"לא התקבל מזהה ישות מאומת עבור {entity_id}.",
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_read": True},
-            )
-        state = (
-            str(
+            result = self._executor.execute(read_call)
+            if not result.success:
+                return AgentResult(
+                    content=f"לא הצלחתי לקרוא את המצב של {entity_id}.",
+                    tool_results=[result],
+                    turns=1,
+                    metadata={"home_assistant_read": True},
+                )
+            payload: Any = result.content
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except (json.JSONDecodeError, TypeError):
+                    payload = {}
+            data = payload.get("data", payload) if isinstance(payload, dict) else {}
+            if not isinstance(data, dict):
+                data = {}
+            returned_entity_id = str(
+                data.get("entity_id")
+                or data.get("verified_entity_id")
+                or (payload.get("entity_id") if isinstance(payload, dict) else "")
+                or (
+                    payload.get("verified_entity_id")
+                    if isinstance(payload, dict)
+                    else ""
+                )
+            ).strip()
+            if not returned_entity_id or returned_entity_id != entity_id:
+                return AgentResult(
+                    content=f"לא התקבל מזהה ישות מאומת עבור {entity_id}.",
+                    tool_results=[result],
+                    turns=1,
+                    metadata={"home_assistant_read": True},
+                )
+            state = str(
                 data.get("state")
                 or data.get("verified_state")
                 or (payload.get("state") if isinstance(payload, dict) else "")
                 or (payload.get("verified_state") if isinstance(payload, dict) else "")
                 or ""
+            ).strip().lower()
+            if not state:
+                return AgentResult(
+                    content=f"לא התקבל state עבור {entity_id}.",
+                    tool_results=[result],
+                    turns=1,
+                    metadata={"home_assistant_read": True},
+                )
+            friendly_name = str(
+                data.get("friendly_name") or data.get("entity_id") or entity_id
             )
-            .strip()
-            .lower()
-        )
-        if not state:
             return AgentResult(
-                content=f"לא התקבל state עבור {entity_id}.",
+                content=f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
                 tool_results=[result],
                 turns=1,
                 metadata={"home_assistant_read": True},
             )
-        friendly_name = str(
-            data.get("friendly_name") or data.get("entity_id") or entity_id
+
+        search_tool = None
+        for tool in self._tools:
+            spec = getattr(tool, "spec", None)
+            if getattr(spec, "name", "") == "ha_search":
+                search_tool = tool
+                break
+        if search_tool is None:
+            return None
+
+        entities: list[dict] = []
+        tool_results: list[ToolResult] = []
+        domains = infer_homeassistant_read_domains(input_text)
+        room = infer_homeassistant_room(input_text)
+        for domain in domains:
+            arguments = {
+                "query": room,
+                "domain_filter": domain,
+                "exact_match": False,
+                "limit": 100,
+                "result_fields": [
+                    "entity_id",
+                    "friendly_name",
+                    "domain",
+                    "state",
+                    "area",
+                ],
+            }
+            result = search_tool.execute(**arguments)
+            tool_results.append(result)
+            if not result.success:
+                continue
+            entities.extend(parse_homeassistant_search_entities(result.content))
+
+        entities = filter_homeassistant_appliances(entities)
+        if room:
+            entities = [
+                item for item in entities
+                if homeassistant_entity_in_room(item, room)
+            ]
+
+        if not entities:
+            if any(not result.success for result in tool_results):
+                content = "לא הצלחתי לאמת את מצב המכשירים כרגע."
+            else:
+                content = (
+                    "לא נמצאו מכשירים דולקים או פועלים כרגע."
+                    if re.search(r"[א-ת]", input_text)
+                    else "No active or on devices were found."
+                )
+            return AgentResult(
+                content=content,
+                tool_results=tool_results,
+                turns=1,
+                metadata={"home_assistant_read": True},
+            )
+
+        active_entities = [
+            item
+            for item in entities
+            if is_active_homeassistant_state(item.get("state"))
+        ]
+        unknown_entities = [
+            item
+            for item in entities
+            if str(item.get("state") or "").strip().lower()
+            in {"unknown", "unavailable"}
+        ]
+        content = format_homeassistant_active_summary(
+            active_entities,
+            unknown_entities,
+            hebrew=bool(re.search(r"[א-ת]", input_text)),
+            idle_media=idle_homeassistant_media(entities),
         )
         return AgentResult(
-            content=f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
-            tool_results=[result],
+            content=content,
+            tool_results=tool_results,
             turns=1,
             metadata={"home_assistant_read": True},
         )

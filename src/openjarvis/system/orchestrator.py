@@ -80,15 +80,35 @@ class QueryOrchestrator:
                 return tool
         return None
 
-    def _try_home_assistant_read(self, query: str) -> Optional[Dict[str, Any]]:
+    def _try_home_assistant_read(
+        self,
+        query: str,
+        prior_messages: Optional[List[Message]] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Resolve read-only HA state queries before model inference."""
         s = self._system
         current_query = extract_current_turn(query)
-        if not re.search(
-            r"(?:מה\s+(?:מצב|מצבה)|מצב\s+(?:של|ה)|state\s+of|what\s+is\s+the\s+state|status\s+of)",
-            current_query,
-            re.IGNORECASE,
-        ):
+        try:
+            from openjarvis.smart_home.policy import (
+                filter_homeassistant_appliances,
+                format_homeassistant_active_summary,
+                homeassistant_entity_in_room,
+                idle_homeassistant_media,
+                infer_homeassistant_read_domains,
+                infer_homeassistant_room,
+                is_active_homeassistant_state,
+                looks_like_homeassistant_follow_up,
+                looks_like_homeassistant_read,
+            )
+        except Exception:
+            return None
+        intent_detected = looks_like_homeassistant_read(current_query)
+        if not intent_detected:
+            intent_detected = looks_like_homeassistant_follow_up(
+                current_query,
+                prior_messages,
+            )
+        if not intent_detected:
             return None
 
         entity_match = re.search(
@@ -97,23 +117,6 @@ class QueryOrchestrator:
             current_query,
         )
         entity_id = entity_match.group(0) if entity_match else ""
-
-        read_proxy = self._find_mcp_tool("ha_call_read_tool")
-        if not read_proxy:
-            return {
-                "content": "לא הצלחתי לאמת את מצב המכשיר כרגע.",
-                "usage": {},
-                "model": "home-assistant-deterministic-read",
-                "engine": "home_assistant",
-                "tool_results": [
-                    {
-                        "tool_name": "ha_get_state",
-                        "success": False,
-                        "content": "HA read tool unavailable",
-                    }
-                ],
-                "turns": 1,
-            }
 
         if not entity_id:
             search_tool = self._find_mcp_tool("ha_search")
@@ -132,76 +135,131 @@ class QueryOrchestrator:
                     ],
                     "turns": 1,
                 }
+
             tool_executor = getattr(s, "tool_executor", None)
-            if tool_executor is not None:
-                search_call = ToolCall(
-                    id="ha_search_read",
-                    name="ha_search",
-                    arguments=json.dumps(
-                        {
-                            "query": current_query,
-                            "exact_match": False,
-                            "limit": 5,
-                            "result_fields": [
-                                "entity_id",
-                                "friendly_name",
-                                "domain",
-                                "state",
-                            ],
-                        },
-                        ensure_ascii=False,
-                    ),
-                )
-                search_result = tool_executor.execute(search_call)
-            else:
-                search_result = search_tool.execute(
-                    query=current_query,
-                    exact_match=False,
-                    limit=5,
-                    result_fields=[
+            entities: list[dict] = []
+            tool_results: list[dict] = []
+            domains = infer_homeassistant_read_domains(current_query)
+            room = infer_homeassistant_room(current_query)
+            for domain in domains:
+                arguments = {
+                    "query": room,
+                    "domain_filter": domain,
+                    "exact_match": False,
+                    "limit": 100,
+                    "result_fields": [
                         "entity_id",
                         "friendly_name",
                         "domain",
                         "state",
+                        "area",
                     ],
+                }
+                if tool_executor is not None:
+                    search_call = ToolCall(
+                        id=f"ha_search_read_{domain}",
+                        name="ha_search",
+                        arguments=json.dumps(arguments, ensure_ascii=False),
+                    )
+                    search_result = tool_executor.execute(search_call)
+                else:
+                    search_result = search_tool.execute(**arguments)
+
+                tool_results.append(
+                    {
+                        "tool_name": "ha_search",
+                        "success": search_result.success,
+                        "content": search_result.content,
+                    }
                 )
-            if not search_result.success:
+                if not search_result.success:
+                    continue
+                payload = self._parse_tool_payload(search_result.content)
+                domain_entities = (
+                    payload.get("entities", [])
+                    if isinstance(payload, dict)
+                    else []
+                )
+                if isinstance(domain_entities, list):
+                    entities.extend(
+                        item for item in domain_entities if isinstance(item, dict)
+                    )
+
+            entities = filter_homeassistant_appliances(entities)
+            if room:
+                entities = [
+                    item for item in entities
+                    if homeassistant_entity_in_room(item, room)
+                ]
+
+            if not entities:
+                if any(not item["success"] for item in tool_results):
+                    return {
+                        "content": "לא הצלחתי לאמת את מצב המכשירים כרגע.",
+                        "usage": {},
+                        "model": "home-assistant-deterministic-read",
+                        "engine": "home_assistant",
+                        "tool_results": tool_results,
+                        "turns": 1,
+                    }
+                is_hebrew = bool(re.search(r"[א-ת]", current_query))
+                content = (
+                    "לא נמצאו מכשירים דולקים או פועלים כרגע."
+                    if is_hebrew
+                    else "No active or on devices were found."
+                )
                 return {
-                    "content": "לא הצלחתי לאמת את מצב המכשירים כרגע.",
+                    "content": content,
                     "usage": {},
                     "model": "home-assistant-deterministic-read",
                     "engine": "home_assistant",
-                    "tool_results": [
-                        {
-                            "tool_name": "ha_search",
-                            "success": False,
-                            "content": search_result.content,
-                        }
-                    ],
+                    "tool_results": tool_results,
                     "turns": 1,
                 }
-            payload = self._parse_tool_payload(search_result.content)
-            entities = payload.get("entities", []) if isinstance(payload, dict) else []
-            if not isinstance(entities, list) or len(entities) != 1:
-                return {
-                    "content": (
-                        "לא הצלחתי לזהות ישות יחידה במדויק. אפשר לציין את שם המכשיר."
-                    ),
-                    "usage": {},
-                    "model": "home-assistant-deterministic-read",
-                    "engine": "home_assistant",
-                    "tool_results": [
-                        {
-                            "tool_name": "ha_search",
-                            "success": True,
-                            "content": search_result.content,
-                        }
-                    ],
-                    "turns": 1,
-                }
-            entity_id = str(entities[0].get("entity_id", "") or "")
-            if not entity_id:
-                return None
+
+            active_entities = [
+                item
+                for item in entities
+                if is_active_homeassistant_state(item.get("state"))
+            ]
+            unknown_entities = [
+                item
+                for item in entities
+                if str(item.get("state") or "").strip().lower()
+                in {"unknown", "unavailable"}
+            ]
+            content = format_homeassistant_active_summary(
+                active_entities,
+                unknown_entities,
+                hebrew=bool(re.search(r"[א-ת]", current_query)),
+                idle_media=idle_homeassistant_media(entities),
+            )
+
+            return {
+                "content": content,
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": tool_results,
+                "turns": 1,
+            }
+
+        read_proxy = self._find_mcp_tool("ha_call_read_tool")
+        if not read_proxy:
+            return {
+                "content": "לא הצלחתי לאמת את מצב המכשיר כרגע.",
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": False,
+                        "content": "HA read tool unavailable",
+                    }
+                ],
+                "turns": 1,
+            }
 
         tool_executor = getattr(s, "tool_executor", None)
         if tool_executor is not None:
@@ -414,7 +472,10 @@ class QueryOrchestrator:
             if max_tokens is None:
                 max_tokens = s.config.intelligence.max_tokens
 
-            ha_read = self._try_home_assistant_read(query)
+            ha_read = self._try_home_assistant_read(
+                query,
+                prior_messages=prior_messages,
+            )
             if ha_read is not None:
                 return ha_read
 

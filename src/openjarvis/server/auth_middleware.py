@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import logging
 import os
 import secrets
@@ -63,7 +64,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
                     {"detail": "Invalid API key"},
                     status_code=401,
                 )
-            request.state.requester_id = self._requester_id_for_key(token)
+            if self._is_direct_loopback_request(request):
+                request.state.requester_id = "rest:local"
+            else:
+                request.state.requester_id = self._requester_id_for_key(token)
             request.state.chat_id = f"rest:{request.state.requester_id}"
             request.state.correlation_id = secrets.token_hex(16)
         elif not self._api_key and self._requires_auth(request.url.path):
@@ -83,6 +87,50 @@ class AuthMiddleware(BaseHTTPMiddleware):
         """
         fingerprint = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
         return f"rest:key:{fingerprint}"
+
+    @staticmethod
+    def _is_direct_loopback_request(request: Request) -> bool:
+        """Whether an authenticated HTTP request is direct, same-host loopback."""
+        client = getattr(request, "client", None)
+        client_host = str(getattr(client, "host", "") or "").strip().lower()
+        if not client_host:
+            return False
+        try:
+            is_loopback = ipaddress.ip_address(client_host).is_loopback
+        except ValueError:
+            is_loopback = client_host == "localhost"
+        if not is_loopback:
+            return False
+
+        for header_name in (
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-real-ip",
+            "cf-connecting-ip",
+            "true-client-ip",
+            "x-client-ip",
+            "x-cluster-client-ip",
+            "x-original-forwarded-for",
+            "via",
+        ):
+            if str(request.headers.get(header_name, "") or "").strip():
+                return False
+
+        host_header = str(request.headers.get("host", "") or "").strip()
+        if host_header:
+            try:
+                from urllib.parse import urlsplit
+
+                host_name = str(
+                    urlsplit(f"//{host_header}").hostname or ""
+                ).strip().lower()
+            except Exception:
+                host_name = host_header.split(":", 1)[0].strip().lower()
+            if host_name not in {"localhost", "127.0.0.1", "::1"}:
+                return False
+        return True
 
     @staticmethod
     def _is_cors_preflight(request: Request) -> bool:

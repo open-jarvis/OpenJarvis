@@ -1217,5 +1217,38 @@ class SessionStore:
         return targets
 
     @_db_locked
+    def list_channel_sessions(
+        self,
+        channel_type: str,
+        *,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        """List recent conversation history for one channel."""
+        channel_type = str(channel_type or "").strip()
+        if not channel_type:
+            return []
+        limit = max(1, min(int(limit), 200))
+        rows = self._db.execute(
+            "SELECT sender_id, channel_type, conversation_history, "
+            "preferred_notification_channel, notification_recipient, "
+            "requester_id, owner_id, pending_response, created_at, updated_at "
+            "FROM channel_sessions "
+            "WHERE channel_type = ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (channel_type, limit),
+        ).fetchall()
+        sessions: List[Dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["conversation_history"] = json.loads(
+                    item.get("conversation_history") or "[]"
+                )
+            except (json.JSONDecodeError, TypeError):
+                item["conversation_history"] = []
+            sessions.append(item)
+        return sessions
+
+    @_db_locked
     def close(self) -> None:
         self._db.close()

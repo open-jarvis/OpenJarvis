@@ -44,6 +44,355 @@ def is_homeassistant_tool(tool: Any) -> bool:
     return bool(metadata.get("homeassistant"))
 
 
+_HA_READ_MARKERS = (
+    "מה",
+    "איזה",
+    "מצב",
+    "סטטוס",
+    "דולק",
+    "דולקים",
+    "פועל",
+    "פועלים",
+    "עובד",
+    "עובדים",
+    "פעיל",
+    "פעילים",
+    "נשאר",
+    "מזגן",
+    "אור",
+    "תאורה",
+    "מכשיר",
+    "מכשירים",
+    "חיישן",
+    "תרמוסטט",
+    "סלון",
+    "מטבח",
+    "חדר",
+    "מוסך",
+    "מזנון",
+    "what",
+    "which",
+    "state",
+    "status",
+    "on",
+    "off",
+    "active",
+    "running",
+    "working",
+    "light",
+    "climate",
+    "switch",
+    "sensor",
+    "device",
+    "devices",
+    "living room",
+    "bedroom",
+    "kitchen",
+    "garage",
+)
+
+_HA_ACTION_MARKERS = (
+    "הדלק",
+    "תדליק",
+    "כבה",
+    "תכבה",
+    "הפעל",
+    "תפעיל",
+    "עצור",
+    "שנה",
+    "קבע",
+    "turn on",
+    "turn off",
+    "switch on",
+    "switch off",
+    "set ",
+    "change ",
+    "unlock",
+    "lock ",
+)
+
+_HA_ACTIVE_STATES = frozenset(
+    {
+        "on",
+        "heat",
+        "cool",
+        "heat_cool",
+        "auto",
+        "dry",
+        "fan_only",
+        "open",
+        "opening",
+        "playing",
+        "paused",
+        "locked",
+        "unlocked",
+        "armed_home",
+        "armed_away",
+        "armed_night",
+        "armed_vacation",
+        "arming",
+        "disarming",
+        "pending",
+        "triggered",
+    }
+)
+
+
+def looks_like_homeassistant_read(query: str) -> bool:
+    """Return whether a query is seeking live Home Assistant state."""
+    text = str(query or "").strip().lower()
+    if not text:
+        return False
+    if any(marker in text for marker in _HA_ACTION_MARKERS):
+        return False
+    if re.search(
+        r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
+        r"cover|fan|media_player|alarm_control_panel|lock)\.[a-z0-9_-]+\b",
+        text,
+    ):
+        return True
+
+    general_active_request = re.search(
+        r"(?:מה\s+(?:דולק|דואלק|דלוק|פועל|עובד|נשאר)"
+        r"|מה.*(?:דולק|דולקים|פועל|פועלים|עובד|עובדים|פעיל|פעילים)"
+        r".*(?:כרגע|בבית|נשאר)"
+        r"|איזה\s+(?:מכשירים|אורות|מזגנים|חיישנים)\s+"
+        r"(?:פועלים|דולקים|עובדים)"
+        r"|תבדוק\s+(?:אם\s+)?נשאר\s+משהו\s+(?:פועל|דלוק|עובד)"
+        r"|יש\s+(?:משהו|עוד\s+משהו).*(?:פועל|עובד|דלוק)"
+        r"|מה\s+קורה\s+עם\s+(?:ה)?(?:מזגן|אור|תאורה|מכשיר|חיישן)"
+        r"|האם\s+(?:ה)?(?:מזגן|אור|תאורה|מכשיר|חיישן)"
+        r"\s+(?:עדיין\s+)?(?:פועל|עובד|דלוק|דולק)"
+        r"|which\s+(?:devices|equipment|entities|lights)"
+        r"\s+(?:are\s+)?(?:currently\s+)?(?:on|active|running)"
+        r"|what\s+(?:devices|equipment|entities|lights)"
+        r"\s+(?:are\s+)?(?:currently\s+)?(?:on|active|running)"
+        r"|what\s+is\s+happening\s+in\s+(?:the\s+)?"
+        r"(?:living\s+room|bedroom|kitchen|garage)"
+        r"|are\s+there\s+any\s+(?:active|on|running)\s+devices"
+        r"|did\s+i\s+leave\s+(?:anything|something)\s+on"
+        r"|is\s+(?:the\s+)?(?:air\s*conditioner|ac|climate)"
+        r"\s+(?:still\s+)?(?:on|running|working|active)"
+        r"|המזגן\s+(?:עדיין\s+)?(?:פועל|עובד|דלוק|דולק))",
+        text,
+    )
+    if general_active_request:
+        return True
+
+    entity_state_request = re.search(
+        r"(?:מה\s+(?:מצב|מצבה)\s+(?:של|ה)"
+        r"|מצב\s+(?:של|ה)"
+        r"|what\s+is\s+(?:the\s+)?(?:state|status)\s+(?:of|for)"
+        r"|is\s+(?:the\s+)?[a-zא-ת0-9_-]+(?:\s+\w+)?"
+        r"\s+(?:on|off|running|working|active))",
+        text,
+    )
+    if entity_state_request:
+        return True
+
+    return False
+
+
+def looks_like_homeassistant_follow_up(
+    query: str,
+    prior_messages: Any,
+) -> bool:
+    """Detect a short explicit HA follow-up only when prior context is HA-related."""
+    text = str(query or "").strip().lower()
+    if not text:
+        return False
+    follow_up = re.search(
+        r"^(?:ומה\b|מה\s+לגבי\b|ואיך\b|איך\s+ב|"
+        r"what\s+about\b|how\s+about\b|and\s+what\s+about\b|"
+        r"and\s+in\b|what\s+is\s+happening\s+with\b)",
+        text,
+    )
+    if follow_up is None:
+        return False
+
+    prior_text = ""
+    prior_content: list[str] = []
+    if isinstance(prior_messages, (list, tuple)):
+        for message in prior_messages[-6:]:
+            if isinstance(message, dict):
+                prior_content.append(
+                    str(message.get("content", "") or "").lower()
+                )
+            else:
+                prior_content.append(
+                    str(
+                        getattr(message, "content", "")
+                        or getattr(message, "text", "")
+                        or ""
+                    ).lower()
+                )
+        prior_text = " ".join(prior_content)
+    if not prior_text:
+        return False
+    prior_is_ha = any(
+        marker in prior_text
+        for marker in (
+            "מזגן",
+            "אור",
+            "תאורה",
+            "מכשיר",
+            "מכשירים",
+            "חיישן",
+            "סלון",
+            "מטבח",
+            "חדר",
+            "מוסך",
+            "climate",
+            "light",
+            "switch",
+            "sensor",
+            "device",
+            "entity",
+            "home assistant",
+        )
+    )
+    if not prior_is_ha:
+        return False
+
+    subject_markers = (
+        "סלון",
+        "living room",
+        "מטבח",
+        "kitchen",
+        "חדר שינה",
+        "bedroom",
+        "מוסך",
+        "garage",
+        "מזנון",
+        "מזגן",
+        "air conditioner",
+        "climate",
+        "אור",
+        "light",
+        "תאורה",
+        "נורה",
+        "מכשיר",
+        "device",
+        "חיישן",
+        "sensor",
+        "טלוויזיה",
+        "tv",
+        "מפסק",
+        "switch",
+    )
+    has_explicit_subject = any(marker in text for marker in subject_markers)
+    if has_explicit_subject:
+        return True
+
+    deictic_markers = (
+        "שם",
+        "אותו",
+        "אותה",
+        "זה",
+        "זאת",
+        "it",
+        "that",
+        "there",
+    )
+    if not any(marker in text for marker in deictic_markers):
+        return False
+
+    subject_count = sum(
+        1
+        for marker in (
+            "מזגן",
+            "air conditioner",
+            "climate",
+            "אור",
+            "light",
+            "תאורה",
+            "מכשיר",
+            "device",
+            "חיישן",
+            "sensor",
+            "טלוויזיה",
+            "tv",
+        )
+        if marker in prior_text
+    )
+    return subject_count == 1
+
+
+def infer_homeassistant_room(query: str) -> str:
+    """Infer a single explicit room name from a natural-language follow-up."""
+    text = str(query or "").strip().lower()
+    room_markers = (
+        ("סלון", ("סלון", "living room")),
+        ("מטבח", ("מטבח", "kitchen")),
+        ("חדר שינה", ("חדר שינה", "bedroom")),
+        ("מוסך", ("מוסך", "garage")),
+        ("מזנון", ("מזנון",)),
+    )
+    for room_name, markers in room_markers:
+        if any(marker in text for marker in markers):
+            return room_name
+    return ""
+
+
+def infer_homeassistant_read_domains(query: str) -> tuple[str, ...]:
+    """Infer relevant HA entity domains without assuming an entity inventory."""
+    text = str(query or "").strip().lower()
+    domains: list[str] = []
+
+    if any(marker in text for marker in ("light", "אור", "תאורה", "נורה")):
+        domains.append("light")
+    if any(marker in text for marker in ("climate", "מזגן", "thermostat", "טמפ")):
+        domains.append("climate")
+    if any(marker in text for marker in ("switch", "מפסק")):
+        domains.append("switch")
+    if any(marker in text for marker in ("cover", "תריס", "וילון")):
+        domains.append("cover")
+    if any(marker in text for marker in ("fan", "מאורר")):
+        domains.append("fan")
+    if any(
+        marker in text
+        for marker in (
+            "media player",
+            "tv",
+            "television",
+            "טלוויזיה",
+            "רסיבר",
+        )
+    ):
+        domains.append("media_player")
+    if any(marker in text for marker in ("sensor", "חיישן")):
+        domains.extend(("sensor", "binary_sensor"))
+    if any(marker in text for marker in ("camera", "מצלמה")):
+        domains.append("camera")
+    if any(marker in text for marker in ("automation", "אוטומציה")):
+        domains.append("automation")
+
+    if not domains:
+        domains = ["light", "switch", "climate", "cover", "fan", "media_player"]
+    return tuple(dict.fromkeys(domains))
+
+
+def parse_homeassistant_search_entities(content: Any) -> list[dict]:
+    """Parse the live HA search result into entity dictionaries."""
+    if isinstance(content, str):
+        try:
+            content = json.loads(content)
+        except (json.JSONDecodeError, TypeError):
+            return []
+    if not isinstance(content, dict):
+        return []
+    data = content.get("entities")
+    if not isinstance(data, list):
+        return []
+    return [item for item in data if isinstance(item, dict)]
+
+
+def is_active_homeassistant_state(state: Any) -> bool:
+    """Whether an HA state represents an active/on/open/running condition."""
+    normalized = str(state or "").strip().lower()
+    return normalized in _HA_ACTIVE_STATES
+
+
 _READ_PATTERNS = (
     "get",
     "list",
@@ -922,3 +1271,158 @@ def execute_homeassistant_action(
                 return False, str(exc)
 
     return False, f"Home Assistant tool '{tool_name}' is unavailable"
+
+
+_HA_DOMAIN_LABELS = (
+    ("light", "💡 תאורה", "Lights"),
+    ("climate", "❄️ מיזוג וחימום", "Climate"),
+    ("media_player", "📺 מדיה", "Media"),
+    ("fan", "🌀 מאווררים", "Fans"),
+    ("cover", "🪟 תריסים ופתחים", "Covers"),
+    ("switch", "🔌 מתגים ושקעים", "Switches"),
+)
+
+_HA_STATE_LABELS_HE = {
+    "on": "דולק",
+    "heat": "חימום",
+    "cool": "קירור",
+    "heat_cool": "חימום/קירור",
+    "auto": "אוטומטי",
+    "dry": "ייבוש",
+    "fan_only": "מאוורר",
+    "open": "פתוח",
+    "opening": "נפתח",
+    "playing": "מנגן",
+    "paused": "מושהה",
+    "off": "כבוי",
+    "standby": "המתנה",
+    "idle": "ממתין",
+}
+
+_HA_GROUP_LIMIT = 8
+
+
+def _ha_entity_domain(item: dict) -> str:
+    domain = str(item.get("domain") or "").strip().lower()
+    if domain:
+        return domain
+    return str(item.get("entity_id") or "").split(".", 1)[0].lower()
+
+
+def _ha_entity_name(item: dict) -> str:
+    return str(item.get("friendly_name") or item.get("entity_id") or "").strip()
+
+
+def format_homeassistant_active_summary(
+    active: list[dict],
+    unavailable: list[dict],
+    *,
+    hebrew: bool,
+    idle_media: list[dict] | None = None,
+) -> str:
+    """Render live active HA entities as a short, grouped, readable reply.
+
+    ``idle_media`` lists media players (e.g. the TV) that are off, so they are
+    reported with their state instead of silently disappearing.
+    """
+    idle_media = idle_media or []
+    shown = [*active, *idle_media]
+    if not shown:
+        text = (
+            "לא נמצאו מכשירים דולקים או פועלים כרגע."
+            if hebrew
+            else "No active or on devices were found."
+        )
+    else:
+        known = {domain for domain, _, _ in _HA_DOMAIN_LABELS}
+        groups: list[tuple[str, list[dict]]] = []
+        for domain, he_label, en_label in _HA_DOMAIN_LABELS:
+            items = [i for i in shown if _ha_entity_domain(i) == domain]
+            if items:
+                groups.append((he_label if hebrew else en_label, items))
+        other = [i for i in shown if _ha_entity_domain(i) not in known]
+        if other:
+            groups.append(("➕ אחרים" if hebrew else "Other", other))
+
+        if active:
+            header = "כרגע פועל בבית:" if hebrew else "Currently active at home:"
+        else:
+            header = (
+                "לא נמצאו מכשירים דולקים כרגע. מצב המדיה:"
+                if hebrew
+                else "No devices are on right now. Media status:"
+            )
+        lines = [header]
+        for label, items in groups:
+            names = []
+            for item in items[:_HA_GROUP_LIMIT]:
+                name = _ha_entity_name(item)
+                state = str(item.get("state") or "").strip().lower()
+                if hebrew and state not in {"", "on"}:
+                    state = _HA_STATE_LABELS_HE.get(state, state)
+                    name = f"{name} ({state})"
+                elif not hebrew and state not in {"", "on"}:
+                    name = f"{name} ({state})"
+                if name:
+                    names.append(name)
+            extra = len(items) - _HA_GROUP_LIMIT
+            if extra > 0:
+                names.append(f"ועוד {extra}" if hebrew else f"and {extra} more")
+            lines.append(f"\n{label} ({len(items)}): " + ", ".join(names))
+        text = "\n".join(lines)
+
+    names = [n for n in (_ha_entity_name(i) for i in unavailable) if n]
+    if names:
+        shown = ", ".join(names[:5])
+        more = len(names) - 5
+        if more > 0:
+            shown += f" +{more}"
+        text += (
+            f"\n\n⚠️ לא ניתן לאמת כרגע: {shown}"
+            if hebrew
+            else f"\n\n⚠️ Could not verify: {shown}"
+        )
+    return text
+
+
+_HA_IDLE_MEDIA_STATES = frozenset({"off", "standby", "idle"})
+
+
+def idle_homeassistant_media(entities: list[dict]) -> list[dict]:
+    """Media players (TV, receiver) that exist but are currently not playing."""
+    return [
+        item
+        for item in entities
+        if _ha_entity_domain(item) == "media_player"
+        and str(item.get("state") or "").strip().lower() in _HA_IDLE_MEDIA_STATES
+    ]
+
+
+def filter_homeassistant_appliances(entities: list[dict]) -> list[dict]:
+    """Drop device-configuration switches that are not placed in any area.
+
+    Camera/hub option toggles are exposed as ``switch`` entities with no area,
+    while real appliances (plugs, LED strips) are assigned to a room. Records
+    without an ``area`` key are kept, since the area is simply unknown.
+    """
+    return [
+        item
+        for item in entities
+        if not (
+            _ha_entity_domain(item) == "switch"
+            and "area" in item
+            and not str(item.get("area") or "").strip()
+        )
+    ]
+
+
+def homeassistant_entity_in_room(item: dict, room: str) -> bool:
+    """Whether an entity's name or assigned area matches the requested room."""
+    needle = str(room or "").strip().lower()
+    if not needle:
+        return True
+    haystack = " ".join(
+        str(item.get(key) or "")
+        for key in ("friendly_name", "entity_id", "area")
+    ).lower()
+    return needle in haystack

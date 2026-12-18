@@ -58,6 +58,7 @@ def test_deep_research_run_receives_immutable_request_context() -> None:
         bus=MagicMock(),
         deep_research_agent=_Agent(),
         allowed_chat_ids={"telegram": "-222"},
+        allowed_user_ids={"telegram": "111"},
     )
 
     result = bridge.handle_incoming(

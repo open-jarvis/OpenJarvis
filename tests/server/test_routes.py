@@ -14,6 +14,32 @@ from openjarvis.core.events import EventBus, EventType  # noqa: E402
 from openjarvis.core.types import Role  # noqa: E402
 from openjarvis.server.app import create_app  # noqa: E402
 
+
+def test_bypass_keeps_live_home_assistant_reads_on_agent():
+    from openjarvis.server.models import ComplexityInfo
+    from openjarvis.server.routes import _should_bypass_server_agent
+
+    complexity = ComplexityInfo(
+        score=0.0,
+        tier="trivial",
+        suggested_max_tokens=256,
+    )
+    for query in (
+        "מה דולק?",
+        "איזה מכשירים עובדים עכשיו?",
+        "What devices are currently on?",
+    ):
+        assert _should_bypass_server_agent(query, complexity) is False
+    assert _should_bypass_server_agent("good morning", complexity) is True
+    assert _should_bypass_server_agent(
+        "ומה בסלון?",
+        complexity,
+        prior_messages=[
+            {"role": "user", "content": "מה מצב המזגן?"},
+            {"role": "assistant", "content": "המזגן בסלון פועל."},
+        ],
+    ) is False
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1859,13 +1885,46 @@ class TestHealthEndpoint:
         assert resp.status_code == 200
         assert resp.json()["status"] == "ok"
 
-    def test_unhealthy(self):
+    def test_unhealthy_engine_does_not_affect_liveness(self):
         engine = _make_engine()
         engine.health.return_value = False
         app = create_app(engine, "test-model", config=_test_config())
         client = TestClient(app)
         resp = client.get("/health")
+        assert resp.status_code == 200
+
+    def test_ready_aliases_report_dependency_state(self):
+        engine = _make_engine()
+        app = create_app(engine, "test-model", config=_test_config())
+        client = TestClient(app)
+        for path in ("/ready", "/v1/ready"):
+            resp = client.get(path)
+            assert resp.status_code in (200, 503)
+            body = resp.json()
+            assert "ready" in body
+            assert set(body["components"]) == {
+                "engine",
+                "persistence",
+                "scheduler",
+                "mcp",
+                "channels",
+            }
+
+    def test_ready_reports_stopped_memory_service(self):
+        engine = _make_engine()
+        app = create_app(engine, "test-model", config=_test_config())
+
+        class _StoppedMemory:
+            is_running = False
+
+        app.state.memory_service = _StoppedMemory()
+        client = TestClient(app)
+        resp = client.get("/ready")
         assert resp.status_code == 503
+        assert resp.json()["persistence"] == {
+            "status": "stopped",
+            "ready": False,
+        }
 
 
 # ---------------------------------------------------------------------------

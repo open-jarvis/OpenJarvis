@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -56,6 +57,81 @@ class _FakeSystem:
 
 
 class TestHomeAssistantReadRouting:
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "מה דולק?",
+            "מה דואלק?",
+            "איזה מכשירים פועלים עכשיו?",
+            "תבדוק אם נשאר משהו פועל.",
+            "מה מצב התאורה?",
+            "המזגן עדיין עובד?",
+            "What devices are currently on?",
+            "Is the air conditioner still running?",
+        ],
+    )
+    def test_natural_ha_read_variants_are_detected(self, query):
+        from openjarvis.smart_home.policy import looks_like_homeassistant_read
+
+        assert looks_like_homeassistant_read(query) is True
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "good morning",
+            "tell me a joke",
+            "what is 2 plus 2?",
+            "מה השעה?",
+            "לא מובן",
+            "מה זה 2 ועוד 2?",
+            "?",
+            ".",
+            "הדלק את האור בסלון",
+            "turn off the living room light",
+        ],
+    )
+    def test_general_chat_not_detected_as_ha_read(self, query):
+        from openjarvis.smart_home.policy import looks_like_homeassistant_read
+
+        assert looks_like_homeassistant_read(query) is False
+
+    def test_follow_up_that_is_general_chat_is_not_ha_read(self):
+        from openjarvis.smart_home.policy import looks_like_homeassistant_follow_up
+
+        prior = [
+            Message(role=Role.ASSISTANT, content="כרגע דולק: Garage Light"),
+        ]
+        assert (
+            looks_like_homeassistant_follow_up("מה השעה?", prior)
+            is False
+        )
+        assert looks_like_homeassistant_follow_up("ומה בסלון?", prior) is True
+        assert (
+            looks_like_homeassistant_follow_up("מה לגבי האור שם?", prior)
+            is True
+        )
+        assert (
+            looks_like_homeassistant_follow_up(
+                "what about the living room?",
+                prior,
+            )
+            is True
+        )
+        assert looks_like_homeassistant_follow_up("?", prior) is False
+        assert looks_like_homeassistant_follow_up(".", prior) is False
+        assert looks_like_homeassistant_follow_up("לא מובן", prior) is False
+        assert (
+            looks_like_homeassistant_follow_up("ומה בקשת השמש?", prior)
+            is False
+        )
+        assert (
+            looks_like_homeassistant_follow_up(
+                "ומה בסלון?",
+                [Message(role=Role.ASSISTANT, content="Hello!")],
+            )
+            is False
+        )
+
     def test_exact_entity_state_bypasses_llm(self):
         engine = _FakeEngine({"content": "stale model answer"})
         calls: Dict[str, Any] = {}
@@ -92,6 +168,159 @@ class TestHomeAssistantReadRouting:
         assert "off" in result["content"]
         assert result["engine"] == "home_assistant"
         assert result["tool_results"][0]["success"] is True
+
+    def test_general_hebrew_on_devices_bypass_llm(self):
+        engine = _FakeEngine({"content": "stale model answer"})
+        calls: List[Dict[str, Any]] = []
+
+        class _FakeSearchProxy:
+            spec = SimpleNamespace(name="ha_search")
+
+            def execute(self, **params):
+                calls.append(params)
+                domain = str(params.get("domain_filter") or "")
+                if domain == "light":
+                    entities = [
+                        {
+                            "entity_id": "light.khnyvn_garage_light",
+                            "friendly_name": "Garage Light",
+                            "domain": "light",
+                            "state": "off",
+                        }
+                    ]
+                elif domain == "climate":
+                    entities = [
+                        {
+                            "entity_id": "climate.midea_3",
+                            "friendly_name": "סלון",
+                            "domain": "climate",
+                            "state": "heat",
+                        }
+                    ]
+                elif domain == "switch":
+                    entities = [
+                        {
+                            "entity_id": "switch.garage_microphone",
+                            "friendly_name": "Garage Microphone",
+                            "domain": "switch",
+                            "state": "on",
+                        }
+                    ]
+                else:
+                    entities = []
+                return ToolResult(
+                    tool_name="ha_search",
+                    success=True,
+                    content=json.dumps(
+                        {"success": True, "entities": entities},
+                        ensure_ascii=False,
+                    ),
+                )
+
+        system = _FakeSystem(
+            engine=engine,
+            agent_name="none",
+            tools=[_FakeSearchProxy()],
+        )
+        result = QueryOrchestrator(system).ask(
+            "מה דולק?",
+            context=False,
+        )
+
+        assert engine.calls == []
+        assert calls
+        assert "סלון" in result["content"] or "Garage Microphone" in result["content"]
+        assert "לא נמצאו" not in result["content"]
+        assert result["engine"] == "home_assistant"
+
+    def test_general_english_devices_bypass_llm(self):
+        engine = _FakeEngine({"content": "stale model answer"})
+
+        class _FakeSearchProxy:
+            spec = SimpleNamespace(name="ha_search")
+
+            def execute(self, **params):
+                domain = str(params.get("domain_filter") or "")
+                if domain == "switch":
+                    entities = [
+                        {
+                            "entity_id": "switch.garage_microphone",
+                            "friendly_name": "Garage Microphone",
+                            "domain": "switch",
+                            "state": "on",
+                        }
+                    ]
+                else:
+                    entities = []
+                return ToolResult(
+                    tool_name="ha_search",
+                    success=True,
+                    content=json.dumps(
+                        {"success": True, "entities": entities},
+                        ensure_ascii=False,
+                    ),
+                )
+
+        system = _FakeSystem(
+            engine=engine,
+            agent_name="none",
+            tools=[_FakeSearchProxy()],
+        )
+        result = QueryOrchestrator(system).ask(
+            "What devices are currently on?",
+            context=False,
+        )
+
+        assert engine.calls == []
+        assert "Garage Microphone" in result["content"]
+        assert result["engine"] == "home_assistant"
+
+    def test_follow_up_room_context_uses_ha_live_search(self):
+        engine = _FakeEngine({"content": "stale model answer"})
+
+        class _FakeSearchProxy:
+            spec = SimpleNamespace(name="ha_search")
+
+            def execute(self, **params):
+                domain = str(params.get("domain_filter") or "")
+                entities = (
+                    [
+                        {
+                            "entity_id": "climate.midea_3",
+                            "friendly_name": "סלון",
+                            "domain": "climate",
+                            "state": "heat",
+                        }
+                    ]
+                    if domain == "climate"
+                    else []
+                )
+                return ToolResult(
+                    tool_name="ha_search",
+                    success=True,
+                    content=json.dumps(
+                        {"success": True, "entities": entities},
+                        ensure_ascii=False,
+                    ),
+                )
+
+        system = _FakeSystem(
+            engine=engine,
+            agent_name="none",
+            tools=[_FakeSearchProxy()],
+        )
+        result = QueryOrchestrator(system).ask(
+            "ומה בסלון?",
+            context=False,
+            prior_messages=[
+                Message(role=Role.USER, content="מה מצב המזגן?"),
+                Message(role=Role.ASSISTANT, content="המזגן בסלון פועל."),
+            ],
+        )
+
+        assert engine.calls == []
+        assert "סלון" in result["content"]
+        assert "חימום" in result["content"]
 
     def test_exact_read_rejects_wrong_state_for_entity_domain(self):
         engine = _FakeEngine({"content": "stale model answer"})
@@ -333,3 +562,76 @@ class TestRunAgentPersonaWiring:
         seen = self._run("", "configured prompt")
         assert seen["system_prompt"] == ""
         assert seen["prompt_builder"] is None
+
+
+def test_active_summary_is_grouped_capped_and_flags_unavailable():
+    from openjarvis.smart_home.policy import format_homeassistant_active_summary
+
+    active = [
+        {"entity_id": "light.a", "friendly_name": "מנורה", "state": "on"},
+        {"entity_id": "climate.b", "friendly_name": "סלון", "state": "heat"},
+        *[
+            {"entity_id": f"switch.s{i}", "friendly_name": f"מתג {i}", "state": "on"}
+            for i in range(11)
+        ],
+    ]
+    unavailable = [{"entity_id": "switch.x", "friendly_name": "שבור"}]
+
+    text = format_homeassistant_active_summary(active, unavailable, hebrew=True)
+
+    assert "תאורה (1): מנורה" in text
+    assert "סלון (חימום)" in text
+    assert "מתגים ושקעים (11)" in text
+    assert "ועוד 3" in text
+    assert "לא ניתן לאמת כרגע: שבור" in text
+    assert "None" not in text
+    empty = format_homeassistant_active_summary([], [], hebrew=False)
+    assert empty == "No active or on devices were found."
+
+
+def test_config_switches_without_area_are_dropped_but_appliances_kept():
+    from openjarvis.smart_home.policy import (
+        filter_homeassistant_appliances,
+        homeassistant_entity_in_room,
+    )
+
+    entities = [
+        {"entity_id": "switch.cam_mic", "friendly_name": "Mic", "area": None},
+        {"entity_id": "switch.strip", "friendly_name": "פס לד", "area": "סלון"},
+        {"entity_id": "light.x", "friendly_name": "מנורה", "area": None},
+        {"entity_id": "switch.unknown_area", "friendly_name": "Plug"},
+    ]
+
+    kept = [e["entity_id"] for e in filter_homeassistant_appliances(entities)]
+
+    assert kept == ["switch.strip", "light.x", "switch.unknown_area"]
+    assert homeassistant_entity_in_room(entities[1], "סלון") is True
+    assert homeassistant_entity_in_room(entities[0], "סלון") is False
+
+
+def test_tv_that_is_off_is_still_listed_with_its_state():
+    from openjarvis.smart_home.policy import (
+        format_homeassistant_active_summary,
+        idle_homeassistant_media,
+    )
+
+    tv = {
+        "entity_id": "media_player.tv",
+        "friendly_name": "טלוויזיה",
+        "state": "off",
+    }
+    light = {"entity_id": "light.a", "friendly_name": "מנורה", "state": "off"}
+
+    idle = idle_homeassistant_media([tv, light])
+    only_tv = format_homeassistant_active_summary([], [], hebrew=True, idle_media=idle)
+    with_active = format_homeassistant_active_summary(
+        [{"entity_id": "light.b", "friendly_name": "ספוט", "state": "on"}],
+        [],
+        hebrew=True,
+        idle_media=idle,
+    )
+
+    assert idle == [tv]
+    assert "טלוויזיה (כבוי)" in only_tv
+    assert "לא נמצאו מכשירים דולקים" in only_tv
+    assert "ספוט" in with_active and "טלוויזיה (כבוי)" in with_active

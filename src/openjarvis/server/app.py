@@ -728,25 +728,22 @@ def create_app(
         @app.get("/{full_path:path}")
         async def spa_catch_all(full_path: str):
             """Serve static files directly, fall back to index.html for SPA routes."""
-            reserved_prefixes = (
+            normalized_path = str(full_path or "").strip("/")
+            reserved_roots = (
                 "v1",
-                "v1/",
                 "api",
-                "api/",
                 "metrics",
-                "metrics/",
                 "health",
-                "health/",
+                "ready",
                 "webhooks",
-                "webhooks/",
                 "docs",
                 "openapi.json",
                 "redoc",
             )
-            normalized_path = str(full_path or "").strip("/")
-            if normalized_path == "metrics" or normalized_path.startswith(
-                reserved_prefixes
-            ):
+            reserved_api_path = normalized_path in reserved_roots or any(
+                normalized_path.startswith(f"{root}/") for root in reserved_roots
+            )
+            if reserved_api_path:
                 raise HTTPException(
                     status_code=404,
                     detail="API route not found",
