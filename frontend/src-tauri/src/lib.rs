@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
@@ -402,7 +403,29 @@ struct ChildHandle {
 
 impl ChildHandle {
     async fn kill(&mut self) {
+        // On Windows `uv run jarvis serve` is a `uv.exe` parent with a Python
+        // grandchild that actually binds port 8000. Terminating only the direct
+        // child leaves the server alive, so the next launch hits a port
+        // conflict (#1323). Kill the whole process tree instead.
+        #[cfg(target_os = "windows")]
+        if let Some(pid) = self.child.id() {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let killed = tokio::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .await
+                .map(|status| status.success())
+                .unwrap_or(false);
+            if killed {
+                let _ = self.child.wait().await;
+                return;
+            }
+        }
         let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
     }
 }
 
@@ -430,6 +453,10 @@ const STDERR_TAIL_LIMIT: usize = 16 * 1024;
 struct BackendManager {
     ollama: Option<ChildHandle>,
     jarvis: Option<ChildHandle>,
+    /// Long-running servers started through `run_jarvis_command serve` (e.g.
+    /// the Admin panel Start button). They must be torn down with the app too.
+    command_servers: Vec<(u64, ChildHandle)>,
+    next_command_id: u64,
     jarvis_stderr_tail: StderrTail,
     boot_task: Option<tauri::async_runtime::JoinHandle<()>>,
 }
@@ -439,6 +466,8 @@ impl Default for BackendManager {
         Self {
             ollama: None,
             jarvis: None,
+            command_servers: Vec::new(),
+            next_command_id: 0,
             jarvis_stderr_tail: Arc::new(Mutex::new(Vec::new())),
             boot_task: None,
         }
@@ -458,6 +487,9 @@ impl BackendManager {
             h.kill().await;
         }
         self.jarvis = None;
+        while let Some((_, mut h)) = self.command_servers.pop() {
+            h.kill().await;
+        }
         if let Some(ref mut h) = self.ollama {
             h.kill().await;
         }
@@ -1058,6 +1090,16 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
         *status.lock().await = SetupStatus::default();
         return;
     };
+    // The desktop's own model choice wins, but when none is pinned honor
+    // `[intelligence] default_model` from config.toml before falling back to
+    // the RAM-based heuristic (#1323).
+    if matches!(cfg.kind, SourceKind::Ollama)
+        && cfg.model.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        if let Some(default_model) = configured_default_model_from_toml() {
+            cfg.model = Some(default_model);
+        }
+    }
     let mut pending_rollback = PendingInferenceRollback::new(&cfg);
     let plan = boot_plan(&cfg, total_ram_gb());
     {
@@ -1083,7 +1125,10 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             s.detail = "Starting inference engine...".into();
         }
 
-        // Try the bundled sidecar first, fall back to system ollama
+        // Try the bundled sidecar first, fall back to system ollama. Hold the
+        // backend lock before spawning so the child is registered without an
+        // await in between (aborting the boot task must not detach it).
+        let mut backend_guard = backend.lock().await;
         let ollama_child = {
             let ollama_bin = resolve_bin("ollama");
             let mut sidecar_cmd = tokio::process::Command::new(&ollama_bin);
@@ -1094,15 +1139,12 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
                 .stderr(std::process::Stdio::null());
             // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455).
             prepare_subprocess_for_appimage(&mut sidecar_cmd);
-            match spawn_owned_child(&mut sidecar_cmd) {
-                Ok(child) => Some(child),
-                Err(_) => None,
-            }
+            spawn_owned_child(&mut sidecar_cmd).ok()
         };
-
         if let Some(child) = ollama_child {
-            backend.lock().await.ollama = Some(ChildHandle { child });
+            backend_guard.ollama = Some(ChildHandle { child });
         }
+        drop(backend_guard);
 
         let ollama_url = format!("http://127.0.0.1:{}/api/tags", OLLAMA_PORT);
         if !wait_for_url(&ollama_url, Duration::from_secs(30)).await {
@@ -1622,6 +1664,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
     for (key, value) in cloud_keys_for_inference(&cfg) {
         cmd.env(&key, &value);
     }
+    let mut mgr = backend.lock().await;
     let jarvis_child = spawn_owned_child(&mut cmd);
 
     match jarvis_child {
@@ -1631,7 +1674,6 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             // buffer during startup logging and hanging the child before
             // it can bind its HTTP port — exactly the symptom in #309.
             let stderr_handle = child.stderr.take();
-            let mut mgr = backend.lock().await;
             let tail = mgr.jarvis_stderr_tail.clone();
             mgr.jarvis = Some(ChildHandle { child });
             drop(mgr);
@@ -1640,6 +1682,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             }
         }
         Err(e) => {
+            drop(mgr);
             let mut s = status.lock().await;
             s.error = Some(format!(
                 "Could not start jarvis server: {}. \
@@ -1976,7 +2019,10 @@ async fn fetch_models(api_url: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
+async fn run_jarvis_command(
+    args: Vec<String>,
+    backend: tauri::State<'_, SharedBackend>,
+) -> Result<String, String> {
     let uv_bin = resolve_bin("uv");
 
     let mut cmd_args = vec!["run".to_string(), "jarvis".to_string()];
@@ -2011,17 +2057,25 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
 
     // `jarvis serve` is a long-running server that never exits. The old code
     // used `.output()`, which waits for the process to exit and so hung this
-    // command forever — the "Start" button never resolved (#531). Spawn it
-    // detached instead, drain stderr (a full 4 KB Windows pipe can otherwise
-    // stall the child mid-startup, #309), and poll /health for readiness.
+    // command forever — the "Start" button never resolved (#531). Spawn it in
+    // the background instead, drain stderr (a full 4 KB Windows pipe can
+    // otherwise stall the child mid-startup, #309), track it in the backend so
+    // app exit tears down the process tree, and poll /health for readiness.
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to launch jarvis serve: {}", e))?;
+    let (child_id, stderr_handle) = {
+        let mut mgr = backend.lock().await;
+        let mut child = spawn_owned_child(&mut cmd)
+            .map_err(|e| format!("Failed to launch jarvis serve: {}", e))?;
+        let stderr_handle = child.stderr.take();
+        mgr.next_command_id += 1;
+        let id = mgr.next_command_id;
+        mgr.command_servers.push((id, ChildHandle { child }));
+        (id, stderr_handle)
+    };
 
     let tail: StderrTail = Arc::new(Mutex::new(Vec::new()));
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = stderr_handle {
         spawn_jarvis_stderr_drainer(stderr, tail.clone());
     }
 
@@ -2035,7 +2089,19 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
     loop {
         // Surface an early crash (bad venv, missing Rust ext, etc.) right away
         // instead of waiting out the full readiness timeout.
-        if let Ok(Some(status)) = child.try_wait() {
+        let exited = {
+            let mut mgr = backend.lock().await;
+            mgr.command_servers
+                .iter_mut()
+                .find(|(id, _)| *id == child_id)
+                .and_then(|(_, handle)| handle.child.try_wait().ok().flatten())
+        };
+        if let Some(status) = exited {
+            backend
+                .lock()
+                .await
+                .command_servers
+                .retain(|(id, _)| *id != child_id);
             let stderr = String::from_utf8_lossy(tail.lock().await.as_slice()).into_owned();
             return Err(format!(
                 "jarvis serve exited (code {:?}) before becoming healthy:\n{}",
@@ -2045,8 +2111,8 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
         }
         if let Ok(resp) = client.get(&url).send().await {
             if resp.status().is_success() {
-                // Leave the server running (the Child is detached on drop —
-                // kill_on_drop defaults to false); `stop` tears it down.
+                // Keep the server running and tracked in the backend; app
+                // exit and `stop_backend` tear down the whole process tree.
                 return Ok(format!(
                     "jarvis serve is ready on http://127.0.0.1:{}",
                     JARVIS_PORT
@@ -2054,6 +2120,17 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
             }
         }
         if tokio::time::Instant::now() >= deadline {
+            let handle = {
+                let mut mgr = backend.lock().await;
+                let pos = mgr
+                    .command_servers
+                    .iter()
+                    .position(|(id, _)| *id == child_id);
+                pos.map(|pos| mgr.command_servers.remove(pos).1)
+            };
+            if let Some(mut handle) = handle {
+                handle.kill().await;
+            }
             return Err(format!(
                 "jarvis serve did not become healthy on port {} within 120s.",
                 JARVIS_PORT
@@ -2882,6 +2959,25 @@ fn read_configured_inference_config() -> Option<InferenceConfig> {
         .and_then(|text| parse_configured_inference_config(&text))
 }
 
+/// Read `[intelligence] default_model` from a config.toml string, if set.
+fn parse_configured_default_model(existing: &str) -> Option<String> {
+    let doc = existing.parse::<toml_edit::DocumentMut>().ok()?;
+    doc.get("intelligence")
+        .and_then(|intelligence| intelligence.get("default_model"))
+        .and_then(|model| model.as_str())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn configured_default_model_from_toml() -> Option<String> {
+    let path = std::path::PathBuf::from(home_dir())
+        .join(".openjarvis")
+        .join("config.toml");
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_configured_default_model(&text)
+}
+
 /// Read the on-disk inference config, or the Ollama default if absent.
 fn read_inference_config() -> InferenceConfig {
     read_configured_inference_config().unwrap_or_default()
@@ -3346,6 +3442,8 @@ async fn hide_overlay() -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let backend: SharedBackend = Arc::new(Mutex::new(BackendManager::default()));
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let exit_allowed = Arc::new(AtomicBool::new(false));
     let configured_at_launch = match read_configured_inference_config() {
         Some(cfg) if cfg.confirmed => {
             // A confirmed source never consumes a staging slot. Clear any
@@ -3498,11 +3596,29 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenJarvis Desktop")
-        .run(move |_app, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
+        .run(move |app, event| {
+            if let tauri::RunEvent::ExitRequested { api, .. } = event {
+                if exit_allowed.load(Ordering::SeqCst) {
+                    return;
+                }
+                // Let the async cleanup finish before the process exits;
+                // otherwise `jarvis serve` can outlive the desktop app (#1323).
+                // Keep preventing exit if another request arrives mid-cleanup.
+                api.prevent_exit();
+                if shutdown_started.swap(true, Ordering::SeqCst) {
+                    return;
+                }
                 let b = backend.clone();
+                let handle = app.clone();
+                let exit_allowed = exit_allowed.clone();
                 tauri::async_runtime::spawn(async move {
-                    b.lock().await.stop_all().await;
+                    let cleanup = async {
+                        let mut mgr = b.lock().await;
+                        mgr.stop_all().await;
+                    };
+                    let _ = tokio::time::timeout(Duration::from_secs(10), cleanup).await;
+                    exit_allowed.store(true, Ordering::SeqCst);
+                    handle.exit(0);
                 });
             }
         });
@@ -3519,8 +3635,8 @@ mod tests {
         format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
         format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
         matching_installed_model, model_names_match, normalize_host,
-        parse_configured_inference_config, parse_ollama_model_names,
-        persist_confirmed_inference_config_at, preferred_installed_model,
+        parse_configured_default_model, parse_configured_inference_config,
+        parse_ollama_model_names, persist_confirmed_inference_config_at, preferred_installed_model,
         project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
         should_persist_resolved_model, spawn_owned_child, stage_pending_inference_config_at,
         startup_installed_model, upsert_engine_host, uv_sync_stderr_tail, BackendManager,
@@ -3908,6 +4024,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_configured_default_model_reads_intelligence_default_model() {
+        let text = r#"
+[engine]
+default = "ollama"
+
+[intelligence]
+default_model = "qwen3.5:2b"
+"#;
+        assert_eq!(
+            parse_configured_default_model(text).as_deref(),
+            Some("qwen3.5:2b")
+        );
+    }
+
+    #[test]
+    fn parse_configured_default_model_ignores_missing_or_blank_values() {
+        assert_eq!(parse_configured_default_model(""), None);
+        assert_eq!(
+            parse_configured_default_model("[intelligence]\ndefault_model = \"   \"\n"),
+            None
+        );
+        assert_eq!(
+            parse_configured_default_model("[engine]\ndefault = \"ollama\"\n"),
+            None
+        );
+        assert_eq!(parse_configured_default_model("not = [valid"), None);
+    }
+
+    #[test]
     fn boot_plan_ollama_launches_and_pulls_one_model() {
         let cfg = InferenceConfig {
             kind: SourceKind::Ollama,
@@ -4273,6 +4418,71 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
 
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn child_handle_kill_terminates_grandchild_on_windows() {
+        use super::{spawn_owned_child, ChildHandle};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid_file = std::env::temp_dir().join(format!(
+            "openjarvis-tree-kill-{}-{unique}.pid",
+            std::process::id()
+        ));
+        let script = format!(
+            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
+             Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 60",
+            pid_file.display()
+        );
+        let mut cmd = tokio::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = spawn_owned_child(&mut cmd).unwrap();
+        let mut handle = ChildHandle { child };
+
+        let mut grandchild_pid = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    grandchild_pid = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let grandchild_pid = grandchild_pid.expect("grandchild pid was not written");
+
+        handle.kill().await;
+
+        let mut alive = true;
+        for _ in 0..50 {
+            let status = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {}", grandchild_pid), "/NH"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&status.stdout);
+            if !text.contains(&grandchild_pid.to_string()) {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let _ = std::fs::remove_file(&pid_file);
+        if alive {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &grandchild_pid.to_string(), "/T", "/F"])
+                .status();
+        }
+        assert!(
+            !alive,
+            "grandchild process {} survived ChildHandle::kill",
+            grandchild_pid
+        );
+    }
+
     #[tokio::test]
     async fn stopping_backend_aborts_the_tracked_boot_task() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -4365,6 +4575,54 @@ mod tests {
         assert!(
             !completed.exists(),
             "an aborted boot task left its not-yet-registered child running"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_all_kills_tracked_command_servers() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "openjarvis-command-child-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let started = root.join("started");
+        let completed = root.join("completed");
+
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::owned_child_process_helper",
+            "--nocapture",
+        ])
+        .env("OPENJARVIS_OWNED_CHILD_STARTED", &started)
+        .env("OPENJARVIS_OWNED_CHILD_COMPLETED", &completed)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        let child = spawn_owned_child(&mut cmd).unwrap();
+        let mut manager = BackendManager::default();
+        manager
+            .command_servers
+            .push((1, super::ChildHandle { child }));
+
+        for _ in 0..100 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(started.exists(), "helper process did not start");
+
+        manager.stop_all().await;
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+        assert!(
+            !completed.exists(),
+            "stop_all left a tracked command server running"
         );
         std::fs::remove_dir_all(root).unwrap();
     }

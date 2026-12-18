@@ -127,6 +127,100 @@ def test_recommended_model_never_configured_embedder():
 
 
 @pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
+def test_recommended_model_ignores_cloud_catalog_ids():
+    """Provider-qualified cloud ids must not win the local heuristic."""
+    from openjarvis.server.agent_manager_routes import _pick_recommended_model
+
+    models = ["qwen3.5:2b", "bigcode/starcoder2-15b", "google/gemma-3-4b-it"]
+    result = _pick_recommended_model(
+        models,
+        local_model_ids=["qwen3.5:2b"],
+    )
+    assert result["model"] == "qwen3.5:2b"
+
+
+@pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
+def test_local_model_ids_filters_cloud_engines():
+    from openjarvis.engine.multi import MultiEngine
+    from openjarvis.server.agent_manager_routes import _local_model_ids
+
+    class _FakeEngine:
+        def __init__(self, engine_id, models, is_cloud):
+            self.engine_id = engine_id
+            self._models = models
+            self.is_cloud = is_cloud
+
+        def list_models(self):
+            return list(self._models)
+
+    multi = MultiEngine(
+        [
+            (
+                "ollama",
+                _FakeEngine("ollama", ["qwen3.5:2b", "nomic-embed-text"], False),
+            ),
+            (
+                "nim",
+                _FakeEngine(
+                    "nim",
+                    ["bigcode/starcoder2-15b", "google/gemma-3-4b-it"],
+                    True,
+                ),
+            ),
+        ]
+    )
+    assert _local_model_ids(multi, multi.list_models()) == [
+        "qwen3.5:2b",
+        "nomic-embed-text",
+    ]
+
+
+@pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
+def test_recommendation_endpoint_ignores_cloud_engine_models(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from openjarvis.agents.manager import AgentManager
+    from openjarvis.engine.multi import MultiEngine
+    from openjarvis.server.agent_manager_routes import create_agent_manager_router
+
+    class _FakeEngine:
+        def __init__(self, engine_id, models, is_cloud):
+            self.engine_id = engine_id
+            self._models = models
+            self.is_cloud = is_cloud
+
+        def list_models(self):
+            return list(self._models)
+
+    manager = AgentManager(db_path=str(tmp_path / "agents.db"))
+    app = FastAPI()
+    app.state.engine = MultiEngine(
+        [
+            ("ollama", _FakeEngine("ollama", ["qwen3.5:2b"], False)),
+            (
+                "nim",
+                _FakeEngine(
+                    "nim",
+                    ["bigcode/starcoder2-15b", "google/gemma-3-4b-it"],
+                    True,
+                ),
+            ),
+        ]
+    )
+    app.state.model = ""
+    for router in create_agent_manager_router(manager):
+        app.include_router(router)
+    try:
+        with TestClient(app) as client:
+            response = client.get("/v1/recommended-model")
+        assert response.status_code == 200
+        assert response.json()["model"] == "qwen3.5:2b"
+    finally:
+        manager.close()
+
+
+@pytest.mark.skipif(not HAS_FASTAPI, reason="fastapi not installed")
 def test_recommendation_endpoint_uses_active_server_model(tmp_path):
     from types import SimpleNamespace
 

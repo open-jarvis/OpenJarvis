@@ -62,3 +62,42 @@ describe('setModels', () => {
     expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
   });
 });
+
+describe('selected model persistence', () => {
+  it('restores the selected model after a store reload', async () => {
+    const first = await import('./store');
+    first.useAppStore.getState().setSelectedModel('qwen3.5:2b');
+
+    vi.resetModules();
+    const second = await import('./store');
+
+    expect(second.useAppStore.getState().selectedModel).toBe('qwen3.5:2b');
+  });
+
+  it('keeps the persisted model when it is still available', async () => {
+    const first = await import('./store');
+    first.useAppStore.getState().setSelectedModel('qwen3.5:2b');
+
+    vi.resetModules();
+    const second = await import('./store');
+    second.useAppStore
+      .getState()
+      .setModels([model('qwen3.5:4b'), model('qwen3.5:2b')]);
+
+    expect(second.useAppStore.getState().selectedModel).toBe('qwen3.5:2b');
+  });
+
+  it('falls back and persists when the stored model disappears', async () => {
+    const first = await import('./store');
+    first.useAppStore.getState().setSelectedModel('removed-model');
+
+    vi.resetModules();
+    const second = await import('./store');
+    second.useAppStore.getState().setModels([model('qwen3.5:4b')]);
+
+    expect(second.useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
+    expect(second.useAppStore.getState().settings.defaultModel).toBe(
+      'qwen3.5:4b',
+    );
+  });
+});
