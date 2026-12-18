@@ -154,6 +154,10 @@ def looks_like_homeassistant_read(query: str) -> bool:
 
     general_active_request = re.search(
         r"(?:מה\s+(?:דולק|דואלק|דלוק|פועל|עובד|נשאר)"
+        r"|/status\b"
+        r"|(?:סיכום\s+)?מצב\s+הבית(?:\s+החכם)?"
+        r"|status\s+(?:of\s+)?(?:the\s+)?(?:smart\s+)?home"
+        r"|home\s+(?:status|overview)"
         r"|מה.*(?:דולק|דולקים|פועל|פועלים|עובד|עובדים|פעיל|פעילים)"
         r".*(?:כרגע|בבית|נשאר)"
         r"|איזה\s+(?:מכשירים|אורות|מזגנים|חיישנים)\s+"
@@ -338,6 +342,24 @@ def infer_homeassistant_read_domains(query: str) -> tuple[str, ...]:
     """Infer relevant HA entity domains without assuming an entity inventory."""
     text = str(query or "").strip().lower()
     domains: list[str] = []
+
+    status_summary = bool(
+        re.search(
+            r"(?:/status\b|סיכום\s+מצב\s+הבית|מצב\s+הבית(?:\s+החכם)?"
+            r"|status\s+(?:of\s+)?(?:the\s+)?(?:smart\s+)?home"
+            r"|home\s+(?:status|overview))",
+            text,
+        )
+    )
+    if status_summary:
+        return (
+            "light",
+            "switch",
+            "climate",
+            "cover",
+            "fan",
+            "media_player",
+        )
 
     if any(marker in text for marker in ("light", "אור", "תאורה", "נורה")):
         domains.append("light")

@@ -66,6 +66,9 @@ class TestHomeAssistantReadRouting:
             "תבדוק אם נשאר משהו פועל.",
             "מה מצב התאורה?",
             "המזגן עדיין עובד?",
+            "/status",
+            "תן סיכום קצר בעברית של מצב הבית החכם",
+            "status of the smart home",
             "What devices are currently on?",
             "Is the air conditioner still running?",
         ],
@@ -607,6 +610,91 @@ def test_config_switches_without_area_are_dropped_but_appliances_kept():
     assert kept == ["switch.strip", "light.x", "switch.unknown_area"]
     assert homeassistant_entity_in_room(entities[1], "סלון") is True
     assert homeassistant_entity_in_room(entities[0], "סלון") is False
+
+
+def test_status_synthetic_prompt_reads_live_home_assistant_domains():
+    from openjarvis.smart_home.policy import (
+        infer_homeassistant_read_domains,
+        looks_like_homeassistant_read,
+    )
+
+    status_prompt = (
+        "תן סיכום קצר בעברית של מצב הבית החכם: תאורה, מזגנים, "
+        "אזעקה וחיישנים חשובים."
+    )
+
+    assert looks_like_homeassistant_read(status_prompt) is True
+    domains = infer_homeassistant_read_domains(status_prompt)
+    assert "light" in domains
+    assert "switch" in domains
+    assert "climate" in domains
+    assert "media_player" in domains
+
+
+def test_status_synthetic_prompt_bypasses_model_and_filters_config_switches():
+    engine = _FakeEngine({"content": "stale model status"})
+
+    class _StatusSearchProxy:
+        spec = SimpleNamespace(name="ha_search")
+
+        def execute(self, **params):
+            domain = str(params.get("domain_filter") or "")
+            if domain == "climate":
+                entities = [{
+                    "entity_id": "climate.living",
+                    "friendly_name": "סלון",
+                    "domain": "climate",
+                    "state": "heat",
+                    "area": "סלון",
+                }]
+            elif domain == "media_player":
+                entities = [{
+                    "entity_id": "media_player.tv",
+                    "friendly_name": "טלוויזיה",
+                    "domain": "media_player",
+                    "state": "off",
+                    "area": "סלון",
+                }]
+            elif domain == "switch":
+                entities = [{
+                    "entity_id": "switch.real",
+                    "friendly_name": "פס לד",
+                    "domain": "switch",
+                    "state": "on",
+                    "area": "סלון",
+                }, {
+                    "entity_id": "switch.camera_setting",
+                    "friendly_name": "Garage Camera setting",
+                    "domain": "switch",
+                    "state": "on",
+                    "area": None,
+                }]
+            else:
+                entities = []
+            return ToolResult(
+                tool_name="ha_search",
+                success=True,
+                content=json.dumps(
+                    {"success": True, "entities": entities},
+                    ensure_ascii=False,
+                ),
+            )
+
+    system = _FakeSystem(
+        engine=engine,
+        agent_name="none",
+        tools=[_StatusSearchProxy()],
+    )
+    result = QueryOrchestrator(system).ask(
+        "תן סיכום קצר בעברית של מצב הבית החכם: תאורה, מזגנים.",
+        context=False,
+    )
+
+    assert engine.calls == []
+    assert "סלון" in result["content"]
+    assert "טלוויזיה" in result["content"]
+    assert "פס לד" in result["content"]
+    assert "Garage Camera setting" not in result["content"]
 
 
 def test_tv_that_is_off_is_still_listed_with_its_state():
