@@ -20,7 +20,7 @@ import sys
 import threading
 import types
 from collections import OrderedDict
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from openjarvis.core.registry import TTSRegistry
 from openjarvis.speech.tts import TTSBackend, TTSResult
@@ -134,16 +134,40 @@ class KokoroTTSBackend(TTSBackend):
         self._pipeline_lock = threading.RLock()
 
     @staticmethod
-    def _lang_for_voice(voice_id: str) -> str:
+    def _parse_voice_spec(voice_id: str) -> Tuple[Optional[str], str]:
+        """Split an optional ``{lang}:{voice_id}`` override into ``(lang_code, voice)``.
+
+        Allows using a timbre from one language with another language's
+        pronunciation pipeline (e.g. ``"p:bm_george"`` runs the Portuguese
+        pipeline with the British male timbre ``bm_george``).
+        """
+        if ":" not in voice_id:
+            return None, voice_id
+        prefix, _, timbre = voice_id.partition(":")
+        lang = _VOICE_PREFIX_TO_LANG.get(prefix.strip().lower())
+        resolved_voice = timbre.strip()
+        if not lang or not resolved_voice:
+            raise ValueError(
+                f"Invalid Kokoro voice specification {voice_id!r}; expected "
+                f"'<lang>:<voice_id>' with lang in {sorted(_VOICE_PREFIX_TO_LANG)}"
+            )
+        return lang, resolved_voice
+
+    @classmethod
+    def _lang_for_voice(cls, voice_id: str) -> str:
         """Return the Kokoro ``lang_code`` for a voice ID.
 
-        Voice IDs follow the convention ``{lang}{gender}_{name}`` where
-        ``lang`` is a single letter prefix (e.g. ``z`` for Mandarin in
-        ``zf_xiaoxiao``). Falls back to American English if the prefix is
+        Supports explicit ``{lang}:{voice_id}`` overrides as well as Kokoro's
+        ``{lang}{gender}_{name}`` prefix convention (e.g. ``z`` for Mandarin
+        in ``zf_xiaoxiao``). Falls back to American English if the prefix is
         unknown.
         """
         if not voice_id:
             return _DEFAULT_LANG_CODE
+        if ":" in voice_id:
+            explicit_lang, _ = cls._parse_voice_spec(voice_id)
+            if explicit_lang is not None:
+                return explicit_lang
         return _VOICE_PREFIX_TO_LANG.get(voice_id[:1], _DEFAULT_LANG_CODE)
 
     def _ensure_pipeline(self, lang_code: str) -> Any:
@@ -278,15 +302,26 @@ class KokoroTTSBackend(TTSBackend):
         voice_id: str = _DEFAULT_VOICE_ID,
         speed: float = 1.0,
         output_format: str = "wav",
+        lang_code: Optional[str] = None,
     ) -> TTSResult:
         import numpy as np
         import soundfile as sf
 
-        lang_code = self._lang_for_voice(voice_id)
+        explicit_lang, resolved_voice = self._parse_voice_spec(voice_id)
+        if lang_code is not None:
+            resolved_lang = _VOICE_PREFIX_TO_LANG.get(lang_code.strip().lower())
+            if resolved_lang is None:
+                raise ValueError(
+                    f"Unsupported Kokoro lang_code {lang_code!r}; expected one of "
+                    f"{sorted(_VOICE_PREFIX_TO_LANG)}"
+                )
+        else:
+            resolved_lang = explicit_lang or self._lang_for_voice(resolved_voice)
+
         with self._pipeline_lock:
-            pipeline = self._ensure_pipeline(lang_code)
+            pipeline = self._ensure_pipeline(resolved_lang)
             samples = []
-            for _, _, audio in pipeline(text, voice=voice_id, speed=speed):
+            for _, _, audio in pipeline(text, voice=resolved_voice, speed=speed):
                 samples.append(audio)
 
         if not samples:
@@ -294,7 +329,7 @@ class KokoroTTSBackend(TTSBackend):
                 audio=b"",
                 format=output_format,
                 voice_id=voice_id,
-                metadata={"backend": "kokoro", "lang_code": lang_code},
+                metadata={"backend": "kokoro", "lang_code": resolved_lang},
             )
 
         combined = np.concatenate(samples)
@@ -308,7 +343,7 @@ class KokoroTTSBackend(TTSBackend):
             voice_id=voice_id,
             sample_rate=24000,
             duration_seconds=len(combined) / 24000,
-            metadata={"backend": "kokoro", "lang_code": lang_code},
+            metadata={"backend": "kokoro", "lang_code": resolved_lang},
         )
 
     def available_voices(self) -> List[str]:
