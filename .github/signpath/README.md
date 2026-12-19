@@ -36,6 +36,20 @@ The existing SignPath organization is `OpenJarvis [OSS]`, ID
    desktop release workflow and inspect the SignPath requests and Windows
    signature verification results before publishing a stable release.
 
+The organization invitation is accepted. The existing project slug is
+`OpenJarvis`, its GitHub.com trusted build system is linked, and the CI account
+already has submitter access to `test-signing` and `release-signing`. The ZIP
+configuration in this directory is installed as `windows-desktop`. The release
+certificate is still `CSR pending`; the production policy cannot sign until
+SignPath completes certificate issuance.
+
+For onboarding, dispatch **Desktop Build & Release** with `signing_test: true`.
+This builds x64 EXE/MSI and ARM64 EXE installers with the fixed `test-signing`
+policy, verifies their Authenticode signatures and timestamps, and uploads
+test-only workflow artifacts. It does not run the release publishing jobs.
+Only the temporary test runners trust the pinned public `test-certificate.cer`;
+production jobs retain their normal Windows certificate trust requirements.
+
 ## GitHub configuration
 
 | Name | Location | Value |
@@ -44,7 +58,7 @@ The existing SignPath organization is `OpenJarvis [OSS]`, ID
 | `SIGNPATH_ORGANIZATION_ID` | Actions variable | `f0a8257c-d9c7-47ef-a9d4-bcc1c9f46741` |
 | `SIGNPATH_PROJECT_SLUG` | Actions variable | Project slug from the account |
 | `SIGNPATH_SIGNING_POLICY_SLUG` | Actions variable | Production signing policy slug |
-| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Actions variable | Optional, defaults to project's artifact configuration |
+| `SIGNPATH_ARTIFACT_CONFIGURATION_SLUG` | Actions variable | `windows-desktop` |
 | `SIGNPATH_CERTIFICATE_THUMBPRINT` | Actions variable | Production certificate's SHA-1 thumbprint |
 
 The job needs `actions: read` and `contents: write`, in addition to the artifact
