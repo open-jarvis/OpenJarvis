@@ -8,13 +8,17 @@
 #   --no-bg-orchestrator   Skip the detached background orchestrator
 #   --minimal              Skip foreground model pull (no `qwen3.5:2b`)
 #   --force                Re-run all steps even if state file says done
+#   --main                 Install from the `main` branch instead of latest release tag
 #   --analytics            Consent to install and runtime usage analytics
 #   --no-analytics         Decline analytics without an interactive prompt
 #
 # Environment overrides:
-#   OPENJARVIS_HOME        Install dir (default: $HOME/.openjarvis)
-#   OPENJARVIS_REPO_URL    git repo URL (default: https://github.com/open-jarvis/OpenJarvis.git)
-#   OPENJARVIS_FORCE_WSL   Set 1 to force WSL detection (testing)
+#   OPENJARVIS_HOME           Install dir (default: $HOME/.openjarvis)
+#   OPENJARVIS_REPO_URL       git repo URL (default: https://github.com/open-jarvis/OpenJarvis.git)
+#   OPENJARVIS_REF            Explicit git tag/branch to install (default: latest vX.Y.Z release tag)
+#   OPENJARVIS_UV_VERSION     Pinned uv installer version (default: 0.13.15)
+#   OPENJARVIS_OLLAMA_VERSION Pinned Ollama version (default: 0.40.22)
+#   OPENJARVIS_FORCE_WSL      Set 1 to force WSL detection (testing)
 
 set -euo pipefail
 
@@ -22,6 +26,7 @@ set -euo pipefail
 SKIP_BG=0
 MINIMAL=0
 FORCE=0
+USE_MAIN=0
 ANALYTICS_ENABLED=0
 ANALYTICS_CHOICE=""
 for arg in "$@"; do
@@ -29,6 +34,7 @@ for arg in "$@"; do
         --no-bg-orchestrator) SKIP_BG=1 ;;
         --minimal) MINIMAL=1 ;;
         --force) FORCE=1 ;;
+        --main) USE_MAIN=1 ;;
         --analytics|--no-analytics)
             if [[ -n "$ANALYTICS_CHOICE" && "$ANALYTICS_CHOICE" != "$arg" ]]; then
                 echo "install.sh: --analytics and --no-analytics cannot be combined" >&2
@@ -231,6 +237,9 @@ fi
 # the root is ~/.openjarvis, so existing installs are untouched.
 OPENJARVIS_HOME="${OPENJARVIS_HOME:-$HOME/.openjarvis}"
 OPENJARVIS_REPO_URL="${OPENJARVIS_REPO_URL:-https://github.com/open-jarvis/OpenJarvis.git}"
+OPENJARVIS_REF="${OPENJARVIS_REF:-}"
+OPENJARVIS_UV_VERSION="${OPENJARVIS_UV_VERSION:-0.13.15}"
+OPENJARVIS_OLLAMA_VERSION="${OPENJARVIS_OLLAMA_VERSION:-0.40.22}"
 SRC_DIR="$OPENJARVIS_HOME/src"
 VENV_DIR="$OPENJARVIS_HOME/.venv"
 STATE_DIR="$OPENJARVIS_HOME/.state"
@@ -531,9 +540,31 @@ install_uv() {
         echo "    uv already installed"
         return 0
     fi
-    curl -LsSf https://astral.sh/uv/install.sh | sh
+    curl -LsSf "https://astral.sh/uv/${OPENJARVIS_UV_VERSION}/install.sh" | sh
     if ! command -v uv >/dev/null 2>&1; then
         export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+    fi
+}
+
+resolve_release_ref() {
+    if [[ "$USE_MAIN" -eq 1 ]]; then
+        echo "main"
+        return 0
+    fi
+    if [[ -n "$OPENJARVIS_REF" ]]; then
+        echo "$OPENJARVIS_REF"
+        return 0
+    fi
+    local latest_tag
+    latest_tag="$(
+        git ls-remote --tags --refs "$OPENJARVIS_REPO_URL" 'v[0-9]*' 2>/dev/null \
+            | sed -n 's|.*refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
+            | sed 's/^v//' \
+            | sort -t. -k1,1n -k2,2n -k3,3n \
+            | tail -n 1
+    )" || true
+    if [[ -n "$latest_tag" ]]; then
+        echo "v${latest_tag}"
     fi
 }
 
@@ -542,12 +573,19 @@ clone_repo() {
         echo "    repo already at $SRC_DIR"
         return 0
     fi
+    local target_ref
+    target_ref="$(resolve_release_ref)"
+    local -a branch_args=()
+    if [[ -n "$target_ref" ]]; then
+        echo "    target ref: $target_ref"
+        branch_args=(--branch "$target_ref")
+    fi
     # Keep commit/tag history for hatch-vcs. Local sources may themselves be
     # shallow and cannot safely serve a partial clone's lazy object fetches.
     if [[ "$OPENJARVIS_REPO_URL" == file://* || -e "$OPENJARVIS_REPO_URL" ]]; then
-        git clone "$OPENJARVIS_REPO_URL" "$SRC_DIR"
+        git clone "${branch_args[@]}" "$OPENJARVIS_REPO_URL" "$SRC_DIR"
     else
-        git clone --filter=blob:none "$OPENJARVIS_REPO_URL" "$SRC_DIR"
+        git clone --filter=blob:none "${branch_args[@]}" "$OPENJARVIS_REPO_URL" "$SRC_DIR"
     fi
 }
 
@@ -639,7 +677,7 @@ install_ollama() {
         echo "    ollama already installed"
         return 0
     fi
-    curl -fsSL https://ollama.com/install.sh | sh
+    curl -fsSL https://ollama.com/install.sh | OLLAMA_VERSION="$OPENJARVIS_OLLAMA_VERSION" sh
 }
 
 start_ollama() {
