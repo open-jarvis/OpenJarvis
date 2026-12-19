@@ -44,7 +44,7 @@ class MemoryHandle:
         if not MemoryRegistry.contains(key):
             raise RuntimeError(f"Memory backend '{key}' not available")
 
-        if key == "sqlite":
+        if key in ("sqlite", "hybrid"):
             self._backend = MemoryRegistry.create(
                 key,
                 db_path=self._config.memory.db_path,

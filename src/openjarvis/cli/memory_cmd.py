@@ -30,7 +30,7 @@ def _get_backend(backend_key: str | None = None):
             f"Available: {', '.join(MemoryRegistry.keys())}"
         )
 
-    if key == "sqlite":
+    if key in ("sqlite", "hybrid"):
         return MemoryRegistry.create(key, db_path=config.memory.db_path)
     return MemoryRegistry.create(key)
 
