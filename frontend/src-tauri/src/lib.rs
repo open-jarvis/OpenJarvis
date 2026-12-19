@@ -490,6 +490,8 @@ struct SetupStatus {
     detail: String,
     ollama_ready: bool,
     server_ready: bool,
+    /// True when this desktop process spawned and still owns the API server.
+    backend_owned: bool,
     model_ready: bool,
     error: Option<String>,
     /// "unconfigured" | "ollama" | "custom" — lets the setup UI choose
@@ -507,6 +509,7 @@ impl Default for SetupStatus {
             detail: "Choose where OpenJarvis should run models.".into(),
             ollama_ready: false,
             server_ready: false,
+            backend_owned: false,
             model_ready: false,
             error: None,
             source: "unconfigured".into(),
@@ -1455,6 +1458,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
                     s.detail =
                         format!("Connected to existing API server on port {}.", JARVIS_PORT,);
                     s.server_ready = true;
+                    s.backend_owned = false;
                     s.model_ready = true;
                     s.ollama_ready = true;
                     return;
@@ -1733,6 +1737,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
     {
         let mut s = status.lock().await;
         s.server_ready = true;
+        s.backend_owned = true;
         s.phase = "ready".into();
         s.detail = "All systems ready.".into();
     }
@@ -2382,17 +2387,31 @@ fn cloud_keys_for_inference(cfg: &InferenceConfig) -> Vec<(String, String)> {
     keys
 }
 
-async fn reload_cloud_keys_at(reload_url: &str, keys: Vec<(String, String)>) {
+async fn reload_cloud_keys_at(reload_url: &str, keys: Vec<(String, String)>) -> Result<(), String> {
     let key_map: serde_json::Map<String, serde_json::Value> = keys
         .into_iter()
         .map(|(key, value)| (key, serde_json::Value::String(value)))
         .collect();
-    let _ = reqwest::Client::new()
+    let response = reqwest::Client::new()
         .post(reload_url)
         .json(&serde_json::json!({ "keys": key_map }))
         .timeout(std::time::Duration::from_secs(10))
         .send()
-        .await;
+        .await
+        .map_err(|err| err.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "reload endpoint returned HTTP {}",
+            response.status()
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CloudKeySaveResult {
+    applied: bool,
+    message: Option<String>,
 }
 
 /// Hot-reload only a live server process launched and owned by this desktop
@@ -2402,9 +2421,9 @@ async fn reload_cloud_keys_for_owned_backend(
     backend: &SharedBackend,
     status: &SharedStatus,
     keys: Vec<(String, String)>,
-) {
+) -> CloudKeySaveResult {
     let reload_url = format!("http://127.0.0.1:{}/v1/cloud/reload", JARVIS_PORT);
-    reload_cloud_keys_for_owned_backend_at(backend, status, keys, &reload_url).await;
+    reload_cloud_keys_for_owned_backend_at(backend, status, keys, &reload_url).await
 }
 
 async fn reload_cloud_keys_for_owned_backend_at(
@@ -2412,22 +2431,52 @@ async fn reload_cloud_keys_for_owned_backend_at(
     status: &SharedStatus,
     keys: Vec<(String, String)>,
     reload_url: &str,
-) {
-    if !status.lock().await.server_ready {
-        return;
-    }
+) -> CloudKeySaveResult {
+    let server_ready = status.lock().await.server_ready;
 
     // Keep the manager lock for the request so stop/reset cannot kill our
     // child and let an unrelated process claim the port between the ownership
     // check and the credential POST.
     let mut manager = backend.lock().await;
-    let Some(handle) = manager.jarvis.as_mut() else {
-        return;
-    };
-    if !matches!(handle.child.try_wait(), Ok(None)) {
-        return;
+    let owned_child_running = manager
+        .jarvis
+        .as_mut()
+        .is_some_and(|handle| matches!(handle.child.try_wait(), Ok(None)));
+
+    if !server_ready {
+        let message = if owned_child_running {
+            "Saved, but the API server is still starting. Restart OpenJarvis if the key is not picked up."
+        } else {
+            "Saved; will be applied when the API server starts."
+        };
+        return CloudKeySaveResult {
+            applied: false,
+            message: Some(message.into()),
+        };
     }
-    reload_cloud_keys_at(reload_url, keys).await;
+
+    if !owned_child_running {
+        return CloudKeySaveResult {
+            applied: false,
+            message: Some(
+                "Saved, but the running API server was not started by this app. Restart OpenJarvis to apply cloud keys."
+                    .into(),
+            ),
+        };
+    }
+
+    match reload_cloud_keys_at(reload_url, keys).await {
+        Ok(()) => CloudKeySaveResult {
+            applied: true,
+            message: None,
+        },
+        Err(err) => CloudKeySaveResult {
+            applied: false,
+            message: Some(format!(
+                "Saved, but the running API server did not accept the key: {err}"
+            )),
+        },
+    }
 }
 
 /// Save a single cloud API key to secure desktop storage.
@@ -2437,20 +2486,18 @@ async fn save_cloud_key(
     key_value: String,
     backend: tauri::State<'_, SharedBackend>,
     status: tauri::State<'_, SharedStatus>,
-) -> Result<(), String> {
+) -> Result<CloudKeySaveResult, String> {
     let key_value = key_value.trim().to_string();
     secure_store_set(&key_name, &key_value)?;
 
     // Tell only our own ready child to hot-reload its cloud engine.  Posting to
     // a merely responsive port would disclose the raw key to a port squatter.
-    reload_cloud_keys_for_owned_backend(
+    Ok(reload_cloud_keys_for_owned_backend(
         backend.inner(),
         status.inner(),
         vec![(key_name, key_value)],
     )
-    .await;
-
-    Ok(())
+    .await)
 }
 
 /// Get which cloud providers have keys configured (without exposing values).
@@ -4261,7 +4308,7 @@ mod tests {
         setup_status.server_ready = true;
         let status = std::sync::Arc::new(tokio::sync::Mutex::new(setup_status));
 
-        reload_cloud_keys_for_owned_backend_at(
+        let result = reload_cloud_keys_for_owned_backend_at(
             &backend,
             &status,
             vec![("OPENAI_API_KEY".into(), "must-not-leak".into())],
@@ -4269,8 +4316,35 @@ mod tests {
         )
         .await;
 
+        assert!(!result.applied);
+        assert!(result
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not started by this app"));
         let error = listener.accept().unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test]
+    async fn saving_cloud_key_before_server_ready_reports_pending_apply() {
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(BackendManager::default()));
+        let status = std::sync::Arc::new(tokio::sync::Mutex::new(SetupStatus::default()));
+
+        let result = reload_cloud_keys_for_owned_backend_at(
+            &backend,
+            &status,
+            vec![("OPENAI_API_KEY".into(), "pending-key".into())],
+            "http://127.0.0.1:1/v1/cloud/reload",
+        )
+        .await;
+
+        assert!(!result.applied);
+        assert!(result
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("when the API server starts"));
     }
 
     #[tokio::test]

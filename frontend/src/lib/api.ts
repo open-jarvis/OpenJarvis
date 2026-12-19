@@ -17,6 +17,11 @@ export const isTauri = () => typeof window !== 'undefined' && !!window.__TAURI_I
 
 export type CloudKeyStatus = Record<string, boolean>;
 
+export interface CloudKeySaveResult {
+  applied: boolean;
+  message?: string | null;
+}
+
 export async function getCloudKeyStatus(): Promise<CloudKeyStatus> {
   if (!isTauri()) return {};
   try {
@@ -28,13 +33,13 @@ export async function getCloudKeyStatus(): Promise<CloudKeyStatus> {
   }
 }
 
-export async function saveCloudKey(keyName: string, keyValue: string): Promise<void> {
+export async function saveCloudKey(keyName: string, keyValue: string): Promise<CloudKeySaveResult> {
   if (!isTauri()) {
     throw new Error('Cloud API keys can be saved in the desktop app only.');
   }
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('save_cloud_key', { keyName, keyValue });
+    return await invoke<CloudKeySaveResult>('save_cloud_key', { keyName, keyValue });
   } catch (e: any) {
     throw new Error(e?.message ?? e ?? 'Failed to save cloud key');
   }
@@ -165,6 +170,7 @@ export interface SetupStatus {
   detail: string;
   ollama_ready: boolean;
   server_ready: boolean;
+  backend_owned: boolean;
   model_ready: boolean;
   error: string | null;
   source: 'unconfigured' | 'ollama' | 'custom';

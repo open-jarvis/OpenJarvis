@@ -8,6 +8,7 @@ import {
   preloadModel,
   isTauri,
   getCloudKeyStatus,
+  getSetupStatus,
   saveCloudKey,
 } from '../lib/api';
 
@@ -96,7 +97,9 @@ export function CommandPalette() {
   const [showKeys, setShowKeys] = useState<Record<string, boolean>>({});
   const [apiKeys, setApiKeys] = useState<Record<string, string>>({});
   const [cloudKeyStatus, setCloudKeyStatus] = useState<Record<string, boolean>>({});
+  const [cloudKeysActive, setCloudKeysActive] = useState(true);
   const [cloudKeyError, setCloudKeyError] = useState<string | null>(null);
+  const [cloudKeyNotice, setCloudKeyNotice] = useState<string | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -115,7 +118,9 @@ export function CommandPalette() {
       return;
     }
     try {
-      setCloudKeyStatus(await getCloudKeyStatus());
+      const [status, setup] = await Promise.all([getCloudKeyStatus(), getSetupStatus()]);
+      setCloudKeyStatus(status);
+      setCloudKeysActive(!setup || !setup.server_ready || setup.backend_owned);
       setCloudKeyError(null);
     } catch (e: any) {
       setCloudKeyError(e?.message || 'Failed to read cloud key status');
@@ -231,9 +236,13 @@ export function CommandPalette() {
     const keyValue = value.trim();
     setSavingKey(provider.envKey);
     setCloudKeyError(null);
+    setCloudKeyNotice(null);
 
     try {
-      await saveCloudKey(provider.envKey, keyValue);
+      const result = await saveCloudKey(provider.envKey, keyValue);
+      if (!result.applied && result.message) {
+        setCloudKeyNotice(result.message);
+      }
       setApiKeys((prev) => ({ ...prev, [provider.envKey]: '' }));
       await refreshCloudKeyStatus();
       useAppStore.getState().addLogEntry({
@@ -350,6 +359,11 @@ export function CommandPalette() {
         {tab === 'cloud' && cloudKeyError && (
           <div className="px-4 py-2 text-xs" style={{ color: 'var(--color-error)', background: 'rgba(220,38,38,0.05)' }}>
             {cloudKeyError}
+          </div>
+        )}
+        {tab === 'cloud' && cloudKeyNotice && (
+          <div className="px-4 py-2 text-xs" style={{ color: 'var(--color-warning)', background: 'color-mix(in srgb, var(--color-warning) 8%, transparent)' }}>
+            {cloudKeyNotice}
           </div>
         )}
 
@@ -474,6 +488,7 @@ export function CommandPalette() {
               {CLOUD_PROVIDERS.map((provider) => {
                 const key = apiKeys[provider.envKey] || '';
                 const hasSavedKey = !!cloudKeyStatus[provider.envKey];
+                const keyNotApplied = hasSavedKey && !cloudKeysActive;
                 const hasKey = hasSavedKey || !!key.trim();
                 const isVisible = showKeys[provider.envKey];
                 const isSaving = savingKey === provider.envKey;
@@ -481,9 +496,13 @@ export function CommandPalette() {
                 return (
                   <div key={provider.name} className="mb-4">
                     <div className="flex items-center gap-2 mb-2">
-                      <Cloud size={14} style={{ color: hasKey ? 'var(--color-success)' : 'var(--color-text-tertiary)' }} />
+                      <Cloud size={14} style={{ color: keyNotApplied ? 'var(--color-warning)' : hasKey ? 'var(--color-success)' : 'var(--color-text-tertiary)' }} />
                       <span className="text-xs font-medium" style={{ color: 'var(--color-text)' }}>{provider.name}</span>
-                      {hasKey && (
+                      {keyNotApplied ? (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded-full" style={{ background: 'color-mix(in srgb, var(--color-warning) 10%, transparent)', color: 'var(--color-warning)' }}>
+                          Saved - restart backend
+                        </span>
+                      ) : hasKey && (
                         <span className="text-[10px] px-1.5 py-0.5 rounded-full" style={{ background: 'color-mix(in srgb, var(--color-success) 10%, transparent)', color: 'var(--color-success)' }}>
                           Connected
                         </span>
@@ -499,7 +518,9 @@ export function CommandPalette() {
                           value={key}
                           onChange={(e) => setApiKeys((prev) => ({ ...prev, [provider.envKey]: e.target.value }))}
                           onBlur={() => handleKeyBlur(provider)}
-                          placeholder={hasSavedKey ? 'Saved in secure storage' : provider.envKey}
+                          placeholder={hasSavedKey
+                            ? (keyNotApplied ? 'Saved - restart backend' : 'Saved in secure storage')
+                            : provider.envKey}
                           disabled={!desktopKeyStorage || isSaving}
                           className="flex-1 text-xs px-2 py-1.5 bg-transparent outline-none font-mono"
                           style={{ color: 'var(--color-text)' }}
