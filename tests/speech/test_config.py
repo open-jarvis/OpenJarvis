@@ -10,6 +10,8 @@ def test_speech_config_defaults():
     assert cfg.language == ""
     assert cfg.device == "auto"
     assert cfg.compute_type == "float16"
+    assert cfg.hotwords == ""
+    assert cfg.vad_filter is False
 
 
 def test_jarvis_config_has_speech():
