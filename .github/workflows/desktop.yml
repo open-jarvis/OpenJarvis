@@ -98,13 +98,17 @@ jobs:
       # Release jobs still require a publicly trusted production certificate.
       - name: Trust the pinned test certificate on this runner
         shell: pwsh
+        timeout-minutes: 3
         run: |
-          $certificate = Get-PfxCertificate .github/signpath/test-certificate.cer
-          if ($certificate.Thumbprint -ne '5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13') {
+          $certificate = '.github/signpath/test-certificate.cer'
+          if ((Get-FileHash $certificate -Algorithm SHA256).Hash -ne 'D7456CD6B56A23272746C68201A3746F0B73FAC465C0D2663E60C0079D5767BE') {
             throw 'Unexpected SignPath test certificate'
           }
-          Import-Certificate -FilePath .github/signpath/test-certificate.cer -CertStoreLocation Cert:\CurrentUser\Root
-          Import-Certificate -FilePath .github/signpath/test-certificate.cer -CertStoreLocation Cert:\CurrentUser\TrustedPublisher
+          # The machine store avoids the interactive user-root trust dialog.
+          certutil -f -addstore Root $certificate
+          if ($LASTEXITCODE -ne 0) { throw 'Could not trust the test certificate' }
+          certutil -f -addstore TrustedPublisher $certificate
+          if ($LASTEXITCODE -ne 0) { throw 'Could not register the test publisher' }
 
       - name: Write test-only Tauri config
         shell: bash
