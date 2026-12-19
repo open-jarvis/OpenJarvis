@@ -59,19 +59,28 @@ def _load_keys() -> dict[str, str]:
                         val = val[1:-1]
                 keys[k.strip()] = val
     # Process env can override (e.g. during testing)
-    for name in (
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-        "OPENROUTER_API_KEY",
-        "MINIMAX_API_KEY",
-        "ATLASCLOUD_API_KEY",
-    ):
+    for name in CLOUD_KEY_NAMES:
         val = os.environ.get(name)
         if val:
             keys[name] = val
     return keys
+
+
+CLOUD_KEY_NAMES = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "MINIMAX_API_KEY",
+    "ATLASCLOUD_API_KEY",
+)
+
+
+def cloud_key_status() -> dict[str, bool]:
+    """Report which cloud provider keys are set, without exposing their values."""
+    keys = _load_keys()
+    return {name: bool(keys.get(name, "").strip()) for name in CLOUD_KEY_NAMES}
 
 
 def get_provider(model: str) -> str | None:
@@ -212,6 +221,24 @@ async def _stream_openai(
                     pass
 
 
+# Newer Claude models reject sampling parameters: Opus 4.7+ and the 5-series
+# return a 400 for any ``temperature``, and Sonnet 5.5 / Haiku 5.5 for any
+# non-default value. Omit it for these and let the model use its default.
+_ANTHROPIC_NO_TEMPERATURE_PREFIXES = (
+    "claude-opus-4-7",
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+    "claude-fable-",
+    "claude-mythos-",
+)
+
+
+def _anthropic_accepts_temperature(model: str) -> bool:
+    return not model.startswith(_ANTHROPIC_NO_TEMPERATURE_PREFIXES)
+
+
 async def _stream_anthropic(
     model: str,
     messages: Sequence[Message],
@@ -228,9 +255,10 @@ async def _stream_anthropic(
         "model": model,
         "messages": chat_msgs,
         "max_tokens": max_tokens,
-        "temperature": temperature,
         "stream": True,
     }
+    if _anthropic_accepts_temperature(model):
+        payload["temperature"] = temperature
     if system_text:
         payload["system"] = system_text
 
