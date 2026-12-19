@@ -120,7 +120,6 @@ jobs:
           import { resolve } from 'node:path';
           const config = {
             version: '0.0.0',
-            productName: 'OpenJarvis Signing Test',
             bundle: {
               createUpdaterArtifacts: false,
               externalBin: ['binaries/ollama'],
@@ -147,6 +146,7 @@ jobs:
           SIGNPATH_SIGNING_POLICY_SLUG: test-signing
           SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: windows-desktop
           SIGNPATH_CERTIFICATE_THUMBPRINT: 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
+          SIGNPATH_PRODUCT_VERSION: '0.0.0'
           SIGNPATH_ACTION_DIRECTORY: ${{ github.workspace }}/.signpath-action
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
         with:
@@ -770,6 +770,7 @@ jobs:
           SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
           SIGNPATH_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
           SIGNPATH_ACTION_DIRECTORY: ${{ github.workspace }}/.signpath-action
+          SIGNPATH_PRODUCT_VERSION: ${{ steps.release-info.outputs.tauri_version }}
           # tauri-action runs beforeBuildCommand (npm run build:tauri -> vite
           # build), which requires this at build time (#587). Strict for
           # releases: a missing/empty secret fails the build by design.
@@ -780,7 +781,10 @@ jobs:
           releaseId: ${{ needs.clean-release.outputs.stable_release_id }}
           tagName: ${{ steps.release-info.outputs.tag }}
           releaseName: ${{ steps.release-info.outputs.name }}
-          releaseBody: 'Desktop application built from ${{ github.sha }}'
+          releaseBody: |
+            Desktop application built from ${{ github.sha }}
+
+            [Code signing policy](https://github.com/open-jarvis/OpenJarvis/blob/${{ github.sha }}/docs/code-signing.md)
           # Publish stable builds only after every platform and updater
           # manifest has passed verification.
           releaseDraft: ${{ startsWith(github.ref, 'refs/tags/desktop-v') }}

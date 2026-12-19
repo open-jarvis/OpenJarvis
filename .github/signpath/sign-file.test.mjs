@@ -17,6 +17,7 @@ function fixture(t) {
     SIGNPATH_PROJECT_SLUG: 'test-project',
     SIGNPATH_SIGNING_POLICY_SLUG: 'test-policy',
     SIGNPATH_CERTIFICATE_THUMBPRINT: 'test-thumbprint',
+    SIGNPATH_PRODUCT_VERSION: '1.2.3',
     SIGNPATH_ACTION_DIRECTORY: folder,
     GITHUB_TOKEN: 'test-github-token',
     RUNNER_TEMP: folder,
@@ -37,6 +38,7 @@ function fixture(t) {
     if (command === process.execPath) {
       assert.equal(options.env['INPUT_GITHUB-ARTIFACT-ID'], '42');
       assert.equal(options.env['INPUT_PROJECT-SLUG'], env.SIGNPATH_PROJECT_SLUG);
+      assert.equal(options.env.INPUT_PARAMETERS, 'version: "1.2.3"');
       writeFileSync(join(options.env['INPUT_OUTPUT-ARTIFACT-DIRECTORY'], basename(source)), 'signed bytes');
     } else {
       assert.equal(command, 'pwsh');

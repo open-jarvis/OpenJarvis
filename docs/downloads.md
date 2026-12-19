@@ -35,6 +35,9 @@ processing happens on your local machine — the app connects to the backend you
 !!! tip "All releases"
     Browse all versions on the [GitHub Releases](https://github.com/open-jarvis/OpenJarvis/releases) page.
 
+See the [Code signing policy](code-signing.md) for Windows signing status,
+release approval, and privacy information.
+
 ### macOS: "app is damaged" fix
 
 macOS Gatekeeper quarantines apps downloaded from the internet that aren't notarized

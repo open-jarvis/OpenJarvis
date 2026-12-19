@@ -21,6 +21,7 @@ export async function signFile(path, {
   for (const name of [
     'SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_PROJECT_SLUG',
     'SIGNPATH_SIGNING_POLICY_SLUG', 'SIGNPATH_CERTIFICATE_THUMBPRINT',
+    'SIGNPATH_PRODUCT_VERSION',
     'SIGNPATH_ACTION_DIRECTORY', 'RUNNER_TEMP', 'GITHUB_TOKEN',
   ]) {
     if (!env[name]) throw new Error(`Missing ${name}`);
@@ -44,6 +45,7 @@ export async function signFile(path, {
         'INPUT_PROJECT-SLUG': env.SIGNPATH_PROJECT_SLUG,
         'INPUT_SIGNING-POLICY-SLUG': env.SIGNPATH_SIGNING_POLICY_SLUG,
         'INPUT_ARTIFACT-CONFIGURATION-SLUG': env.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG || '',
+        INPUT_PARAMETERS: `version: ${JSON.stringify(env.SIGNPATH_PRODUCT_VERSION)}`,
         'INPUT_GITHUB-ARTIFACT-ID': String(id),
         'INPUT_GITHUB-TOKEN': env.GITHUB_TOKEN,
         'INPUT_WAIT-FOR-COMPLETION': 'true',

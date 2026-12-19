@@ -7,6 +7,8 @@ the pinned official SignPath action. SignPath retrieves the artifact from GitHub
 and verifies its build origin. A signed file replaces the original only after
 Windows verifies its certificate, timestamp, and expected certificate thumbprint.
 Tauri then generates updater signatures over the final Authenticode-signed bytes.
+The artifact configuration also requires the `OpenJarvis` product name and the
+build's Tauri product version for PE files, and a versioned OpenJarvis MSI name.
 
 ## Account setup
 
@@ -42,6 +44,10 @@ already has submitter access to `test-signing` and `release-signing`. The ZIP
 configuration in this directory is installed as `windows-desktop`. The release
 certificate is still `CSR pending`; the production policy cannot sign until
 SignPath completes certificate issuance.
+Both signing policies require the linked GitHub trusted build system, verify the
+repository origin, and restrict build definitions to `.github/workflows/desktop.yml`.
+The production policy retains its required manual approval by Elliot Slusky.
+Approve each request in SignPath while the release build waits for completion.
 
 For onboarding, dispatch **Desktop Build & Release** with `signing_test: true`.
 This builds x64 EXE/MSI and ARM64 EXE installers with the fixed `test-signing`
@@ -79,7 +85,7 @@ npm test
 The hook tests cover successful replacement, signing failure, wrong/untrusted
 certificate rejection, missing signed output, configuration errors, and artifact
 upload failure. The real SignPath submission still requires account access and
-a configured CI token.
+the configured CI token; use the `signing_test` dispatch for end-to-end validation.
 
 ## Scope
 
