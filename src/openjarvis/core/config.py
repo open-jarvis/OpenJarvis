@@ -1258,6 +1258,7 @@ class TelegramChannelConfig:
     bot_token: str = ""
     allowed_chat_ids: str = ""
     parse_mode: str = "Markdown"
+    max_document_size_bytes: int = 50 * 1024 * 1024
 
 
 @dataclass(slots=True)
