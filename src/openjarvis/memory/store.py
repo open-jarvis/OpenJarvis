@@ -191,6 +191,15 @@ class FactStore(ABC):
             for text in texts
         )
 
+    def remove_matching(self, texts: Iterable[str]) -> int:
+        """Remove facts whose text matches any entry in *texts* (case-insensitive).
+
+        Returns the count of removed facts. Third-party stores that do not
+        support targeted deletion inherit a no-op default.
+        """
+        del texts
+        return 0
+
     def promote_reviewed(self, index: int, expected_text: str) -> bool:
         """Promote the reviewed fact at *index* when it still matches.
 
@@ -348,6 +357,24 @@ class LocalFactStore(FactStore):
 
     def add_with_trust(self, text: str, source: str = "", trust: str = "") -> bool:
         return self.add(text, source=source, trust=trust)
+
+    def remove_matching(self, texts: Iterable[str]) -> int:
+        """Atomically remove any stored facts matching *texts* (case-insensitive)."""
+        targets = {
+            t.strip().lower()
+            for t in texts
+            if isinstance(t, str) and t.strip()
+        }
+        if not targets:
+            return 0
+        with self._lock, _cross_process_lock(self._lock_path()):
+            self._sync_from_disk_locked()
+            kept = [f for f in self._facts if f.text.strip().lower() not in targets]
+            removed = len(self._facts) - len(kept)
+            if removed:
+                self._facts = kept
+                self._flush()
+            return removed
 
     def set_trust(self, index: int, trust: str) -> bool:
         trust = (trust or "").strip().lower()

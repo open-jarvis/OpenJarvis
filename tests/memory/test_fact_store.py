@@ -537,3 +537,15 @@ def test_load_configured_facts_skips_disabled_memory():
     config = SimpleNamespace(memory=SimpleNamespace(enabled=False))
 
     assert load_configured_facts(config) == []
+
+
+def test_remove_matching_deletes_case_insensitive_and_persists(tmp_path):
+    path = tmp_path / "facts.jsonl"
+    store = LocalFactStore(path)
+    store.add("Prefers petrol for UI")
+    store.add("Lives in Lisbon")
+
+    removed = store.remove_matching(["prefers petrol for ui", "nonexistent"])
+
+    assert removed == 1
+    assert [f.text for f in LocalFactStore(path).list()] == ["Lives in Lisbon"]

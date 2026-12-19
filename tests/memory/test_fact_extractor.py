@@ -103,3 +103,30 @@ def test_filters_non_fact_tokens():
     engine = FakeEngine('["none", "N/A", "Real fact"]')
     extractor = FactExtractor(engine, "m")
     assert extractor.extract("x", "y") == ["Real fact"]
+
+
+def test_extract_updates_supersedes_only_matching_existing_facts():
+    engine = FakeEngine(
+        '{"add": ["Prefers dark blue for UI"], '
+        '"supersede": ["prefers petrol for ui", "Fabricated unrelated fact"]}'
+    )
+    extractor = FactExtractor(engine, "m")
+    add, supersede = extractor.extract_updates(
+        "Now I prefer dark blue for UI",
+        "Updated.",
+        existing_facts=["Prefers petrol for UI", "Lives in Lisbon"],
+    )
+    assert add == ["Prefers dark blue for UI"]
+    assert supersede == ["Prefers petrol for UI"]
+
+
+def test_extract_updates_falls_back_to_array_response():
+    engine = FakeEngine('["User works at Acme"]')
+    extractor = FactExtractor(engine, "m")
+    add, supersede = extractor.extract_updates(
+        "I joined Acme",
+        "Congrats!",
+        existing_facts=["Prefers dark blue for UI"],
+    )
+    assert add == ["User works at Acme"]
+    assert supersede == []
