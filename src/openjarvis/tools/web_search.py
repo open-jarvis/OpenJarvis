@@ -76,6 +76,10 @@ YOUCOM_USER_AGENT = (
     f"openjarvis/{__version__} youdotcom-integration/open-jarvis-openjarvis"
 )
 
+# ddgs scrapes public search pages, so one attempt can come back empty for a query
+# that succeeds seconds later.
+DDGS_ATTEMPTS = 2
+
 _MAX_FETCH_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 
@@ -633,15 +637,43 @@ class WebSearchTool(BaseTool):
         return text
 
     def _duckduckgo_search(self, query: str, max_results: int) -> str:
-        """Search using DuckDuckGo as fallback."""
+        """Search using DuckDuckGo as fallback.
+
+        An empty or failed attempt is repeated, up to :data:`DDGS_ATTEMPTS` in
+        total. Returns an empty string when there were no results, and raises
+        only if every attempt failed.
+        """
         from ddgs import DDGS
 
         ddgs = DDGS()
-        raw_results = list(ddgs.text(query, max_results=max_results))
+        raw_results: list[dict[str, Any]] = []
+        found_nothing = False
+        error: Exception | None = None
+        for _ in range(DDGS_ATTEMPTS):
+            try:
+                raw_results = list(ddgs.text(query, max_results=max_results))
+            except Exception as exc:
+                # ddgs raises its base exception for an empty result set, so
+                # the message is all that tells it apart from a real failure.
+                if str(exc) != "No results found.":
+                    logger.debug("ddgs search failed: %s", exc)
+                    error = exc
+                    continue
+            if raw_results:
+                break
+            found_nothing = True
+
+        if error is not None and not raw_results and not found_nothing:
+            raise error
+
         results = []
         for r in raw_results:
             title = r.get("title", "Untitled")
             url = r.get("href", "")
+            if not self._is_url(url):
+                # Brave hides its result links behind relative redirects, which
+                # nobody can open. The text is still worth returning.
+                url = "unavailable"
             snippet = r.get("body", "")
             results.append(f"### {title}\nSource: {url}\nSummary: {snippet}")
 
