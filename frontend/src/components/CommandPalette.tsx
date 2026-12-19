@@ -80,6 +80,15 @@ const CLOUD_PROVIDERS: CloudProvider[] = [
       { id: 'atlascloud/Qwen/Qwen3-235B-A22B-Instruct-2507', desc: 'Qwen3 235B via Atlas Cloud' },
     ],
   },
+  {
+    name: 'Fluence',
+    envKey: 'FLUENCE_API_KEY',
+    models: [
+      { id: 'fluence/openai/gpt-oss-120b', desc: 'gpt-oss 120B via Fluence' },
+      { id: 'fluence/deepseek/deepseek-v4-flash', desc: 'DeepSeek V4 Flash via Fluence' },
+      { id: 'fluence/qwen/qwen3.8-27b', desc: 'Qwen3.8 27B via Fluence' },
+    ],
+  },
 ];
 
 type Tab = 'installed' | 'catalogue' | 'cloud';
