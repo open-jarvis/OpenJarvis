@@ -273,6 +273,7 @@ export const useAppStore = create<AppState>((set, get) => {
   const convList = Object.values(initial.conversations).sort(
     (a, b) => b.updatedAt - a.updatedAt,
   );
+  const settings = loadSettings();
 
   return {
     conversations: convList,
@@ -285,11 +286,11 @@ export const useAppStore = create<AppState>((set, get) => {
 
     models: [],
     modelsLoading: true,
-    selectedModel: '',
+    selectedModel: settings.defaultModel || '',
     serverInfo: null,
     savings: null,
 
-    settings: loadSettings(),
+    settings,
 
     commandPaletteOpen: false,
     sidebarOpen: true,
@@ -508,15 +509,26 @@ export const useAppStore = create<AppState>((set, get) => {
         if (!state.selectedModel || currentIsBad || currentMissing) {
           // Prefer a real chat model. If none exist, clear a bad/missing
           // selection rather than keeping an embed-only id that 400s on chat.
+          // Do not overwrite the saved default with an empty transient list.
+          if (!preferred) {
+            return { models, selectedModel: preferred };
+          }
+          const updatedSettings = { ...state.settings, defaultModel: preferred };
+          saveSettings(updatedSettings);
           return {
             models,
             selectedModel: preferred,
+            settings: updatedSettings,
           };
         }
         return { models };
       }),
     setModelsLoading: (loading: boolean) => set({ modelsLoading: loading }),
-    setSelectedModel: (model: string) => set({ selectedModel: model }),
+    setSelectedModel: (model: string) => {
+      const updatedSettings = { ...get().settings, defaultModel: model };
+      saveSettings(updatedSettings);
+      set({ selectedModel: model, settings: updatedSettings });
+    },
     setServerInfo: (info: ServerInfo | null) => set({ serverInfo: info }),
     setSavings: (data: SavingsData | null) => set({ savings: data }),
     incrementSavings: (usage: TokenUsage) => {

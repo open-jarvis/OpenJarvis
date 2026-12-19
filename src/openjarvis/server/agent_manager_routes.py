@@ -342,9 +342,53 @@ def _parse_param_count(model_name: str) -> float:
 _CLOUD_PREFIXES = ("gpt-", "claude-", "gemini-", "o1-", "o3-", "o4-")
 
 
+def _unwrap_engine(engine: Any) -> Any:
+    """Peel telemetry/guardrail wrappers to reach the routing engine."""
+    from openjarvis.security.guardrails import GuardrailsEngine
+    from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
+
+    current = engine
+    while True:
+        if isinstance(current, InstrumentedEngine):
+            current = current._inner
+        elif isinstance(current, GuardrailsEngine):
+            current = current._engine
+        else:
+            return current
+
+
+def _local_model_ids(engine: Any, model_ids: list[str]) -> list[str]:
+    """Return the subset of *model_ids* owned by non-cloud engines.
+
+    A ``MultiEngine`` merges local and cloud catalogs (for example NVIDIA NIM
+    ids such as ``bigcode/starcoder2-15b``). Those ids are valid when chosen
+    explicitly, but they must not win the local recommendation heuristic.
+    """
+    try:
+        current = _unwrap_engine(engine)
+    except Exception:
+        return list(model_ids)
+    if getattr(current, "is_cloud", False) is True:
+        return []
+    engines = getattr(current, "_engines", None)
+    if isinstance(engines, (list, tuple)) and hasattr(current, "engine_key_for"):
+        owners = dict(engines)
+        local: list[str] = []
+        for model in model_ids:
+            key = current.engine_key_for(model)
+            owner = owners.get(key) if key is not None else None
+            if owner is not None and getattr(owner, "is_cloud", False) is True:
+                continue
+            local.append(model)
+        return local
+    return list(model_ids)
+
+
 def _pick_recommended_model(
     model_ids: list[str],
     configured: str = "",
+    *,
+    local_model_ids: list[str] | None = None,
 ) -> dict[str, str]:
     """Pick the model a fresh UI session should start with.
 
@@ -358,15 +402,16 @@ def _pick_recommended_model(
     """
     if configured and configured in model_ids and not is_embed_only_model(configured):
         return {"model": configured, "reason": "Configured default model"}
+    candidates = local_model_ids if local_model_ids is not None else model_ids
     local = [
         m
-        for m in model_ids
+        for m in candidates
         if not any(m.startswith(p) for p in _CLOUD_PREFIXES)
         and not is_embed_only_model(m)
     ]
     if not local:
         # Fall back to any non-cloud model, still skipping embedders.
-        local = [m for m in model_ids if not is_embed_only_model(m)]
+        local = [m for m in candidates if not is_embed_only_model(m)]
     if not local:
         # Never recommend an embed-only model — chat would 400.
         return {
@@ -2369,11 +2414,16 @@ def create_agent_manager_router(
             models = engine.list_models()
         except Exception:
             models = []
-        # Without the configured model, a cloud catalog merged into the list
-        # (e.g. NVIDIA NIM ids such as "bigcode/starcoder2-15b", which carry no
-        # ":<n>b" size tag) could be picked as the "second-largest local" model.
+        # A cloud catalog merged into the list (e.g. NVIDIA NIM ids such as
+        # "bigcode/starcoder2-15b", which carry no ":<n>b" size tag) must not
+        # be picked as the "second-largest local" model.
         configured = getattr(request.app.state, "model", "") or ""
-        return _pick_recommended_model(models, configured)
+        local_models = _local_model_ids(engine, models)
+        return _pick_recommended_model(
+            models,
+            configured,
+            local_model_ids=local_models or None,
+        )
 
     # ── Tools & credentials ──────────────────────────────────
 
