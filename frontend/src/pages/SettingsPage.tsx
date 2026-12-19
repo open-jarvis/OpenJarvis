@@ -29,6 +29,7 @@ import {
   setInferenceSource,
   getCloudKeyStatus,
   saveCloudKey,
+  getSetupStatus,
   fetchToolCredentialStatus,
   saveToolCredentials,
   deleteToolCredential,
@@ -75,6 +76,8 @@ function ApiKeyInput({
   const [saved, setSaved] = useState(false);
   const [hasKey, setHasKey] = useState(false);
   const [error, setError] = useState('');
+  const [applyNotice, setApplyNotice] = useState('');
+  const [attachedToForeignServer, setAttachedToForeignServer] = useState(false);
   const desktopKeyStorage = isTauri();
   const serverToolStorage = !desktopKeyStorage && !!toolName;
   const canManage = desktopKeyStorage || serverToolStorage;
@@ -85,12 +88,18 @@ function ApiKeyInput({
       return;
     }
     try {
-      const status = desktopKeyStorage
-        ? await getCloudKeyStatus()
-        : await fetchToolCredentialStatus(toolName!);
-      setHasKey(!!status[keyName]);
+      if (desktopKeyStorage) {
+        const [status, setup] = await Promise.all([getCloudKeyStatus(), getSetupStatus()]);
+        setHasKey(!!status[keyName]);
+        setAttachedToForeignServer(!!setup && setup.server_ready && !setup.backend_owned);
+      } else {
+        const status = await fetchToolCredentialStatus(toolName!);
+        setHasKey(!!status[keyName]);
+        setAttachedToForeignServer(false);
+      }
     } catch {
       setHasKey(false);
+      setAttachedToForeignServer(false);
     }
   }, [canManage, desktopKeyStorage, keyName, toolName]);
 
@@ -104,9 +113,11 @@ function ApiKeyInput({
     const next = v.trim();
     if (!next) return;
     setError('');
+    setApplyNotice('');
     try {
       if (desktopKeyStorage) {
-        await saveCloudKey(keyName, next);
+        const result = await saveCloudKey(keyName, next);
+        if (!result.applied && result.message) setApplyNotice(result.message);
       } else if (toolName) {
         await saveToolCredentials(toolName, { [keyName]: next });
       } else {
@@ -124,6 +135,7 @@ function ApiKeyInput({
 
   const remove = async () => {
     setError('');
+    setApplyNotice('');
     try {
       if (desktopKeyStorage) {
         await saveCloudKey(keyName, '');
@@ -142,46 +154,67 @@ function ApiKeyInput({
     }
   };
 
+  const notice = applyNotice || (
+    hasKey && attachedToForeignServer
+      ? 'Saved in secure storage, but the current API server was not started by this app. Restart OpenJarvis to apply cloud keys.'
+      : ''
+  );
+
   return (
-    <div className="flex items-center gap-2">
-      <input
-        type="password"
-        value={value}
-        onChange={e => setValue(e.target.value)}
-        onBlur={() => { if (value.trim()) void save(value); }}
-        placeholder={hasKey ? (desktopKeyStorage ? 'Saved in secure storage' : 'Saved by local server') : placeholder}
-        disabled={!canManage}
-        className="w-48 px-2 py-1 rounded text-xs"
-        style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
-      {hasKey && (
-        <button
-          onClick={() => void remove()}
-          className="px-2 py-1 rounded text-[10px] cursor-pointer"
-          style={{ color: 'var(--color-error)', border: '1px solid var(--color-error)' }}
-        >
-          Remove
-        </button>
+    <div className="flex flex-col items-end gap-1">
+      <div className="flex items-center gap-2">
+        <input
+          type="password"
+          value={value}
+          onChange={e => setValue(e.target.value)}
+          onBlur={() => { if (value.trim()) void save(value); }}
+          placeholder={hasKey
+            ? (desktopKeyStorage
+              ? (attachedToForeignServer ? 'Saved - restart backend' : 'Saved in secure storage')
+              : 'Saved by local server')
+            : placeholder}
+          disabled={!canManage}
+          className="w-48 px-2 py-1 rounded text-xs"
+          style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
+        {hasKey && (
+          <button
+            onClick={() => void remove()}
+            className="px-2 py-1 rounded text-[10px] cursor-pointer"
+            style={{ color: 'var(--color-error)', border: '1px solid var(--color-error)' }}
+          >
+            Remove
+          </button>
+        )}
+        {saved && <span className="text-[10px]" style={{ color: 'var(--color-success)' }}>Saved</span>}
+        {error && <span className="text-[10px]" style={{ color: 'var(--color-error)' }}>{error}</span>}
+      </div>
+      {notice && (
+        <span className="text-[10px] max-w-xs text-right" style={{ color: 'var(--color-warning)' }}>
+          {notice}
+        </span>
       )}
-      {saved && <span className="text-[10px]" style={{ color: 'var(--color-success)' }}>Saved</span>}
-      {error && <span className="text-[10px]" style={{ color: 'var(--color-error)' }}>{error}</span>}
     </div>
   );
 }
 
 function CloudProviderStatus({ label, keyName }: { label: string; keyName: string }) {
   const [hasKey, setHasKey] = useState(false);
+  const [attachedToForeignServer, setAttachedToForeignServer] = useState(false);
   const desktopKeyStorage = isTauri();
 
   const refresh = useCallback(async () => {
     if (!desktopKeyStorage) {
       setHasKey(false);
+      setAttachedToForeignServer(false);
       return;
     }
     try {
-      const status = await getCloudKeyStatus();
+      const [status, setup] = await Promise.all([getCloudKeyStatus(), getSetupStatus()]);
       setHasKey(!!status[keyName]);
+      setAttachedToForeignServer(!!setup && setup.server_ready && !setup.backend_owned);
     } catch {
       setHasKey(false);
+      setAttachedToForeignServer(false);
     }
   }, [desktopKeyStorage, keyName]);
 
@@ -191,11 +224,19 @@ function CloudProviderStatus({ label, keyName }: { label: string; keyName: strin
     return () => window.removeEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
   }, [refresh]);
 
+  const notApplied = hasKey && attachedToForeignServer;
+
   return (
-    <span className="flex items-center gap-1 text-xs" style={{ color: 'var(--color-text-secondary)' }}>
+    <span
+      className="flex items-center gap-1 text-xs"
+      style={{ color: 'var(--color-text-secondary)' }}
+      title={notApplied ? 'Saved, but not applied to the running API server. Restart OpenJarvis.' : undefined}
+    >
       <span style={{
         width: 6, height: 6, borderRadius: '50%', display: 'inline-block',
-        background: hasKey ? 'var(--color-success)' : 'var(--color-text-tertiary)',
+        background: notApplied
+          ? 'var(--color-warning)'
+          : hasKey ? 'var(--color-success)' : 'var(--color-text-tertiary)',
       }} />
       {label}
     </span>
