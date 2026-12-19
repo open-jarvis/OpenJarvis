@@ -43,7 +43,7 @@ class TestScanResultDataclass:
             assert r.status == status
 
     def test_platform_values(self) -> None:
-        for plat in ("darwin", "linux", "all"):
+        for plat in ("darwin", "linux", "win32", "all"):
             r = ScanResult(name="x", status="ok", message="", platform=plat)
             assert r.platform == plat
 
@@ -109,17 +109,20 @@ class TestMDM:
 
 class TestCloudSync:
     def test_no_agents(self) -> None:
-        """pgrep returns non-zero → no sync agents running."""
+        """No sync agents running."""
         scanner = PrivacyScanner()
-        with patch(
-            "subprocess.run",
-            return_value=_make_proc(returncode=1, stdout=""),
+        with (
+            patch("sys.platform", "linux"),
+            patch(
+                "subprocess.run",
+                return_value=_make_proc(returncode=1, stdout=""),
+            ),
         ):
             result = scanner.check_cloud_sync_agents()
         assert result.status == "ok"
 
     def test_dropbox_running(self) -> None:
-        """pgrep returns 0 when Dropbox is in the command."""
+        """Dropbox process detected."""
         scanner = PrivacyScanner()
 
         def _pgrep_side_effect(cmd, **kwargs):
@@ -127,7 +130,10 @@ class TestCloudSync:
                 return _make_proc(returncode=0, stdout="1234")
             return _make_proc(returncode=1, stdout="")
 
-        with patch("subprocess.run", side_effect=_pgrep_side_effect):
+        with (
+            patch("sys.platform", "linux"),
+            patch("subprocess.run", side_effect=_pgrep_side_effect),
+        ):
             result = scanner.check_cloud_sync_agents()
         assert result.status == "warn"
 
@@ -142,7 +148,10 @@ class TestNetworkExposure:
         """Only localhost bindings -> ok."""
         scanner = PrivacyScanner()
         lsof_out = "ollama 1234 user IPv4 TCP 127.0.0.1:11434 (LISTEN)\n"
-        with patch("subprocess.run", return_value=_make_proc(stdout=lsof_out)):
+        with (
+            patch("sys.platform", "darwin"),
+            patch("subprocess.run", return_value=_make_proc(stdout=lsof_out)),
+        ):
             result = scanner.check_network_exposure()
         assert result.status == "ok"
 
@@ -150,7 +159,33 @@ class TestNetworkExposure:
         """A port bound to * -> warn with port in message."""
         scanner = PrivacyScanner()
         lsof_out = "ollama 1234 user IPv4 TCP *:11434 (LISTEN)\n"
-        with patch("subprocess.run", return_value=_make_proc(stdout=lsof_out)):
+        with (
+            patch("sys.platform", "darwin"),
+            patch("subprocess.run", return_value=_make_proc(stdout=lsof_out)),
+        ):
+            result = scanner.check_network_exposure()
+        assert result.status == "warn"
+        assert "11434" in result.message
+
+    def test_windows_no_exposed_ports(self) -> None:
+        """Windows netstat shows only localhost bindings."""
+        scanner = PrivacyScanner()
+        netstat_out = "  TCP    127.0.0.1:11434    0.0.0.0:0    LISTENING    1234\n"
+        with (
+            patch("sys.platform", "win32"),
+            patch("subprocess.run", return_value=_make_proc(stdout=netstat_out)),
+        ):
+            result = scanner.check_network_exposure()
+        assert result.status == "ok"
+
+    def test_windows_exposed_port(self) -> None:
+        """Windows netstat shows a wildcard binding."""
+        scanner = PrivacyScanner()
+        netstat_out = "  TCP    0.0.0.0:11434    0.0.0.0:0    LISTENING    1234\n"
+        with (
+            patch("sys.platform", "win32"),
+            patch("subprocess.run", return_value=_make_proc(stdout=netstat_out)),
+        ):
             result = scanner.check_network_exposure()
         assert result.status == "warn"
         assert "11434" in result.message
@@ -210,9 +245,12 @@ class TestScreenRecording:
     def test_none_running(self) -> None:
         """No screen-recording processes -> ok."""
         scanner = PrivacyScanner()
-        with patch(
-            "subprocess.run",
-            return_value=_make_proc(returncode=1, stdout=""),
+        with (
+            patch("sys.platform", "darwin"),
+            patch(
+                "subprocess.run",
+                return_value=_make_proc(returncode=1, stdout=""),
+            ),
         ):
             result = scanner.check_screen_recording()
         assert result.status == "ok"
@@ -226,7 +264,10 @@ class TestScreenRecording:
                 return _make_proc(returncode=0, stdout="5678")
             return _make_proc(returncode=1, stdout="")
 
-        with patch("subprocess.run", side_effect=_pgrep_side_effect):
+        with (
+            patch("sys.platform", "darwin"),
+            patch("subprocess.run", side_effect=_pgrep_side_effect),
+        ):
             result = scanner.check_screen_recording()
         assert result.status == "warn"
 
@@ -240,20 +281,21 @@ class TestPlatformFiltering:
     def test_run_all_filters_to_current_platform(self) -> None:
         """run_all() returns only current-platform + 'all' checks."""
         scanner = PrivacyScanner()
-        current_plat = "darwin" if sys.platform == "darwin" else "linux"
-        other_plat = "linux" if current_plat == "darwin" else "darwin"
+        current_plat = sys.platform if sys.platform in ("darwin", "win32") else "linux"
+        other_plats = {"darwin", "linux", "win32"} - {current_plat}
 
         with patch.object(scanner, "_get_all_checks") as mock_get:
             darwin_ck = MagicMock(return_value=ScanResult("d", "ok", "msg", "darwin"))
             linux_ck = MagicMock(return_value=ScanResult("l", "ok", "msg", "linux"))
+            win32_ck = MagicMock(return_value=ScanResult("w", "ok", "msg", "win32"))
             all_ck = MagicMock(return_value=ScanResult("a", "ok", "msg", "all"))
 
-            mock_get.return_value = [darwin_ck, linux_ck, all_ck]
+            mock_get.return_value = [darwin_ck, linux_ck, win32_ck, all_ck]
             results = scanner.run_all()
 
         result_platforms = {r.platform for r in results}
-        assert other_plat not in result_platforms
-        assert "all" in result_platforms or current_plat in result_platforms
+        assert not (other_plats & result_platforms)
+        assert result_platforms == {current_plat, "all"}
 
 
 # ---------------------------------------------------------------------------
@@ -266,14 +308,20 @@ class TestRemoteAccess:
 
     def test_no_remote_access(self) -> None:
         scanner = PrivacyScanner()
-        with patch.object(scanner, "_run") as mock_run:
+        with (
+            patch("sys.platform", "linux"),
+            patch.object(scanner, "_run") as mock_run,
+        ):
             mock_run.return_value = CompletedProcess([], 1, stdout="", stderr="")
             result = scanner.check_remote_access()
         assert result.status == "ok"
 
     def test_xrdp_running(self) -> None:
         scanner = PrivacyScanner()
-        with patch.object(scanner, "_run") as mock_run:
+        with (
+            patch("sys.platform", "linux"),
+            patch.object(scanner, "_run") as mock_run,
+        ):
 
             def side_effect(cmd, **kw):
                 if any("xrdp" in str(c) for c in cmd):
@@ -322,11 +370,13 @@ class TestRunQuick:
         plat = sys.platform
         with (
             patch.object(scanner, "check_filevault") as fv,
+            patch.object(scanner, "check_bitlocker") as bl,
             patch.object(scanner, "check_luks") as luks,
             patch.object(scanner, "check_icloud_sync") as ic,
             patch.object(scanner, "check_cloud_sync_agents") as cs,
         ):
             fv.return_value = ScanResult("FV", "ok", "ok", "darwin")
+            bl.return_value = ScanResult("BitLocker", "ok", "ok", "win32")
             luks.return_value = ScanResult("LUKS", "ok", "ok", "linux")
             ic.return_value = ScanResult("iCloud", "ok", "ok", "darwin")
             cs.return_value = ScanResult("Cloud", "ok", "ok", plat)
@@ -334,6 +384,12 @@ class TestRunQuick:
         for r in results:
             assert r.platform in (plat, "all")
         names = {r.name for r in results}
+        if plat == "win32":
+            assert "BitLocker" in names
+        elif plat == "darwin":
+            assert "FV" in names
+        else:
+            assert "LUKS" in names
         assert "Network Exposure" not in names
         assert "Screen Recording" not in names
 
@@ -409,7 +465,10 @@ class TestExpandedRemoteAccess:
 
     def test_ngrok_detected(self) -> None:
         scanner = PrivacyScanner()
-        with patch.object(scanner, "_run") as mock_run:
+        with (
+            patch("sys.platform", "linux"),
+            patch.object(scanner, "_run") as mock_run,
+        ):
 
             def side_effect(cmd, **kw):
                 if any("ngrok" in str(c) for c in cmd):
@@ -423,7 +482,10 @@ class TestExpandedRemoteAccess:
 
     def test_tailscaled_detected(self) -> None:
         scanner = PrivacyScanner()
-        with patch.object(scanner, "_run") as mock_run:
+        with (
+            patch("sys.platform", "linux"),
+            patch.object(scanner, "_run") as mock_run,
+        ):
 
             def side_effect(cmd, **kw):
                 if any("tailscaled" in str(c) for c in cmd):
