@@ -6,6 +6,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -61,6 +62,17 @@ def build_safe_env(
 
 def kill_process_tree(pid: int) -> None:
     """Kill a process and all its children (best effort)."""
+    if sys.platform == "win32":
+        # Windows has no process groups; taskkill /T walks the descendant tree.
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+            )
+        except OSError as exc:
+            logger.debug("Failed to terminate process %d: %s", pid, exc)
+        return
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
     except (OSError, ProcessLookupError) as exc:
@@ -91,6 +103,14 @@ def run_sandboxed(
     env = build_safe_env(passthrough=env_passthrough, extra=env_extra)
     cwd = working_dir if working_dir and os.path.isdir(working_dir) else None
 
+    # ``preexec_fn`` is unsupported on Windows; use a new process group there.
+    # Both give the timeout handler an isolated tree that can be killed cleanly.
+    process_flags: dict[str, object] = {}
+    if sys.platform == "win32":
+        process_flags["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        process_flags["preexec_fn"] = os.setsid
+
     result = SandboxResult()
     try:
         proc = subprocess.Popen(
@@ -102,7 +122,7 @@ def run_sandboxed(
             text=True,
             env=env,
             cwd=cwd,
-            preexec_fn=os.setsid,  # New process group
+            **process_flags,
         )
         try:
             stdout, stderr = proc.communicate(timeout=timeout)

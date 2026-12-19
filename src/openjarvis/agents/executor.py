@@ -282,7 +282,11 @@ class AgentExecutor:
             self._bus.subscribe(EventType.TOOL_CALL_START, _on_tool_start)
             self._bus.subscribe(EventType.TOOL_CALL_END, _on_tool_end)
 
+        # Keep the wall-clock value for trace timestamps, but measure the
+        # duration with perf_counter: Windows' coarse system clock can make a
+        # fast (mocked) tick appear to take exactly zero seconds.
         tick_start = time.time()
+        tick_perf_start = time.perf_counter()
         result = None
         error_info = None
 
@@ -298,7 +302,7 @@ class AgentExecutor:
                 self._bus.unsubscribe(EventType.TOOL_CALL_START, _on_tool_start)
                 self._bus.unsubscribe(EventType.TOOL_CALL_END, _on_tool_end)
 
-            tick_duration = time.time() - tick_start
+            tick_duration = time.perf_counter() - tick_perf_start
             self._finalize_tick(agent_id, result, error_info, tick_duration)
 
             if self._trace_store:

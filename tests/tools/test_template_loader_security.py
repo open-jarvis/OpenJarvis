@@ -8,6 +8,8 @@ templates must not allow command injection through parameter substitution.
 from __future__ import annotations
 
 import os
+import shlex
+import sys
 
 import pytest
 
@@ -15,6 +17,13 @@ from openjarvis.tools.templates.loader import (
     ToolTemplate,
     discover_templates,
     safe_eval_expr,
+)
+
+# ``echo`` is a shell builtin on POSIX but not a standalone executable on
+# Windows. Use Python so the injection-safety assertions test the same
+# single-argument guarantee on every platform.
+_PYTHON_ECHO = (
+    f'{shlex.quote(sys.executable)} -c "import sys; print(sys.argv[1])" {{msg}}'
 )
 
 # Expressions that previously reached arbitrary code execution via the
@@ -74,7 +83,7 @@ def test_shell_action_neutralizes_injection(tmp_path) -> None:
     tmpl = ToolTemplate(
         {
             "name": "echoer",
-            "action": {"type": "shell", "command": "echo {msg}"},
+            "action": {"type": "shell", "command": _PYTHON_ECHO},
         }
     )
     result = tmpl.execute(msg=f"hello; touch {marker}")
@@ -88,7 +97,7 @@ def test_shell_action_passes_values_as_single_argument() -> None:
     tmpl = ToolTemplate(
         {
             "name": "echoer",
-            "action": {"type": "shell", "command": "echo {msg}"},
+            "action": {"type": "shell", "command": _PYTHON_ECHO},
         }
     )
     result = tmpl.execute(msg="a b c")
@@ -111,7 +120,7 @@ def test_shell_action_command_substitution_is_inert(tmp_path) -> None:
     tmpl = ToolTemplate(
         {
             "name": "echoer",
-            "action": {"type": "shell", "command": "echo {msg}"},
+            "action": {"type": "shell", "command": _PYTHON_ECHO},
         }
     )
     tmpl.execute(msg=f"$(touch {marker})")

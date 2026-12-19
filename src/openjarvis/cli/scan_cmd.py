@@ -424,12 +424,21 @@ class PrivacyScanner:
 
     def run_quick(self) -> list[ScanResult]:
         """Run only critical checks: disk encryption + cloud sync agents."""
-        current_plat = "darwin" if sys.platform == "darwin" else "linux"
+        if sys.platform == "darwin":
+            current_plat = "darwin"
+        elif sys.platform == "win32":
+            current_plat = "win32"
+        else:
+            current_plat = "linux"
         quick_checks: list[Callable[[], ScanResult]]
         if current_plat == "darwin":
             quick_checks = [self.check_filevault, self.check_cloud_sync_agents]
-        else:
+        elif current_plat == "linux":
             quick_checks = [self.check_luks, self.check_cloud_sync_agents]
+        else:
+            # No disk-encryption check is implemented for Windows yet; running
+            # the Linux-only LUKS check here produces a misleading result.
+            quick_checks = [self.check_cloud_sync_agents]
         results = []
         for check_fn in quick_checks:
             result = check_fn()
