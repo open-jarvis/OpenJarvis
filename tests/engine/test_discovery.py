@@ -149,6 +149,42 @@ class TestDiscoverModels:
         result = discover_models([("ollama", e1), ("vllm", e2)])
         assert result == {"ollama": ["m1", "m2"], "vllm": ["m3"]}
 
+    def test_empty_engines(self) -> None:
+        assert discover_models([]) == {}
+
+    def test_discover_models_runs_concurrently_and_isolates_errors(self) -> None:
+        import threading
+        import time
+
+        lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+
+        class _SlowModelsEngine(_FakeEngine):
+            def list_models(self) -> list:
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                time.sleep(0.1)
+                with lock:
+                    in_flight -= 1
+                return self._models
+
+        class _BrokenModelsEngine(_FakeEngine):
+            def list_models(self) -> list:
+                raise RuntimeError("list failed")
+
+        engines = [
+            ("e1", _SlowModelsEngine(models=["m1"])),
+            ("e2", _SlowModelsEngine(models=["m2"])),
+            ("e3", _SlowModelsEngine(models=["m3"])),
+            ("bad", _BrokenModelsEngine()),
+        ]
+        result = discover_models(engines)
+        assert result == {"e1": ["m1"], "e2": ["m2"], "e3": ["m3"], "bad": []}
+        assert max_in_flight > 1
+
 
 class TestLiteLLMDiscovery:
     def test_configured_default_model_is_advertised(self) -> None:
