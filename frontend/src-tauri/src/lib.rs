@@ -398,12 +398,128 @@ fn project_root_near_executable(exe: &std::path::Path) -> Option<std::path::Path
 
 struct ChildHandle {
     child: tokio::process::Child,
+    #[cfg(windows)]
+    job: WindowsJob,
 }
 
 impl ChildHandle {
     async fn kill(&mut self) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            unsafe {
+                TerminateJobObject(self.job.0 as _, 1);
+            }
+        }
         let _ = self.child.kill().await;
     }
+}
+
+// A job owns only processes launched by the desktop, never an existing
+// server found on the port. Closing the handle also cleans up on app exit.
+#[cfg(windows)]
+struct WindowsJob(usize);
+
+#[cfg(windows)]
+impl Drop for WindowsJob {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_job_and_resume(child: &tokio::process::Child) -> std::io::Result<WindowsJob> {
+    use std::io::{Error, ErrorKind};
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    unsafe {
+        let raw_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw_job.is_null() {
+            return Err(Error::last_os_error());
+        }
+        let job = WindowsJob(raw_job as usize);
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            raw_job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as _,
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+        {
+            return Err(Error::last_os_error());
+        }
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| Error::new(ErrorKind::NotFound, "child process handle unavailable"))?;
+        if AssignProcessToJobObject(raw_job, process as _) == 0 {
+            return Err(Error::last_os_error());
+        }
+        // The process was created suspended, so it cannot spawn a descendant
+        // before assignment to the job. Resume its initial thread only now.
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(Error::last_os_error());
+        }
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut found = Thread32First(snapshot, &mut entry);
+        let mut result = Err(Error::new(
+            ErrorKind::NotFound,
+            "suspended child thread not found",
+        ));
+        while found != 0 {
+            if Some(entry.th32OwnerProcessID) == child.id() {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if thread.is_null() {
+                    result = Err(Error::last_os_error());
+                } else {
+                    result = if ResumeThread(thread) == u32::MAX {
+                        Err(Error::last_os_error())
+                    } else {
+                        Ok(())
+                    };
+                    CloseHandle(thread);
+                }
+                break;
+            }
+            found = Thread32Next(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+        result?;
+        Ok(job)
+    }
+}
+
+fn spawn_managed_child(cmd: &mut tokio::process::Command) -> std::io::Result<ChildHandle> {
+    cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000 | 0x00000004); // CREATE_NO_WINDOW | CREATE_SUSPENDED
+    let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    let job = match attach_job_and_resume(&child) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.start_kill();
+            return Err(error);
+        }
+    };
+    Ok(ChildHandle {
+        child,
+        #[cfg(windows)]
+        job,
+    })
 }
 
 /// Spawn a subprocess whose lifetime cannot escape the async operation that
@@ -415,6 +531,8 @@ impl ChildHandle {
 /// `kill_on_drop(true)` before `output()`).
 fn spawn_owned_child(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
     cmd.kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     cmd.spawn()
 }
 
@@ -873,9 +991,11 @@ fn format_uv_sync_failure(root: &std::path::Path, exit_code: Option<i32>, stderr
 /// `$APPIMAGE` to the original image path), strip the leaked env vars before
 /// spawn. Conditional on `APPIMAGE` being set so regular Linux installs that
 /// legitimately use `LD_LIBRARY_PATH` are untouched. Linux-only — the
-/// `#[cfg]` makes this a no-op on macOS / Windows.
+/// `#[cfg]` makes the environment cleanup a no-op on macOS / Windows.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 fn prepare_subprocess_for_appimage(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     #[cfg(target_os = "linux")]
     {
         if std::env::var_os("APPIMAGE").is_some() {
@@ -1094,14 +1214,14 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
                 .stderr(std::process::Stdio::null());
             // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455).
             prepare_subprocess_for_appimage(&mut sidecar_cmd);
-            match spawn_owned_child(&mut sidecar_cmd) {
+            match spawn_managed_child(&mut sidecar_cmd) {
                 Ok(child) => Some(child),
                 Err(_) => None,
             }
         };
 
         if let Some(child) = ollama_child {
-            backend.lock().await.ollama = Some(ChildHandle { child });
+            backend.lock().await.ollama = Some(child);
         }
 
         let ollama_url = format!("http://127.0.0.1:{}/api/tags", OLLAMA_PORT);
@@ -1622,7 +1742,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
     for (key, value) in cloud_keys_for_inference(&cfg) {
         cmd.env(&key, &value);
     }
-    let jarvis_child = spawn_owned_child(&mut cmd);
+    let jarvis_child = spawn_managed_child(&mut cmd);
 
     match jarvis_child {
         Ok(mut child) => {
@@ -1630,10 +1750,10 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
             // health check returns we risk filling the 4 KB Windows pipe
             // buffer during startup logging and hanging the child before
             // it can bind its HTTP port — exactly the symptom in #309.
-            let stderr_handle = child.stderr.take();
+            let stderr_handle = child.child.stderr.take();
             let mut mgr = backend.lock().await;
             let tail = mgr.jarvis_stderr_tail.clone();
-            mgr.jarvis = Some(ChildHandle { child });
+            mgr.jarvis = Some(child);
             drop(mgr);
             if let Some(stderr) = stderr_handle {
                 spawn_jarvis_stderr_drainer(stderr, tail);
@@ -1976,7 +2096,10 @@ async fn fetch_models(api_url: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
-async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
+async fn run_jarvis_command(
+    args: Vec<String>,
+    backend: tauri::State<'_, SharedBackend>,
+) -> Result<String, String> {
     let uv_bin = resolve_bin("uv");
 
     let mut cmd_args = vec!["run".to_string(), "jarvis".to_string()];
@@ -1984,6 +2107,7 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
 
     let mut cmd = tokio::process::Command::new(&uv_bin);
     cmd.args(&cmd_args);
+    prepare_subprocess_for_appimage(&mut cmd);
     // Run from the project root so `uv run jarvis` resolves the OpenJarvis
     // project regardless of the app's launch cwd. In a packaged install the
     // cwd isn't the checkout, so without this `jarvis` isn't found and the
@@ -1994,6 +2118,13 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
     }
 
     let is_serve = args.first().map(|a| a.as_str() == "serve").unwrap_or(false);
+
+    if args.first().map(|a| a.as_str()) == Some("stop") {
+        if let Some(mut owned) = backend.lock().await.jarvis.take() {
+            owned.kill().await;
+            return Ok("Stopped the desktop-managed server.".into());
+        }
+    }
 
     if !is_serve {
         // Short-lived command (e.g. `stop`, `status`): wait for it and return
@@ -2012,16 +2143,24 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
     // `jarvis serve` is a long-running server that never exits. The old code
     // used `.output()`, which waits for the process to exit and so hung this
     // command forever — the "Start" button never resolved (#531). Spawn it
-    // detached instead, drain stderr (a full 4 KB Windows pipe can otherwise
+    // as a managed child, drain stderr (a full 4 KB Windows pipe can otherwise
     // stall the child mid-startup, #309), and poll /health for readiness.
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut child = cmd
-        .spawn()
+    {
+        let mut manager = backend.lock().await;
+        if let Some(existing) = manager.jarvis.as_mut() {
+            match existing.child.try_wait() {
+                Ok(Some(_)) => manager.jarvis = None,
+                _ => return Err("A desktop-managed server is already running.".into()),
+            }
+        }
+    }
+    let mut child = spawn_managed_child(&mut cmd)
         .map_err(|e| format!("Failed to launch jarvis serve: {}", e))?;
 
     let tail: StderrTail = Arc::new(Mutex::new(Vec::new()));
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = child.child.stderr.take() {
         spawn_jarvis_stderr_drainer(stderr, tail.clone());
     }
 
@@ -2035,7 +2174,7 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
     loop {
         // Surface an early crash (bad venv, missing Rust ext, etc.) right away
         // instead of waiting out the full readiness timeout.
-        if let Ok(Some(status)) = child.try_wait() {
+        if let Ok(Some(status)) = child.child.try_wait() {
             let stderr = String::from_utf8_lossy(tail.lock().await.as_slice()).into_owned();
             return Err(format!(
                 "jarvis serve exited (code {:?}) before becoming healthy:\n{}",
@@ -2045,8 +2184,13 @@ async fn run_jarvis_command(args: Vec<String>) -> Result<String, String> {
         }
         if let Ok(resp) = client.get(&url).send().await {
             if resp.status().is_success() {
-                // Leave the server running (the Child is detached on drop —
-                // kill_on_drop defaults to false); `stop` tears it down.
+                // Retain ownership so Stop and application exit clean up the
+                // launcher and its descendants.
+                let mut manager = backend.lock().await;
+                if manager.jarvis.is_some() {
+                    return Err("A desktop-managed server is already running.".into());
+                }
+                manager.jarvis = Some(child);
                 return Ok(format!(
                     "jarvis serve is ready on http://127.0.0.1:{}",
                     JARVIS_PORT
@@ -4313,6 +4457,130 @@ mod tests {
         std::fs::write(started, "started").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(500));
         std::fs::write(completed, "completed").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_process_tree_helper() {
+        use std::os::windows::process::CommandExt;
+        let Some(started) = std::env::var_os("OPENJARVIS_TREE_STARTED") else {
+            return;
+        };
+        let completed = std::env::var_os("OPENJARVIS_TREE_COMPLETED").unwrap();
+        let mut leaf = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::managed_process_tree_leaf", "--nocapture"])
+            .env("OPENJARVIS_TREE_STARTED", started)
+            .env("OPENJARVIS_TREE_COMPLETED", completed)
+            .creation_flags(0x08000000)
+            .spawn()
+            .unwrap();
+        let _ = leaf.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_process_tree_leaf() {
+        let Some(started) = std::env::var_os("OPENJARVIS_TREE_STARTED") else {
+            return;
+        };
+        let completed = std::env::var_os("OPENJARVIS_TREE_COMPLETED").unwrap();
+        std::fs::write(started, "started").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        std::fs::write(completed, "survived").unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stopping_owned_launcher_also_stops_its_child() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("openjarvis-tree-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let started = tmp.join("started");
+        let completed = tmp.join("completed");
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::managed_process_tree_helper",
+            "--nocapture",
+        ])
+        .env("OPENJARVIS_TREE_STARTED", &started)
+        .env("OPENJARVIS_TREE_COMPLETED", &completed)
+        .creation_flags(0x08000000);
+        let mut handle = super::spawn_managed_child(&mut cmd).unwrap();
+        for _ in 0..100 {
+            if started.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(started.exists(), "grandchild did not start");
+        handle.kill().await;
+        tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+        assert!(
+            !completed.exists(),
+            "grandchild survived its managed parent"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn managed_job_owner_helper() {
+        let Some(started) = std::env::var_os("OPENJARVIS_JOB_OWNER_STARTED") else {
+            return;
+        };
+        let completed = std::env::var_os("OPENJARVIS_JOB_OWNER_COMPLETED").unwrap();
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::managed_process_tree_helper",
+            "--nocapture",
+        ])
+        .env("OPENJARVIS_TREE_STARTED", &started)
+        .env("OPENJARVIS_TREE_COMPLETED", completed);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _guard = runtime.enter();
+        let _handle = super::spawn_managed_child(&mut cmd).unwrap();
+        for _ in 0..100 {
+            if std::path::Path::new(&started).exists() {
+                std::process::exit(0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::process::exit(1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exiting_desktop_cleans_up_managed_process_tree() {
+        use std::os::windows::process::CommandExt;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp =
+            std::env::temp_dir().join(format!("openjarvis-exit-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let started = tmp.join("started");
+        let completed = tmp.join("completed");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::managed_job_owner_helper", "--nocapture"])
+            .env("OPENJARVIS_JOB_OWNER_STARTED", &started)
+            .env("OPENJARVIS_JOB_OWNER_COMPLETED", &completed)
+            .creation_flags(0x08000000)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::thread::sleep(std::time::Duration::from_millis(2300));
+        assert!(
+            !completed.exists(),
+            "grandchild survived desktop process exit"
+        );
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[tokio::test]
