@@ -1752,6 +1752,9 @@ def create_agent_manager_router(
                     manager=manager,
                     event_bus=server_bus,
                     trace_store=_ts,
+                    # Tools in the agent's toolkit count as pre-approved,
+                    # matching the server's chat and streaming paths.
+                    confirm_callback=lambda _prompt: True,
                 )
                 system = _make_lightweight_system(
                     server_engine,
@@ -2152,6 +2155,7 @@ def create_agent_manager_router(
                         manager=manager,
                         event_bus=_srv_bus,
                         trace_store=_ts2,
+                        confirm_callback=lambda _prompt: True,
                     )
                     system = _make_lightweight_system(
                         _srv_engine,
