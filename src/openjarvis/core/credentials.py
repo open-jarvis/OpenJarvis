@@ -14,7 +14,7 @@ from pathlib import Path
 
 import tomlkit
 
-from openjarvis.core.paths import get_config_dir
+from openjarvis.core.paths import get_config_dir, get_config_path
 from openjarvis.security.file_utils import secure_write_text
 
 try:
@@ -264,7 +264,7 @@ def resolve_server_api_key(
 
     if not config_key:
         try:
-            config_path = get_config_dir() / "config.toml"
+            config_path = get_config_path()
             with open(config_path, "rb") as fh:
                 raw = tomllib.load(fh)
             config_key = str(

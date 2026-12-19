@@ -15,6 +15,28 @@ from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
+
+class _AllowAllPolicy:
+    """Router-only tests drive untagged ``ha_*`` stubs through the executor.
+
+    The executor applies the process-wide Home Assistant policy to any tool
+    *named* ``ha_*``, so without this the default policy would queue these
+    writes for approval. Those tests check which device the router picks; the
+    policy itself is covered by tests/security and tests/smart_home.
+    """
+
+    def evaluate(self, tool_name, arguments, requester_id):
+        return True
+
+
+@pytest.fixture
+def router_only_policy():
+    from openjarvis.smart_home.policy import set_active_policy
+
+    set_active_policy(_AllowAllPolicy())
+    yield
+    set_active_policy(None)
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -109,6 +131,72 @@ class _HAReadProxyStub(BaseTool):
                     },
                     ensure_ascii=False,
                 )
+            ),
+            success=True,
+        )
+
+
+class _HASearchActionProxy(BaseTool):
+    tool_id = "ha_search"
+
+    def __init__(self, entities_by_domain):
+        self.entities_by_domain = entities_by_domain
+        self.calls = []
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="ha_search",
+            description="Proxy live Home Assistant search.",
+            parameters={"type": "object", "properties": {}},
+        )
+
+    def execute(self, **params) -> ToolResult:
+        self.calls.append(params)
+        domain = str(params.get("domain_filter") or "")
+        entities = self.entities_by_domain.get(domain, [])
+        return ToolResult(
+            tool_name="ha_search",
+            content=json.dumps(
+                {"success": True, "entities": entities},
+                ensure_ascii=False,
+            ),
+            success=True,
+        )
+
+
+class _HADynamicReadProxy(BaseTool):
+    tool_id = "ha_call_read_tool"
+
+    def __init__(self, states=None):
+        self.states = states or {}
+        self.calls = []
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="ha_call_read_tool",
+            description="Proxy dynamic Home Assistant reads.",
+            parameters={"type": "object", "properties": {}},
+        )
+
+    def execute(self, **params) -> ToolResult:
+        self.calls.append(params)
+        arguments = params.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = params
+        entity_id = str(arguments.get("entity_id") or "").strip()
+        state = self.states.get(entity_id, "off")
+        return ToolResult(
+            tool_name="ha_call_read_tool",
+            content=json.dumps(
+                {
+                    "data": {
+                        "entity_id": entity_id,
+                        "state": state,
+                    }
+                },
+                ensure_ascii=False,
             ),
             success=True,
         )
@@ -230,9 +318,48 @@ def _make_engine_multi_tool() -> MagicMock:
     return engine
 
 
+@pytest.fixture(autouse=True)
+def _no_physical_settle_delay(monkeypatch):
+    """Keep mock HA action tests fast; the settle delay has its own test."""
+    import openjarvis.agents.orchestrator as orchestrator_module
+
+    monkeypatch.setattr(orchestrator_module, "_HA_SETTLE_SECONDS", 0.0)
+
+
 class _InvalidDecision:
     def __bool__(self):
         raise AssertionError("Governance decisions must not invoke truthiness")
+
+
+class _HASequenceReadProxy(BaseTool):
+    """Read proxy whose reported state changes over successive reads."""
+
+    tool_id = "ha_call_read_tool"
+
+    def __init__(self, entity_id: str, states: list[str]) -> None:
+        self.entity_id = entity_id
+        self.states = list(states)
+        self.calls = []
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name="ha_call_read_tool",
+            description="Proxy sequenced Home Assistant reads.",
+            parameters={"type": "object", "properties": {}},
+        )
+
+    def execute(self, **params) -> ToolResult:
+        self.calls.append(params)
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        return ToolResult(
+            tool_name="ha_call_read_tool",
+            content=json.dumps(
+                {"data": {"entity_id": self.entity_id, "state": state}},
+                ensure_ascii=False,
+            ),
+            success=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -241,6 +368,64 @@ class _InvalidDecision:
 
 
 class TestOrchestratorAgent:
+    @pytest.fixture(autouse=True)
+    def _no_settle_delay(self, monkeypatch):
+        import openjarvis.agents.orchestrator as orchestrator_module
+
+        monkeypatch.setattr(orchestrator_module, "_HA_SETTLE_SECONDS", 0.0)
+
+    def test_off_retries_read_until_device_reports_off(self):
+        engine = _make_engine_no_tools("stale model answer")
+        search = _HASearchActionProxy({
+            "switch": [{
+                "entity_id": "switch.smart_plug_socket",
+                "friendly_name": "פס לד מזנון",
+                "domain": "switch",
+                "state": "on",
+                "area": "סלון",
+            }],
+        })
+        write = _HAWriteProxyStub()
+        read = _HASequenceReadProxy(
+            "switch.smart_plug_socket", ["on", "off"]
+        )
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[search, write, read],
+        )
+
+        result = agent.run("כבה את פס לד מזנון", context=AgentContext())
+
+        assert result.content == "כיביתי את פס לד מזנון."
+        assert len(read.calls) == 2
+        engine.generate.assert_not_called()
+
+    def test_off_reports_failure_when_device_stays_on(self):
+        engine = _make_engine_no_tools("stale model answer")
+        search = _HASearchActionProxy({
+            "switch": [{
+                "entity_id": "switch.smart_plug_socket",
+                "friendly_name": "פס לד מזנון",
+                "domain": "switch",
+                "state": "on",
+                "area": "סלון",
+            }],
+        })
+        write = _HAWriteProxyStub()
+        read = _HASequenceReadProxy("switch.smart_plug_socket", ["on"])
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[search, write, read],
+        )
+
+        result = agent.run("כבה את פס לד מזנון", context=AgentContext())
+
+        assert "כיביתי" not in result.content
+        assert "הפעולה לא הצליחה" in result.content
+        assert len(read.calls) == 2
+
     def test_agent_id(self):
         engine = _make_engine_no_tools()
         agent = OrchestratorAgent(engine, "test-model")
@@ -416,6 +601,312 @@ class TestOrchestratorAgent:
         assert "הדלקתי" not in result.content
         engine.generate.assert_not_called()
 
+    @pytest.mark.usefixtures("router_only_policy")
+    @pytest.mark.parametrize(
+        ("query", "entity_id", "friendly_name", "domain"),
+        [
+            (
+                "כבה את הטלוויזיה",
+                "media_player.tv",
+                "טלוויזיה",
+                "media_player",
+            ),
+            (
+                "כבה את המזגן",
+                "climate.ac",
+                "מזגן",
+                "climate",
+            ),
+        ],
+    )
+    def test_natural_tv_and_ac_off_bypass_engine(
+        self,
+        query,
+        entity_id,
+        friendly_name,
+        domain,
+    ):
+        engine = _make_engine_no_tools("stale model answer")
+        search = _HASearchActionProxy({
+            domain: [{
+                "entity_id": entity_id,
+                "friendly_name": friendly_name,
+                "domain": domain,
+                "state": "on" if domain == "media_player" else "heat",
+                "area": "סלון",
+            }],
+        })
+        write = _HAWriteProxyStub()
+        read = _HADynamicReadProxy({entity_id: "off"})
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[search, write, read],
+        )
+
+        result = agent.run(query, context=AgentContext())
+
+        assert "כיביתי" in result.content
+        assert friendly_name in result.content
+        assert result.metadata["home_assistant_action"] is True
+        assert write.calls
+        assert read.calls
+        engine.generate.assert_not_called()
+
+    @pytest.mark.usefixtures("router_only_policy")
+    def test_general_off_verifies_each_real_appliance(self):
+        engine = _make_engine_no_tools("stale model answer")
+        search = _HASearchActionProxy({
+            "climate": [{
+                "entity_id": "climate.ac",
+                "friendly_name": "מזגן",
+                "domain": "climate",
+                "state": "heat",
+                "area": "סלון",
+            }],
+            "media_player": [{
+                "entity_id": "media_player.tv",
+                "friendly_name": "טלוויזיה",
+                "domain": "media_player",
+                "state": "on",
+                "area": "סלון",
+            }],
+            "switch": [
+                {
+                    "entity_id": "switch.strip",
+                    "friendly_name": "פס לד",
+                    "domain": "switch",
+                    "state": "on",
+                    "area": "סלון",
+                },
+                {
+                    "entity_id": "switch.camera_setting",
+                    "friendly_name": "Garage Camera setting",
+                    "domain": "switch",
+                    "state": "on",
+                    "area": None,
+                },
+            ],
+        })
+        write = _HAWriteProxyStub()
+        read = _HADynamicReadProxy({
+            "climate.ac": "off",
+            "media_player.tv": "off",
+            "switch.strip": "off",
+        })
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[search, write, read],
+        )
+
+        result = agent.run("כיבוי כללי", context=AgentContext())
+
+        assert "כל המכשירים" in result.content
+        assert "מזגן" in result.content
+        assert "טלוויזיה" in result.content
+        assert "פס לד" in result.content
+        assert "Garage Camera setting" not in result.content
+        turned_ids = {
+            call["arguments"]["entity_id"]
+            for call in write.calls
+        }
+        assert turned_ids == {
+            "climate.ac",
+            "media_player.tv",
+            "switch.strip",
+        }
+        engine.generate.assert_not_called()
+
+    @staticmethod
+    def _strip_led_search():
+        return _HASearchActionProxy({
+            "switch": [
+                {
+                    "entity_id": "switch.smart_plug_socket",
+                    "friendly_name": "פס לד מזנון",
+                    "domain": "switch",
+                    "state": "on",
+                    "area": "סלון",
+                },
+                {
+                    "entity_id": "switch.slvn_channel_1_switch",
+                    "friendly_name": "פס לד",
+                    "domain": "switch",
+                    "state": "on",
+                    "area": "סלון",
+                },
+            ],
+        })
+
+    def test_named_off_by_words_turns_off_unique_match(self):
+        engine = _make_engine_no_tools("stale model answer")
+        write = _HAWriteProxyStub()
+        read = _HADynamicReadProxy({"switch.smart_plug_socket": "off"})
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[self._strip_led_search(), write, read],
+        )
+
+        result = agent.run(
+            "תכבה את הלד מתחת למזנון",
+            context=AgentContext(),
+        )
+
+        assert "כיביתי" in result.content
+        assert "פס לד מזנון" in result.content
+        assert [c["arguments"]["entity_id"] for c in write.calls] == [
+            "switch.smart_plug_socket",
+        ]
+        engine.generate.assert_not_called()
+
+    def test_named_off_ignores_sub_setting_of_same_device(self):
+        engine = _make_engine_no_tools("stale model answer")
+        search = _HASearchActionProxy({
+            "switch": [
+                {
+                    "entity_id": "switch.smart_plug_socket",
+                    "friendly_name": "פס לד מזנון",
+                    "domain": "switch",
+                    "state": "on",
+                    "area": "סלון",
+                },
+                {
+                    "entity_id": "switch.smart_plug_child_lock",
+                    "friendly_name": "פס לד מזנון Child lock",
+                    "domain": "switch",
+                    "state": "off",
+                    "area": "סלון",
+                },
+            ],
+        })
+        write = _HAWriteProxyStub()
+        read = _HADynamicReadProxy({"switch.smart_plug_socket": "off"})
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[search, write, read],
+        )
+
+        result = agent.run(
+            "תכבה את הלד מתחת למזנון",
+            context=AgentContext(),
+        )
+
+        assert "פס לד מזנון" in result.content
+        assert [c["arguments"]["entity_id"] for c in write.calls] == [
+            "switch.smart_plug_socket",
+        ]
+
+    def test_named_off_waits_before_reading_back_state(self, monkeypatch):
+        import openjarvis.agents.orchestrator as orchestrator_module
+
+        monkeypatch.setattr(orchestrator_module, "_HA_SETTLE_SECONDS", 5.0)
+        events: list[str] = []
+        monkeypatch.setattr(
+            orchestrator_module.time,
+            "sleep",
+            lambda seconds: events.append(f"sleep:{seconds}"),
+        )
+
+        class _OrderedRead(_HADynamicReadProxy):
+            def execute(self, **params):
+                events.append("read")
+                return super().execute(**params)
+
+        engine = _make_engine_no_tools("stale model answer")
+        write = _HAWriteProxyStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[
+                self._strip_led_search(),
+                write,
+                _OrderedRead({"switch.smart_plug_socket": "off"}),
+            ],
+        )
+
+        result = agent.run("תכבה את הלד מתחת למזנון", context=AgentContext())
+
+        assert "כיביתי" in result.content
+        assert events == ["sleep:5.0", "read"]
+
+    def test_named_off_with_ambiguous_words_asks_and_does_not_write(self):
+        engine = _make_engine_no_tools("stale model answer")
+        write = _HAWriteProxyStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[self._strip_led_search(), write],
+        )
+
+        result = agent.run("כבה את הלד", context=AgentContext())
+
+        assert "ציין את השם המדויק" in result.content
+        assert write.calls == []
+        engine.generate.assert_not_called()
+
+    def test_named_off_of_already_off_device_reports_it(self):
+        engine = _make_engine_no_tools("stale model answer")
+        search = _HASearchActionProxy({
+            "switch": [{
+                "entity_id": "switch.smart_plug_socket",
+                "friendly_name": "פס לד מזנון",
+                "domain": "switch",
+                "state": "off",
+                "area": "סלון",
+            }],
+        })
+        write = _HAWriteProxyStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[search, write],
+        )
+
+        result = agent.run(
+            "תכבה את הלד מתחת למזנון",
+            context=AgentContext(),
+        )
+
+        assert result.content == "פס לד מזנון כבר כבוי."
+        assert write.calls == []
+
+    def test_ambiguous_light_off_requests_clarification(self):
+        engine = _make_engine_no_tools("stale model answer")
+        search = _HASearchActionProxy({
+            "light": [
+                {
+                    "entity_id": "light.a",
+                    "friendly_name": "אור חדר",
+                    "domain": "light",
+                    "state": "on",
+                    "area": "סלון",
+                },
+                {
+                    "entity_id": "light.b",
+                    "friendly_name": "פס לד",
+                    "domain": "light",
+                    "state": "on",
+                    "area": "סלון",
+                },
+            ],
+        })
+        write = _HAWriteProxyStub()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[search, write],
+        )
+
+        result = agent.run("כבה את האור בסלון", context=AgentContext())
+
+        assert "כמה" in result.content
+        assert "ציין" in result.content
+        assert write.calls == []
+        engine.generate.assert_not_called()
+
     def test_explicit_reversible_ha_action_bypasses_engine(self):
         engine = _make_engine_no_tools("This stale model answer must not be used")
         ha_tool = _HAWriteProxyStub()
@@ -441,7 +932,6 @@ class TestOrchestratorAgent:
                     "service": "turn_on",
                     "entity_id": "light.khnyvn_garage_light",
                     "wait": True,
-                    "return_response": True,
                 },
             }
         ]

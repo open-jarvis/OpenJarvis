@@ -12,10 +12,31 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from openjarvis.channels._stubs import ChannelStatus
-from openjarvis.channels.telegram import TelegramChannel
+from openjarvis.channels.telegram import (
+    _TELEGRAM_PREDEFINED_COMMANDS,
+    TelegramChannel,
+)
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.registry import ChannelRegistry
 from tests.channels.channel_test_helpers import make_common_channel_tests
+
+# What the Bot API answers for an accepted sendMessage.
+_TELEGRAM_OK = '{"ok":true,"result":{"message_id":1}}'
+
+
+def test_predefined_bot_commands_are_complete():
+    names = {name for name, _description in _TELEGRAM_PREDEFINED_COMMANDS}
+    assert names == {
+        "start",
+        "help",
+        "status",
+        "lights",
+        "climate",
+        "security",
+        "pending",
+        "approve",
+        "deny",
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -147,6 +168,7 @@ class TestSend:
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response) as mock_post:
             result = ch.send("12345678", "Hello!")
@@ -171,6 +193,7 @@ class TestSend:
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response) as mock_post:
             result = ch.send("12345678", "שלום")
@@ -189,6 +212,7 @@ class TestSend:
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response) as mock_post:
             result = ch.send("12345678", text)
@@ -207,6 +231,7 @@ class TestSend:
         text = ("A" * 4090) + "\t \n " + ("B" * 10)
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response) as mock_post:
             result = ch.send("12345678", text)
@@ -241,6 +266,7 @@ class TestSend:
 
         success = MagicMock()
         success.status_code = 200
+        success.text = _TELEGRAM_OK
         success.headers = {}
 
         with (
@@ -319,6 +345,7 @@ class TestSend:
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response):
             assert ch.send("111", "Hello!") is True
@@ -384,6 +411,7 @@ class TestSend:
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response):
             ch.send("12345678", "Hello!")
@@ -402,6 +430,7 @@ class TestSend:
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response) as mock_post:
             result = ch.send("12345678", "Reply!", conversation_id="55")
@@ -421,6 +450,7 @@ class TestSend:
         )
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response) as mock_post:
             result = ch.send("", "Reply!", conversation_id="12345678")
@@ -449,6 +479,7 @@ class TestSend:
         )
         plain_success = MagicMock()
         plain_success.status_code = 200
+        plain_success.text = _TELEGRAM_OK
 
         with patch(
             "httpx.post",
@@ -513,6 +544,7 @@ class TestSend:
         )
         plain_success = MagicMock()
         plain_success.status_code = 200
+        plain_success.text = _TELEGRAM_OK
 
         with patch(
             "httpx.post", side_effect=[markdown_failure, plain_success]
@@ -529,18 +561,20 @@ class TestSend:
             assert retry_payload["text"] == "some_snake_case_text"
 
     def test_send_non_markdown_failure_does_not_retry(self):
-        """A 4xx/5xx that isn't a Markdown parse error must still fail
-        outright, not silently retry and mask a real problem."""
+        """A non-retryable 4xx that isn't a Markdown parse error must fail
+        outright, not silently retry and mask a real problem.  (5xx/network
+        failures are retried a bounded number of times; see
+        tests/channels/test_telegram_reliability.py.)"""
         ch = TelegramChannel(
             bot_token="123:ABC",
             allowed_chat_ids="12345678",
         )
 
-        server_error = MagicMock()
-        server_error.status_code = 500
-        server_error.text = '{"ok":false,"description":"Internal Server Error"}'
+        forbidden = MagicMock()
+        forbidden.status_code = 403
+        forbidden.text = '{"ok":false,"description":"Forbidden: bot was blocked"}'
 
-        with patch("httpx.post", return_value=server_error) as mock_post:
+        with patch("httpx.post", return_value=forbidden) as mock_post:
             result = ch.send("12345678", "Hello!")
             assert result is False
             mock_post.assert_called_once()
@@ -555,6 +589,7 @@ class TestSend:
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.text = _TELEGRAM_OK
 
         with patch("httpx.post", return_value=mock_response) as mock_post:
             result = ch.send("", "Hello!", conversation_id="12345678")
@@ -731,8 +766,9 @@ class TestDisconnectStopsRealListener:
         class FakeUpdater:
             running = False
 
-            async def start_polling(self, *, drop_pending_updates):
+            async def start_polling(self, *, drop_pending_updates, error_callback=None):
                 assert drop_pending_updates is False
+                assert callable(error_callback)  # adapter observes getUpdates errors
                 await run_stage("start_polling")
                 self.running = True
 
@@ -854,7 +890,7 @@ class TestDisconnectStopsRealListener:
             def __init__(self):
                 super().__init__("updater")
 
-            async def start_polling(self, *, drop_pending_updates):
+            async def start_polling(self, *, drop_pending_updates, error_callback=None):
                 raise AssertionError("polling must not start")
 
         class FakeApp:
@@ -985,7 +1021,7 @@ def _processing_cm():
 
 
 def test_fast_reply_sends_no_processing_signal():
-    ch = TelegramChannel(bot_token="tok")
+    ch = TelegramChannel(bot_token="tok", allowed_chat_ids="222")
     ch.on_message(lambda _cm: None)
 
     with patch("httpx.post") as post:
@@ -995,7 +1031,7 @@ def test_fast_reply_sends_no_processing_signal():
 
 
 def test_slow_reply_shows_typing_indicator_then_stops():
-    ch = TelegramChannel(bot_token="tok")
+    ch = TelegramChannel(bot_token="tok", allowed_chat_ids="222")
     release = threading.Event()
     ch.on_message(lambda _cm: release.wait(timeout=5))
     calls: list[str] = []
@@ -1012,6 +1048,33 @@ def test_slow_reply_shows_typing_indicator_then_stops():
 
     assert calls[0] == "sendChatAction"
     assert len(calls) == count
+
+
+@pytest.mark.parametrize(
+    ("allowed", "conversation_id", "expect_signal"),
+    [
+        ({"allowed_chat_ids": "222"}, "222", True),
+        # A sender-only allowlist can admit a group update, but no reply may be
+        # sent to that group, so the progress helper must not post there either.
+        ({"allowed_user_ids": "111"}, "-100500", False),
+        ({}, "222", False),
+    ],
+)
+def test_progress_signal_only_goes_to_allowlisted_chats(
+    monkeypatch, allowed, conversation_id, expect_signal
+):
+    ch = TelegramChannel(bot_token="tok", **allowed)
+    ch.on_message(lambda _cm: None)
+    started = threading.Event()
+    monkeypatch.setattr(
+        TelegramChannel, "_signal_processing", lambda self, *a: started.set()
+    )
+    cm = _processing_cm()
+    cm.conversation_id = conversation_id
+
+    ch._dispatch_channel_message(cm)
+
+    assert started.wait(0.5) is expect_signal
 
 
 class TestAllowedChatIds:

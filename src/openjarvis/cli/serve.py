@@ -27,6 +27,24 @@ from openjarvis.intelligence import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TOOLS = frozenset({"think", "calculator", "web_search"})
+_APPROVAL_QUEUE_TOOLS = frozenset(
+    {"queue_action", "check_permission", "get_pending_actions"}
+)
+_CHANNEL_UTILITY_TOOLS = frozenset({"current_datetime", "calculator"})
+# Persistent-memory writers. In the channel, the only way to persist anything
+# is the deterministic explicit-memory command ("remember that ..."), so a
+# model can never store, learn or index something permanently on its own.
+_CHANNEL_MEMORY_WRITE_TOOLS = frozenset(
+    {
+        "memory_store",
+        "memory_index",
+        "memory_manage",
+        "user_profile_manage",
+        "skill_manage",
+        "kg_add_entity",
+        "kg_add_relation",
+    }
+)
 
 
 def _resolve_server_cors_origins(configured: object) -> list[str]:
@@ -100,9 +118,12 @@ def _build_serve_tools(
     import openjarvis.tools.retrieval  # noqa: F401  # preserve direct retrieval registration
     from openjarvis.core.registry import ToolRegistry
     from openjarvis.tools._paths import file_tool_kwargs
-    from openjarvis.tools._stubs import BaseTool
+    from openjarvis.tools._stubs import HUMAN_ONLY_TOOL_NAMES, BaseTool
 
     allowed, tools_configured = _resolve_allowed_tools(config)
+    if channel_context:
+        # Approved baseline utilities: always available to the channel agent.
+        allowed = set(allowed) | _CHANNEL_UTILITY_TOOLS
 
     tools = []
     for name in ToolRegistry.keys():
@@ -144,7 +165,12 @@ def _build_serve_tools(
             curated = [name.strip() for name in curated.split(",")]
         curated_names = {name for name in (curated or []) if name}
         if curated_names and "*" not in curated_names:
+            curated_names |= _CHANNEL_UTILITY_TOOLS
             tools = [tool for tool in tools if tool.spec.name in curated_names]
+        # The approval queue is human-controlled: a chat model neither queues,
+        # inspects nor decides actions, so it cannot author approval requests.
+        tools = [t for t in tools if t.spec.name not in _APPROVAL_QUEUE_TOOLS]
+        tools = [t for t in tools if t.spec.name not in _CHANNEL_MEMORY_WRITE_TOOLS]
         channel_mcp_names = {
             "ha_search",
             "ha_call_read_tool",
@@ -165,14 +191,33 @@ def _build_serve_tools(
                 tools.append(t)
                 existing.add(t.spec.name)
 
-    if approval_executor is not None:
-        for tool in tools:
-            if tool.spec.name == "execute_pending_actions" and hasattr(
-                tool, "_executor_fn"
-            ):
-                tool._executor_fn = approval_executor
+    # Approval decisions/execution are human-only; never offer them to a model.
+    tools = [t for t in tools if t.spec.name not in HUMAN_ONLY_TOOL_NAMES]
 
     return tools
+
+
+def _recover_interrupted_approvals() -> list:
+    """Settle abandoned approval leases at startup (never retries anything).
+
+    A crash mid-execution leaves an ``executing`` lease. Its side effect may
+    have happened, so it becomes ``uncertain`` and is reported, not re-run.
+    """
+    try:
+        from openjarvis.tools.proactive_tools import get_store
+
+        interrupted = get_store().recover_interrupted()
+    except Exception:
+        logger.debug("Approval recovery skipped", exc_info=True)
+        return []
+    if interrupted:
+        logger.warning(
+            "Approval recovery: %d interrupted execution(s) marked uncertain "
+            "and NOT retried: %s",
+            len(interrupted),
+            ", ".join(action.id for action in interrupted),
+        )
+    return interrupted
 
 
 def _unique_model_ids(model_ids: list[str]) -> list[str]:
@@ -541,6 +586,8 @@ def serve(
             console.print(f"[yellow]Agent '{agent_key}' failed to load: {exc}[/yellow]")
             traceback.print_exc()
 
+    _recover_interrupted_approvals()
+
     # Set up channel backend if enabled
     channel_bridge = None
     if config.channel.enabled and config.channel.default_channel:
@@ -576,6 +623,7 @@ def serve(
             SmartHomeToolPolicy,
             execute_homeassistant_action,
             is_homeassistant_tool,
+            set_active_policy,
         )
         from openjarvis.tools.proactive_tools import get_store
 
@@ -585,7 +633,22 @@ def serve(
         approval_store = get_store()
 
         def _approval_executor(action):
-            if str(action.action_type).startswith("homeassistant_"):
+            from openjarvis.tools.approval_execution import not_executed
+            from openjarvis.tools.approval_store import (
+                looks_like_homeassistant_payload,
+            )
+
+            is_ha_action = str(action.action_type).lower().startswith("homeassistant_")
+            payload_looks_ha = looks_like_homeassistant_payload(action.payload)
+            if payload_looks_ha and not is_ha_action:
+                return not_executed(
+                    "Home Assistant payload disguised as a generic action."
+                )
+            if is_ha_action:
+                if not payload_looks_ha:
+                    return not_executed(
+                        "Home Assistant action has no canonical payload."
+                    )
                 return execute_homeassistant_action(action, homeassistant_tools)
             from openjarvis.tools.proactive_tools import ExecutePendingActionsTool
 
@@ -634,10 +697,12 @@ def serve(
             rate_limiter=sec.rate_limiter,
         )
         if homeassistant_tools:
-            _wire_system.before_tool_call = SmartHomeToolPolicy(
+            _ha_policy = SmartHomeToolPolicy(
                 [tool.spec.name for tool in homeassistant_tools],
                 approval_store=approval_store,
             )
+            _wire_system.before_tool_call = _ha_policy
+            set_active_policy(_ha_policy)
 
     # Set up speech backend
     speech_backend = None

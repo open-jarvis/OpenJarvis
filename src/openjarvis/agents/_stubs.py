@@ -482,9 +482,16 @@ class ToolUsingAgent(BaseAgent):
             rate_limiter=rate_limiter,
             agent_id=agent_id,
         )
-        from openjarvis.tools._stubs import ToolExecutor
+        from openjarvis.tools._stubs import HUMAN_ONLY_TOOL_NAMES, ToolExecutor
 
-        self._tools = tools or []
+        internal = frozenset(getattr(self, "internal_tool_names", ()))
+        self._tools = [
+            t
+            for t in (tools or [])
+            if getattr(getattr(t, "spec", None), "name", "")
+            not in HUMAN_ONLY_TOOL_NAMES
+            or t.spec.name in internal
+        ]
         # Plan 2B I3: store optimized few-shot examples for agents to inject
         # into their own system prompt templates as appropriate.
         self._skill_few_shot_examples = list(skill_few_shot_examples or [])
@@ -497,6 +504,7 @@ class ToolUsingAgent(BaseAgent):
             interactive=interactive,
             confirm_callback=confirm_callback,
             rate_limiter=rate_limiter,
+            internal_tools=internal,
         )
         # Resolve max_turns: explicit arg > config > class default > 10
         if max_turns is not None:

@@ -121,6 +121,55 @@ def test_origin_guard_blocks_disallowed_get_rebinding():
 
 
 class TestAuthMiddleware:
+    def test_create_app_resolves_config_api_key(self):
+        from openjarvis.core.config import JarvisConfig
+        from openjarvis.server.app import create_app
+
+        config = JarvisConfig()
+        config.server.auth.api_key = "oj_sk_config_test"
+        config.analytics.enabled = False
+        config.traces.enabled = False
+        engine = MagicMock()
+        engine.health.return_value = True
+        engine.list_models.return_value = ["test-model"]
+
+        app = create_app(engine, "test-model", config=config)
+        client = TestClient(app)
+
+        assert app.state.api_key == "oj_sk_config_test"
+        assert client.get("/v1/models").status_code == 401
+        assert (
+            client.get(
+                "/v1/models",
+                headers={"Authorization": "Bearer oj_sk_config_test"},
+            ).status_code
+            == 200
+        )
+
+    def test_rotated_key_rejects_previous_key(self):
+        old_client = TestClient(_make_app("oj_sk_old"))
+        old_response = old_client.get(
+            "/v1/models",
+            headers={"Authorization": "Bearer oj_sk_old"},
+        )
+        assert old_response.status_code == 200
+
+        new_client = TestClient(_make_app("oj_sk_new"))
+        assert (
+            new_client.get(
+                "/v1/models",
+                headers={"Authorization": "Bearer oj_sk_old"},
+            ).status_code
+            == 401
+        )
+        assert (
+            new_client.get(
+                "/v1/models",
+                headers={"Authorization": "Bearer oj_sk_new"},
+            ).status_code
+            == 200
+        )
+
     def test_create_app_resolves_environment_api_key_before_middleware(
         self,
         monkeypatch,

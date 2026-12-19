@@ -890,6 +890,16 @@ def _get_mcp_tools_locked(
 
             provider = MCPToolProvider(client)
             discovered = provider.discover()
+            try:
+                from openjarvis.smart_home.policy import mark_homeassistant_tools
+
+                discovered = mark_homeassistant_tools(discovered, name)
+            except Exception:
+                logger.debug(
+                    "Could not tag MCP tools for server '%s'",
+                    name,
+                    exc_info=True,
+                )
 
             # Per-server tool filtering
             include_tools = set(cfg.get("include_tools", []))

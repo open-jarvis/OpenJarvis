@@ -26,14 +26,25 @@ from __future__ import annotations
 import json
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+from openjarvis.tools.approval_execution import (
+    OUTCOME_NOT_CLAIMED,
+    ExecutionResult,
+    as_execution_result,
+    execute_approved_action,
+    executed,
+    failed,
+    not_executed,
+    uncertain,
+)
 from openjarvis.tools.approval_store import (
     DECISION_ALWAYS_APPROVE,
     DECISION_ALWAYS_DENY,
+    OUTCOME_UNCERTAIN,
     STATUS_APPROVED,
     STATUS_DENIED,
     TIER_HIGH,
@@ -42,6 +53,7 @@ from openjarvis.tools.approval_store import (
     TIER_TRIVIAL,
     ApprovalStore,
     PendingAction,
+    looks_like_homeassistant_payload,
 )
 
 
@@ -124,6 +136,10 @@ def _optional_bool(params: Dict[str, Any], key: str) -> tuple[bool, Optional[str
 # ---------------------------------------------------------------------------
 
 _store: Optional[ApprovalStore] = None
+
+# Action types only the server-side policy may create (their descriptions are
+# generated from the exact payload a human later approves).
+RESERVED_ACTION_PREFIXES = ("homeassistant_",)
 
 
 def get_store() -> ApprovalStore:
@@ -279,6 +295,28 @@ class QueueActionTool(BaseTool):
                 metadata={"status": "rejected"},
             )
         action_type = str(params.get("action_type", "")).strip()
+        if action_type.lower().startswith(RESERVED_ACTION_PREFIXES):
+            # The description a human approves must come from the server-side
+            # policy, never from model-authored text.
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=(
+                    "Home Assistant actions are queued only by the server-side "
+                    "smart-home policy."
+                ),
+                metadata={"status": "rejected"},
+            )
+        if looks_like_homeassistant_payload(payload):
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=(
+                    "Home Assistant write payloads cannot be queued as a "
+                    "generic or model-authored action."
+                ),
+                metadata={"status": "rejected"},
+            )
         if action_type in ("sms_draft_reply", "sms_send"):
             fields, error = _validated_sms_draft_fields(payload)
             if fields is None:
@@ -604,48 +642,50 @@ class ExecutePendingActionsTool(BaseTool):
                         "action_type": action.action_type,
                         "description": action.description,
                         "success": False,
+                        "outcome": OUTCOME_NOT_CLAIMED,
                         "message": "High-tier action requires explicit human approval.",
                     }
                 )
                 continue
-            if not store.claim_for_execution(
+            report = execute_approved_action(
+                store,
                 action.id,
                 requester_id=requester_id,
-            ):
+                executor=self._run_action,
+            )
+            if not report.claimed:
                 continue
-            success, message = self._run_action(action)
-            if success:
-                store.complete_execution(action.id, requester_id=requester_id)
-            else:
-                store.fail_execution(action.id, requester_id=requester_id)
             results.append(
                 {
                     "id": action.id,
                     "action_type": action.action_type,
                     "description": action.description,
-                    "success": success,
-                    "message": message,
+                    "success": report.success,
+                    "outcome": report.outcome,
+                    "message": report.message,
                 }
             )
 
-        failed = sum(not entry["success"] for entry in results)
+        failed_count = sum(not entry["success"] for entry in results)
+        uncertain_count = sum(
+            entry.get("outcome") == OUTCOME_UNCERTAIN for entry in results
+        )
         return ToolResult(
             tool_name=self.spec.name,
-            success=failed == 0,
+            success=failed_count == 0,
             content=json.dumps(results, indent=2),
             metadata={
                 "attempted": len(results),
-                "executed": len(results) - failed,
-                "failed": failed,
+                "executed": len(results) - failed_count,
+                "failed": failed_count,
+                "uncertain": uncertain_count,
             },
         )
 
-    def _run_action(self, action: PendingAction) -> Tuple[bool, str]:
+    def _run_action(self, action: PendingAction) -> ExecutionResult:
+        """Run one leased action; an exception is settled as ``uncertain``."""
         if self._executor_fn is not None:
-            try:
-                return self._executor_fn(action)
-            except Exception as exc:
-                return False, str(exc)
+            return as_execution_result(self._executor_fn(action))
 
         # Built-in dispatcher — extend as connectors grow
         payload = action.payload
@@ -653,20 +693,20 @@ class ExecutePendingActionsTool(BaseTool):
 
         try:
             if atype == "email_delete":
-                return _exec_email_delete(payload)
+                return as_execution_result(_exec_email_delete(payload))
             if atype == "email_archive":
-                return _exec_email_archive(payload)
+                return as_execution_result(_exec_email_archive(payload))
             if atype == "sms_send":
-                return _exec_sms_send(payload)
+                return as_execution_result(_exec_sms_send(payload))
             if atype == "sms_draft_reply":
-                return _exec_sms_draft_reply(payload)
+                return as_execution_result(_exec_sms_draft_reply(payload))
             if atype == "calendar_decline":
-                return _exec_calendar_decline(payload)
+                return as_execution_result(_exec_calendar_decline(payload))
             if atype == "calendar_accept":
-                return _exec_calendar_accept(payload)
-            return False, f"No executor registered for action_type '{atype}'"
-        except Exception as exc:
-            return False, str(exc)
+                return as_execution_result(_exec_calendar_accept(payload))
+            return not_executed(f"No executor registered for action_type '{atype}'")
+        except Exception as exc:  # noqa: BLE001 - the connector may have run
+            return uncertain(str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -692,48 +732,48 @@ def _exec_sms_draft_reply(payload: Dict[str, Any]) -> Tuple[bool, str]:
 
     fields, error = _validated_sms_draft_fields(payload)
     if fields is None:
-        return False, error
+        return not_executed(error)
     contact, body = fields
-    return True, f"Draft for {contact}: {body[:80]}"
+    return executed(f"Draft for {contact}: {body[:80]}")
 
 
 def _exec_email_delete(payload: Dict[str, Any]) -> Tuple[bool, str]:
     msg_id = payload.get("message_id", "")
     if not msg_id:
-        return False, "Missing message_id in payload"
+        return not_executed("Missing message_id in payload")
     try:
         from openjarvis.connectors.gmail import GmailConnector
 
         conn = GmailConnector()
         conn.delete_message(msg_id)
-        return True, f"Deleted email {msg_id}"
+        return executed(f"Deleted email {msg_id}")
     except Exception as exc:
-        return False, str(exc)
+        return uncertain(str(exc))
 
 
 def _exec_email_archive(payload: Dict[str, Any]) -> Tuple[bool, str]:
     msg_id = payload.get("message_id", "")
     if not msg_id:
-        return False, "Missing message_id in payload"
+        return not_executed("Missing message_id in payload")
     try:
         from openjarvis.connectors.gmail import GmailConnector
 
         conn = GmailConnector()
         conn.archive_message(msg_id)
-        return True, f"Archived email {msg_id}"
+        return executed(f"Archived email {msg_id}")
     except Exception as exc:
-        return False, str(exc)
+        return uncertain(str(exc))
 
 
 def _exec_sms_send(payload: Dict[str, Any]) -> Tuple[bool, str]:
     if not isinstance(payload, dict):
-        return False, "Invalid payload: expected an object"
+        return not_executed("Invalid payload: expected an object")
     contact = payload.get("contact", "")
     body = payload.get("body", "")
     if not isinstance(contact, str) or not contact.strip():
-        return False, "Missing contact in payload"
+        return not_executed("Missing contact in payload")
     if not isinstance(body, str) or not body.strip():
-        return False, "Missing body in payload"
+        return not_executed("Missing body in payload")
     contact = contact.strip()
     body = body.strip()
     try:
@@ -741,67 +781,119 @@ def _exec_sms_send(payload: Dict[str, Any]) -> Tuple[bool, str]:
 
         sent = send_imessage(contact, body)
         if not sent:
-            return False, f"iMessage send failed for {contact}"
-        return True, f"Sent iMessage to {contact}"
+            return failed(f"iMessage send failed for {contact}")
+        return executed(f"Sent iMessage to {contact}")
     except Exception as exc:
-        return False, str(exc)
+        return uncertain(str(exc))
 
 
 def _exec_calendar_decline(payload: Dict[str, Any]) -> Tuple[bool, str]:
     event_id = payload.get("event_id", "")
     calendar_id = payload.get("calendar_id", "primary")
     if not event_id:
-        return False, "Missing event_id in payload"
+        return not_executed("Missing event_id in payload")
     try:
         from openjarvis.connectors.gcalendar import GCalendarConnector
 
         conn = GCalendarConnector()
         conn.decline_event(event_id, calendar_id=calendar_id)
-        return True, f"Declined calendar event {event_id}"
+        return executed(f"Declined calendar event {event_id}")
     except Exception as exc:
-        return False, str(exc)
+        return uncertain(str(exc))
 
 
 def _exec_calendar_accept(payload: Dict[str, Any]) -> Tuple[bool, str]:
     event_id = payload.get("event_id", "")
     calendar_id = payload.get("calendar_id", "primary")
     if not event_id:
-        return False, "Missing event_id in payload"
+        return not_executed("Missing event_id in payload")
     try:
         from openjarvis.connectors.gcalendar import GCalendarConnector
 
         conn = GCalendarConnector()
         conn.accept_event(event_id, calendar_id=calendar_id)
-        return True, f"Accepted calendar event {event_id}"
+        return executed(f"Accepted calendar event {event_id}")
     except Exception as exc:
-        return False, str(exc)
+        return uncertain(str(exc))
 
 
 # ---------------------------------------------------------------------------
 # Approval response parser (for channel message handlers)
 # ---------------------------------------------------------------------------
 
-# Matches: "abc123 yes", "yes abc123", "always yes abc123", "yes all", etc.
+_ID_PATTERN = r"[a-f0-9]{12}"
+_YES_WORDS = frozenset({"yes", "approve", "כן", "אשר", "אישור", "מאשר"})
+_NO_WORDS = frozenset({"no", "deny", "לא", "בטל", "דחה"})
+_DECISION_PATTERN = "|".join(sorted(_YES_WORDS | _NO_WORDS, key=len, reverse=True))
+_MAX_APPROVAL_MESSAGE_CHARS = 80
+
+# Loose detector: "does this text mention an approval decision for an id?".
+# It only decides whether a message must NEVER be forwarded to the model; it
+# never approves anything (see ``parse_approval_text`` for that).
 _APPROVAL_RE = re.compile(
-    r"\b(?P<always>always\s+)?(?P<decision>yes|no|approve|deny|כן|לא|אשר|אישור|מאשר|בטל|דחה)\s+(?P<target>[a-f0-9]{12}|all)\b"
-    r"|"
-    r"\b(?P<target2>[a-f0-9]{12}|all)\s+(?P<always2>always\s+)?(?P<decision2>yes|no|approve|deny|כן|לא|אשר|אישור|מאשר|בטל|דחה)\b",
+    rf"\b(?:{_DECISION_PATTERN})\s+(?:{_ID_PATTERN}|all)\b"
+    rf"|\b(?:{_ID_PATTERN}|all)\s+(?:always\s+)?(?:{_DECISION_PATTERN})\b",
     re.IGNORECASE,
 )
+_DECISION_FIRST_RE = re.compile(
+    rf"(?:(?P<always>always)\s+)?(?P<decision>{_DECISION_PATTERN})\s+"
+    rf"(?P<target>{_ID_PATTERN}|all)",
+    re.IGNORECASE,
+)
+_TARGET_FIRST_RE = re.compile(
+    rf"(?P<target>{_ID_PATTERN}|all)\s+(?:(?P<always>always)\s+)?"
+    rf"(?P<decision>{_DECISION_PATTERN})",
+    re.IGNORECASE,
+)
+
+
+def parse_approval_text(text: str) -> Optional[Dict[str, Any]]:
+    """Strictly parse ONE whole-message approval decision, else ``None``.
+
+    The decision must be the entire message (``yes <id>``, ``<id> כן``,
+    ``always yes all`` ...), optionally followed by ``.``/``!``. Anything else
+    — extra words, negation (``I do not approve <id>``), questions
+    (``should I approve <id>?``), quotes, or a decision embedded in a longer
+    message — is conversation, never an approval. Only text that arrived from
+    an authenticated human sender is ever passed here; model/tool output is not.
+    """
+    cleaned = re.sub(r"[\[\]\{\}\(\)]", " ", str(text or ""))
+    cleaned = " ".join(cleaned.split()).rstrip(".!").strip()
+    if not cleaned or len(cleaned) > _MAX_APPROVAL_MESSAGE_CHARS:
+        return None
+    for pattern in (_DECISION_FIRST_RE, _TARGET_FIRST_RE):
+        match = pattern.fullmatch(cleaned)
+        if match is None:
+            continue
+        return {
+            "target": match.group("target").lower(),
+            "approved": match.group("decision").lower() in _YES_WORDS,
+            "always": bool(match.group("always")),
+        }
+    return None
+
+
+def looks_like_approval(text: str) -> bool:
+    """Whether ``text`` mentions an approval decision (strict or not)."""
+    return _APPROVAL_RE.search(str(text or "")) is not None
 
 
 def parse_approval_response(
     text: str,
     store: Optional[ApprovalStore] = None,
     requester_id: str = "",
+    presented_action_ids: Optional[Iterable[str]] = None,
+    batch_id: str = "",
+    chat_id: str = "",
 ) -> List[Dict[str, Any]]:
-    """Parse a free-text message for approval tokens and update the store.
+    """Parse a whole-message approval and update the store.
 
-    Returns a list of dicts describing each decision that was processed,
+    Returns a list of dicts describing each decision that was processed
+    (at most one message-level decision; ``all`` may settle several actions),
     for use in an acknowledgement message back to the user.
 
     Call this from any channel message handler before routing the message
-    to the main agent, e.g. inside the iMessage daemon or Telegram bot.
+    to the main agent. ``all`` never approves a high-tier (sensitive) action.
     """
     requester_id = str(requester_id or "").strip()
     if not requester_id:
@@ -821,68 +913,41 @@ def parse_approval_response(
     if requester_id.startswith("rest:key:"):
         return []
 
+    parsed = parse_approval_text(text)
+    if parsed is None:
+        return []
     s = store or get_store()
     processed: List[Dict[str, Any]] = []
+    target = parsed["target"]
+    approved = parsed["approved"]
+    always = parsed["always"]
 
-    # Notification template displays ids as `[abc123]`; users naturally reply
-    # with `{abc123} yes`, `(abc123) yes`, etc.  Strip those surrounding
-    # brackets/braces/parens before regex matching so the word-boundary
-    # check sees a clean id.
-    text = re.sub(r"[\[\]\{\}\(\)]", " ", text)
-
-    for m in _APPROVAL_RE.finditer(text):
-        target = (m.group("target") or m.group("target2") or "").lower()
-        raw_decision = (m.group("decision") or m.group("decision2") or "").lower()
-        always = bool(m.group("always") or m.group("always2"))
-
-        approved = raw_decision in ("yes", "approve", "כן", "אשר", "אישור", "מאשר")
-
-        if target == "all":
-            pending = s.list_pending(requester_id=requester_id)
-            for action in pending:
-                if not action.requester_id:
-                    continue
-                if action.requester_id != requester_id:
-                    continue
-                new_status = STATUS_APPROVED if approved else STATUS_DENIED
-                if not s.claim_action(
-                    action.id,
-                    new_status,
-                    requester_id=requester_id,
-                ):
-                    continue
-                remembered = always and action.tier in (TIER_LOW, TIER_MEDIUM)
-                if remembered:
-                    decision = (
-                        DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
-                    )
-                    s.set_permission(
-                        action.permission_key,
-                        decision,
-                        approved=approved,
-                        requester_id=requester_id,
-                    )
-                processed.append(
-                    {"id": action.id, "approved": approved, "remembered": remembered}
-                )
-        else:
-            action = s.get_action(target)
-            if action is None:
-                continue
-            if not action.requester_id:
-                continue
-            if action.requester_id != requester_id:
-                continue
+    if target == "all":
+        # Bulk approval is allowed only for a server-created, persisted batch
+        # presented to this requester. No context means no approval.
+        batch_id = str(batch_id or "").strip()
+        if not batch_id:
+            return []
+        actions = s.verify_approval_batch(
+            batch_id,
+            requester_id,
+            chat_id=str(chat_id or "").strip(),
+        )
+        if actions is None:
+            return []
+        for action in actions:
             new_status = STATUS_APPROVED if approved else STATUS_DENIED
             if not s.claim_action(
-                target,
+                action.id,
                 new_status,
                 requester_id=requester_id,
             ):
                 continue
-            remember = always and action.tier in (TIER_LOW, TIER_MEDIUM)
-            if remember:
-                decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
+            remembered = always and action.tier in (TIER_LOW, TIER_MEDIUM)
+            if remembered:
+                decision = (
+                    DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
+                )
                 s.set_permission(
                     action.permission_key,
                     decision,
@@ -890,9 +955,29 @@ def parse_approval_response(
                     requester_id=requester_id,
                 )
             processed.append(
-                {"id": target, "approved": approved, "remembered": remember}
+                {"id": action.id, "approved": approved, "remembered": remembered}
             )
+        s.consume_approval_batch(batch_id, requester_id)
+        return processed
 
+    action = s.get_action(target)
+    if action is None or not action.requester_id:
+        return processed
+    if action.requester_id != requester_id:
+        return processed
+    new_status = STATUS_APPROVED if approved else STATUS_DENIED
+    if not s.claim_action(target, new_status, requester_id=requester_id):
+        return processed
+    remember = always and action.tier in (TIER_LOW, TIER_MEDIUM)
+    if remember:
+        decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
+        s.set_permission(
+            action.permission_key,
+            decision,
+            approved=approved,
+            requester_id=requester_id,
+        )
+    processed.append({"id": target, "approved": approved, "remembered": remember})
     return processed
 
 
@@ -903,5 +988,7 @@ __all__ = [
     "QueueActionTool",
     "RecordDecisionTool",
     "get_store",
+    "looks_like_approval",
     "parse_approval_response",
+    "parse_approval_text",
 ]

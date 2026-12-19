@@ -345,6 +345,90 @@ def test_serve_injects_memory_and_channel_backends_into_resolved_tools(
     channel_system = captured["channel_system"]
     assert channel_system.memory_backend is memory_backend
     channel_tools = {t.spec.name: t for t in channel_system.tools}
-    for name in ("memory_store", "memory_search", "retrieval"):
+    for name in ("memory_search", "retrieval"):
         assert channel_tools[name]._backend is memory_backend
     assert channel_tools["channel_send"]._channel is channel_backend
+    # Persistent-memory writers are never offered to the channel model: the
+    # only way to store memory there is the explicit-memory command.
+    assert "memory_store" not in channel_tools
+
+
+def test_channel_agent_never_gets_approval_or_memory_write_tools():
+    """The model must not approve/execute/queue actions or persist memory."""
+    from unittest.mock import MagicMock
+
+    from openjarvis.cli.serve import _build_serve_tools
+
+    forbidden = {
+        "record_decision",
+        "execute_pending_actions",
+        "queue_action",
+        "check_permission",
+        "get_pending_actions",
+        "memory_store",
+        "memory_index",
+        "memory_manage",
+        "user_profile_manage",
+        "skill_manage",
+        "kg_add_entity",
+        "kg_add_relation",
+    }
+    _repopulate_cli_registries()
+    config = JarvisConfig()
+    # Even a configuration that explicitly lists them (the live one does).
+    config.agent.tools = ",".join(sorted(forbidden | {"think", "memory_search"}))
+    config.tools.enabled = ",".join(sorted(forbidden | {"think", "memory_search"}))
+
+    tools = _build_serve_tools(
+        config,
+        engine=MagicMock(),
+        model_name="test-model",
+        memory_backend=MagicMock(),
+        channel_context=True,
+    )
+    names = {tool.spec.name for tool in tools}
+
+    assert not names & forbidden
+    assert {"think", "memory_search", "current_datetime", "calculator"} <= names
+
+
+def test_startup_recovery_settles_abandoned_leases_without_retrying(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+
+    import openjarvis.tools.proactive_tools as proactive_tools
+    from openjarvis.cli.serve import _recover_interrupted_approvals
+    from openjarvis.tools.approval_store import (
+        STATUS_APPROVED,
+        STATUS_UNCERTAIN,
+        TIER_HIGH,
+        ApprovalStore,
+    )
+
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    monkeypatch.setattr(proactive_tools, "_store", store)
+    action = store.queue_action(
+        action_type="homeassistant_ha_call_write_tool",
+        description="unlock",
+        payload={"entity_id": "lock.front"},
+        permission_key="k",
+        tier=TIER_HIGH,
+        requester_id="telegram:user:1",
+    )
+    assert store.claim_action(
+        action.id, STATUS_APPROVED, requester_id="telegram:user:1"
+    )
+    assert store.claim_for_execution(action.id, requester_id="telegram:user:1")
+    old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    store._conn.execute(
+        "UPDATE pending_actions SET decision_at = ? WHERE id = ?", (old, action.id)
+    )
+    store._conn.commit()
+
+    settled = _recover_interrupted_approvals()
+
+    assert [a.id for a in settled] == [action.id]
+    assert store.get_action(action.id).status == STATUS_UNCERTAIN
+    assert _recover_interrupted_approvals() == []
+    store.close()

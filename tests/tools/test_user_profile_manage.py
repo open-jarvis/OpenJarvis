@@ -37,3 +37,33 @@ def test_user_update(user_file: Path):
     assert result.success
     assert "Bob" in user_file.read_text()
     assert "Alice" not in user_file.read_text()
+
+
+def test_user_profile_writes_refused_for_channel_requesters(user_file: Path):
+    """A model-initiated write for a channel user must not touch the shared file."""
+    from openjarvis.tools.request_context import request_context
+    from openjarvis.tools.user_profile_manage import UserProfileManageTool
+
+    tool = UserProfileManageTool(user_path=user_file)
+    before = user_file.read_text()
+    with request_context(requester_id="telegram:user:111"):
+        for params in (
+            {"action": "add", "entry": "Role: Spy"},
+            {"action": "update", "entry": "Name: Alice", "new_entry": "Name: Eve"},
+            {"action": "remove", "entry": "Name: Alice"},
+        ):
+            result = tool.execute(**params)
+            assert not result.success
+            assert "explicitly asks" in result.content
+        assert tool.execute(action="read").success
+    assert user_file.read_text() == before
+
+
+def test_user_profile_writes_still_allowed_for_local_requester(user_file: Path):
+    from openjarvis.tools.request_context import request_context
+    from openjarvis.tools.user_profile_manage import UserProfileManageTool
+
+    tool = UserProfileManageTool(user_path=user_file)
+    with request_context(requester_id="rest:local"):
+        assert tool.execute(action="add", entry="Role: Owner").success
+    assert "Role: Owner" in user_file.read_text()

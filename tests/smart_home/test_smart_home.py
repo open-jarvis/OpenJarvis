@@ -42,6 +42,7 @@ from openjarvis.tools.approval_store import (
     STATUS_EXPIRED,
     STATUS_PENDING,
     TIER_HIGH,
+    TIER_TRIVIAL,
     ApprovalStore,
 )
 from openjarvis.tools.proactive_tools import (
@@ -273,7 +274,7 @@ def test_execute_reversible_action_requires_verified_state(
             },
         },
         permission_key="homeassistant:ha_call_write_tool",
-        tier=TIER_HIGH,
+        tier=TIER_TRIVIAL,
     )
     store.update_status(
         action.id,
@@ -330,7 +331,7 @@ def test_execute_reversible_action_rejects_missing_or_wrong_exact_state(
             },
         },
         permission_key="homeassistant:ha_call_write_tool",
-        tier=TIER_HIGH,
+        tier=TIER_TRIVIAL,
     )
     store.update_status(
         action.id,
@@ -385,7 +386,7 @@ def test_execute_reversible_action_rejects_mismatched_write_entity(
             },
         },
         permission_key="homeassistant:ha_call_write_tool",
-        tier=TIER_HIGH,
+        tier=TIER_TRIVIAL,
     )
     store.update_status(
         action.id,
@@ -496,7 +497,7 @@ def test_hebrew_approval_reply_executes_and_marks_status(tmp_path: Path) -> None
 def test_approval_parser_requires_matching_requester(tmp_path: Path) -> None:
     store = ApprovalStore(str(tmp_path / "approvals.db"))
     action = store.queue_action(
-        action_type="homeassistant_hassTurnOn",
+        action_type="homeassistant_ha_call_write_tool",
         description="Turn on living room light",
         payload={"tool_name": "ha_call_write_tool", "tool_arguments": {}},
         permission_key="homeassistant:ha_call_write_tool",
@@ -612,7 +613,9 @@ def test_bulk_parser_does_not_remember_high_tier(tmp_path: Path) -> None:
         store,
         requester_id=TEST_REQUESTER_ID,
     )
-    assert processed == [{"id": action.id, "approved": True, "remembered": False}]
+    # A bulk "yes all" never approves a high-tier (sensitive) action.
+    assert processed == []
+    assert store.get_action(action.id).status == STATUS_PENDING
     assert store.get_permission(action.permission_key) is None
     store.close()
 

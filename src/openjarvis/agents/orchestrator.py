@@ -16,9 +16,12 @@ import concurrent.futures
 import json
 import logging
 import re
+import time
 from typing import Any, Callable, List, Optional
 
+from openjarvis.agents._ha_commands import HomeCommandMixin
 from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
+from openjarvis.agents._utility_commands import UtilityCommandMixin, is_timeout_error
 from openjarvis.core.events import EventBus
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import (
@@ -32,6 +35,11 @@ from openjarvis.engine._stubs import InferenceEngine
 from openjarvis.tools._stubs import BaseTool
 
 logger = logging.getLogger(__name__)
+
+# Real devices need a moment to report a new state after a write, so the
+# verification read waits this long; one retry bounds the total wait.
+_HA_SETTLE_SECONDS = 5.0
+_HA_VERIFY_READS = 2
 
 
 def _protocol_marker_view(text: str) -> str:
@@ -68,7 +76,7 @@ def _protocol_marker_view(text: str) -> str:
 
 
 @AgentRegistry.register("orchestrator")
-class OrchestratorAgent(ToolUsingAgent):
+class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
     """Multi-turn agent that routes between tools and the LLM.
 
     Implements a tool-calling loop:
@@ -460,255 +468,6 @@ class OrchestratorAgent(ToolUsingAgent):
     # Function-calling mode (original behaviour)
     # ------------------------------------------------------------------
 
-    def _try_home_assistant_action(
-        self,
-        input_text: str,
-        context: Optional[AgentContext] = None,
-    ) -> Optional[AgentResult]:
-        """Handle unambiguous reversible light/switch commands outside the LLM."""
-        input_text = extract_current_turn(input_text)
-        lowered = input_text.lower()
-        if any(
-            marker in lowered
-            for marker in ("לא", "אל ", "בלי", "האם", "אפשר", "?", "do not", "don't")
-        ):
-            return None
-
-        entity_match = re.search(
-            r"\b(?:light|switch)\.[a-zA-Z0-9_-]+\b",
-            input_text,
-        )
-        if entity_match is None:
-            return None
-        entity_id = entity_match.group(0)
-
-        turn_on = bool(
-            re.search(
-                r"(?:הדלק|תדליק|תפעיל|הפעל|turn\s*on|switch\s*on|enable)",
-                lowered,
-            )
-        )
-        turn_off = bool(
-            re.search(
-                r"(?:כבה|תכבה|turn\s*off|switch\s*off|disable)",
-                lowered,
-            )
-        )
-        if turn_on == turn_off:
-            return None
-
-        write_proxy = None
-        for tool in self._tools:
-            spec = getattr(tool, "spec", None)
-            if getattr(spec, "name", "") == "ha_call_write_tool":
-                write_proxy = tool
-                break
-        if write_proxy is None:
-            return None
-
-        domain = entity_id.split(".", 1)[0]
-        service = "turn_on" if turn_on else "turn_off"
-        tool_call = ToolCall(
-            id=f"ha_action_{turn_on}_{turn_off}",
-            name="ha_call_write_tool",
-            arguments=json.dumps(
-                {
-                    "name": "ha_call_service",
-                    "arguments": {
-                        "domain": domain,
-                        "service": service,
-                        "entity_id": entity_id,
-                        "wait": True,
-                        "return_response": True,
-                    },
-                },
-                ensure_ascii=False,
-            ),
-            requester_id=(
-                context.metadata.get("requester_id", "") if context is not None else ""
-            ),
-            chat_id=(
-                context.metadata.get("chat_id", "") if context is not None else ""
-            ),
-            correlation_id=(
-                context.metadata.get("correlation_id", "")
-                if context is not None
-                else ""
-            ),
-            owner_id=(
-                context.metadata.get("owner_id", "") if context is not None else ""
-            ),
-        )
-        denial = self._check_tool_allowed(tool_call)
-        if denial is not None:
-            return AgentResult(
-                content="הפעולה נדחתה על־ידי מנגנון ההרשאות.",
-                tool_results=[denial],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-        result = self._executor.execute(tool_call)
-        if not result.success:
-            return AgentResult(
-                content=f"לא הצלחתי לבצע את הפעולה על {entity_id}.",
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-        write_payload: Any = result.content
-        if isinstance(write_payload, str):
-            try:
-                write_payload = json.loads(write_payload)
-            except (json.JSONDecodeError, TypeError):
-                write_payload = {}
-        if not isinstance(write_payload, dict):
-            write_payload = {}
-        write_entity = str(
-            write_payload.get("entity_id")
-            or write_payload.get("verified_entity_id")
-            or (
-                write_payload.get("data", {}).get("entity_id")
-                if isinstance(write_payload.get("data"), dict)
-                else ""
-            )
-            or (
-                write_payload.get("data", {}).get("verified_entity_id")
-                if isinstance(write_payload.get("data"), dict)
-                else ""
-            )
-            or ""
-        ).strip()
-        if not write_entity or write_entity != entity_id:
-            return AgentResult(
-                content="לא אומת שהפעולה בוצעה על ישות המבוקשת.",
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-        expected_state = "on" if turn_on else "off"
-        write_data = write_payload.get("data")
-        write_state = (
-            str(
-                write_payload.get("state")
-                or write_payload.get("verified_state")
-                or (write_data.get("state") if isinstance(write_data, dict) else "")
-                or (
-                    write_data.get("verified_state")
-                    if isinstance(write_data, dict)
-                    else ""
-                )
-                or ""
-            )
-            .strip()
-            .lower()
-        )
-        if not write_state or write_state != expected_state:
-            return AgentResult(
-                content="לא הצלחתי לאמת שהפעולה בוצעה.",
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-
-        read_proxy = None
-        for tool in self._tools:
-            spec = getattr(tool, "spec", None)
-            if getattr(spec, "name", "") == "ha_call_read_tool":
-                read_proxy = tool
-                break
-        if read_proxy is None:
-            return AgentResult(
-                content="לא הצלחתי לאמת שהפעולה בוצעה.",
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-
-        read_call = ToolCall(
-            id=f"ha_read_{turn_on}_{turn_off}",
-            name="ha_call_read_tool",
-            arguments=json.dumps(
-                {
-                    "name": "ha_get_state",
-                    "arguments": {"entity_id": entity_id},
-                },
-                ensure_ascii=False,
-            ),
-            requester_id=tool_call.requester_id,
-            chat_id=tool_call.chat_id,
-            correlation_id=tool_call.correlation_id,
-            owner_id=tool_call.owner_id,
-        )
-        read_result = self._executor.execute(read_call)
-        if not read_result.success:
-            return AgentResult(
-                content="לא הצלחתי לאמת שהפעולה בוצעה.",
-                tool_results=[result, read_result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-
-        payload: Any = read_result.content
-        if isinstance(payload, str):
-            try:
-                payload = json.loads(payload)
-            except (json.JSONDecodeError, TypeError):
-                payload = {}
-        expected_state = "on" if turn_on else "off"
-
-        data = payload.get("data", payload) if isinstance(payload, dict) else {}
-        if not isinstance(data, dict):
-            data = {}
-        verified_entity_id = str(
-            data.get("entity_id")
-            or data.get("verified_entity_id")
-            or (payload.get("entity_id") if isinstance(payload, dict) else "")
-            or (payload.get("verified_entity_id") if isinstance(payload, dict) else "")
-            or ""
-        ).strip()
-        if not verified_entity_id or verified_entity_id != entity_id:
-            return AgentResult(
-                content="לא אומת שהמצב שייך לישות המבוקשת.",
-                tool_results=[result, read_result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-        verified_state = (
-            str(
-                data.get("state")
-                or data.get("verified_state")
-                or (payload.get("state") if isinstance(payload, dict) else "")
-                or (payload.get("verified_state") if isinstance(payload, dict) else "")
-                or ""
-            )
-            .strip()
-            .lower()
-        )
-        if not verified_state:
-            return AgentResult(
-                content="לא הצלחתי לאמת שהפעולה בוצעה.",
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-        if verified_state and verified_state != expected_state:
-            return AgentResult(
-                content=(
-                    f"הבקשה נשלחה ל־{entity_id}, אך המצוי אינו אומת כ־{expected_state}."
-                ),
-                tool_results=[result],
-                turns=1,
-                metadata={"home_assistant_action": True},
-            )
-
-        hebrew_action = "הדלקתי" if turn_on else "כיביתי"
-        return AgentResult(
-            content=f"{hebrew_action} את {entity_id}.",
-            tool_results=[result],
-            turns=1,
-            metadata={"home_assistant_action": True},
-        )
-
     def _try_home_assistant_read(
         self,
         input_text: str,
@@ -719,12 +478,14 @@ class OrchestratorAgent(ToolUsingAgent):
         try:
             from openjarvis.smart_home.policy import (
                 filter_homeassistant_appliances,
+                format_climate_temperature_summary,
                 format_homeassistant_active_summary,
                 homeassistant_entity_in_room,
                 idle_homeassistant_media,
                 infer_homeassistant_read_domains,
                 infer_homeassistant_room,
                 is_active_homeassistant_state,
+                is_temperature_query,
                 looks_like_homeassistant_follow_up,
                 looks_like_homeassistant_read,
                 parse_homeassistant_search_entities,
@@ -837,6 +598,24 @@ class OrchestratorAgent(ToolUsingAgent):
             friendly_name = str(
                 data.get("friendly_name") or data.get("entity_id") or entity_id
             )
+            if is_temperature_query(input_text) and entity_id.startswith("climate."):
+                return AgentResult(
+                    content=format_climate_temperature_summary(
+                        [
+                            {
+                                "entity_id": entity_id,
+                                "friendly_name": friendly_name,
+                                "domain": "climate",
+                                "state": state,
+                            }
+                        ],
+                        {entity_id: payload},
+                        hebrew=bool(re.search(r"[א-ת]", input_text)),
+                    ),
+                    tool_results=[result],
+                    turns=1,
+                    metadata={"home_assistant_read": True},
+                )
             return AgentResult(
                 content=f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
                 tool_results=[result],
@@ -883,6 +662,87 @@ class OrchestratorAgent(ToolUsingAgent):
                 item for item in entities
                 if homeassistant_entity_in_room(item, room)
             ]
+
+        if is_temperature_query(input_text):
+            climate_entities = [
+                item
+                for item in entities
+                if str(item.get("domain") or "").strip().lower() == "climate"
+                or str(item.get("entity_id") or "").startswith("climate.")
+            ]
+            if climate_entities:
+                read_proxy = None
+                for tool in self._tools:
+                    spec = getattr(tool, "spec", None)
+                    if getattr(spec, "name", "") == "ha_call_read_tool":
+                        read_proxy = tool
+                        break
+                if read_proxy is None:
+                    return AgentResult(
+                        content="לא הצלחתי לקרוא את נתוני הטמפרטורה כרגע.",
+                        tool_results=tool_results,
+                        turns=1,
+                        metadata={"home_assistant_read": True},
+                    )
+                payloads: dict[str, Any] = {}
+                read_results: list[ToolResult] = []
+                for item in climate_entities:
+                    entity_id = str(item.get("entity_id") or "").strip()
+                    if not entity_id:
+                        continue
+                    read_call = ToolCall(
+                        id=f"ha_temperature_{entity_id}",
+                        name="ha_call_read_tool",
+                        arguments=json.dumps(
+                            {
+                                "name": "ha_get_state",
+                                "arguments": {"entity_id": entity_id},
+                            },
+                            ensure_ascii=False,
+                        ),
+                        requester_id=(
+                            context.metadata.get("requester_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        chat_id=(
+                            context.metadata.get("chat_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        correlation_id=(
+                            context.metadata.get("correlation_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                        owner_id=(
+                            context.metadata.get("owner_id", "")
+                            if context is not None
+                            else ""
+                        ),
+                    )
+                    read_result = self._executor.execute(read_call)
+                    read_results.append(read_result)
+                    if read_result.success:
+                        payloads[entity_id] = read_result.content
+                if any(not result.success for result in read_results):
+                    return AgentResult(
+                        content="לא הצלחתי לאמת את כל נתוני הטמפרטורה כרגע.",
+                        tool_results=[*tool_results, *read_results],
+                        turns=1,
+                        metadata={"home_assistant_read": True},
+                    )
+                content = format_climate_temperature_summary(
+                    climate_entities,
+                    payloads,
+                    hebrew=bool(re.search(r"[א-ת]", input_text)),
+                )
+                return AgentResult(
+                    content=content,
+                    tool_results=[*tool_results, *read_results],
+                    turns=1,
+                    metadata={"home_assistant_read": True},
+                )
 
         if not entities:
             if any(not result.success for result in tool_results):
@@ -932,7 +792,15 @@ class OrchestratorAgent(ToolUsingAgent):
     ) -> AgentResult:
         self._emit_turn_start(input)
 
-        ha_action = self._try_home_assistant_action(input, context)
+        utility = self._try_utility_command(input, context)
+        if utility is not None:
+            self._emit_turn_end(turns=1, content_length=len(utility.content))
+            return utility
+
+        # Deterministic command parsing handles device commands (questions,
+        # negation and conditions are rejected there); the earlier regex-based
+        # handlers were removed because they lacked those guards.
+        ha_action = self._try_home_command(input, context)
         if ha_action is not None:
             self._emit_turn_end(turns=1, content_length=len(ha_action.content))
             return ha_action
@@ -956,6 +824,12 @@ class OrchestratorAgent(ToolUsingAgent):
         turns = 0
         total_prompt_tokens = 0
         total_completion_tokens = 0
+        overall_timeout = kwargs.get("timeout")
+        deadline = (
+            time.monotonic() + float(overall_timeout)
+            if overall_timeout is not None
+            else None
+        )
 
         for _turn in range(self._max_turns):
             turns += 1
@@ -967,11 +841,22 @@ class OrchestratorAgent(ToolUsingAgent):
             gen_kwargs: dict[str, Any] = {}
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
-            request_timeout = kwargs.get("timeout")
-            if request_timeout is not None:
-                gen_kwargs["timeout"] = request_timeout
-
-            result = self._generate(messages, **gen_kwargs)
+            if deadline is not None:
+                # One wall-clock budget for the whole message, not per model call.
+                remaining = deadline - time.monotonic()
+                if remaining < 1.0:
+                    return self._timeout_result(
+                        input, float(overall_timeout), all_tool_results, turns
+                    )
+                gen_kwargs["timeout"] = remaining
+            try:
+                result = self._generate(messages, **gen_kwargs)
+            except Exception as exc:
+                if overall_timeout is not None and is_timeout_error(exc):
+                    return self._timeout_result(
+                        input, float(overall_timeout), all_tool_results, turns
+                    )
+                raise
 
             # Accumulate token usage
             usage = result.get("usage", {})

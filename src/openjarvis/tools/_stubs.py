@@ -28,6 +28,20 @@ _MAX_TOOL_WORKERS = 8
 _MAX_PENDING_TOOL_CALLS = 8
 _STOP_WORKER = object()
 
+# Approval decisions and approved-action execution belong to authenticated
+# humans (channel reply / REST endpoint), never to a model tool call.
+HUMAN_ONLY_TOOL_NAMES = frozenset({"record_decision", "execute_pending_actions"})
+
+
+def _unwrap_tool(tool: Any) -> Any:
+    """Follow ``_wrapped`` delegation (e.g. schema-override wrappers)."""
+    for _ in range(8):
+        inner = getattr(tool, "__dict__", {}).get("_wrapped")
+        if inner is None or inner is tool:
+            break
+        tool = inner
+    return tool
+
 
 class _BoundedToolRunner:
     """Run tools on a process-wide, bounded set of daemon workers.
@@ -206,8 +220,12 @@ class ToolExecutor:
         agent_id: str = "",
         boundary_guard: Optional[Any] = None,
         rate_limiter: Optional[Any] = None,
+        internal_tools: frozenset = frozenset(),
     ) -> None:
         self._tools: Dict[str, BaseTool] = {t.spec.name: t for t in tools}
+        # Human-only tools stay callable only when the owning code (not a
+        # model) explicitly lists them as internal.
+        self._internal_tools = frozenset(internal_tools) & HUMAN_ONLY_TOOL_NAMES
         self._bus = bus
         self._interactive = interactive
         self._confirm_callback = confirm_callback
@@ -254,6 +272,19 @@ class ToolExecutor:
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
         """Parse arguments, dispatch to tool, measure latency, emit events."""
+        if (
+            tool_call.name in HUMAN_ONLY_TOOL_NAMES
+            and tool_call.name not in self._internal_tools
+        ):
+            logger.warning("Blocked model call to human-only tool %s", tool_call.name)
+            return ToolResult(
+                tool_name=tool_call.name,
+                content=(
+                    f"Tool '{tool_call.name}' is not available: approvals can only "
+                    "be given by the human requester."
+                ),
+                success=False,
+            )
         tool = self._tools.get(tool_call.name)
         if tool is None:
             return ToolResult(
@@ -280,6 +311,9 @@ class ToolExecutor:
                 ),
                 success=False,
             )
+
+        # A model can never assert human approval for itself.
+        params.pop("human_approval", None)
 
         # Rate limiting — checked before any other gate so a hammering
         # agent/skill can't burn through boundary/capability/taint checks.
@@ -513,6 +547,26 @@ class ToolExecutor:
         tool_call.chat_id = str(effective_chat_id or "").strip()
         tool_call.correlation_id = str(effective_correlation_id or "").strip()
         tool_call.owner_id = str(effective_owner_id or "").strip()
+        # Single choke point for Home Assistant: every agent, REST and MCP
+        # route reaches HA tools through an executor, so the same server-side
+        # policy (tiers, AC range, approval queue) applies everywhere.
+        # Classify by the REAL tool, never by an agent-advertised (renamed) name.
+        real_tool = _unwrap_tool(tool)
+        from openjarvis.smart_home.policy import (
+            guard_homeassistant_call,
+            is_homeassistant_tool,
+        )
+
+        # Tagged or recognised by name: a discovery path that forgot to tag an
+        # HA tool must not leave its writes unguarded.
+        if is_homeassistant_tool(tool) or is_homeassistant_tool(real_tool):
+            ha_denial = guard_homeassistant_call(
+                str(real_tool.spec.name),
+                params,
+                tool_call.requester_id,
+            )
+            if ha_denial is not None:
+                return ha_denial
         tool_context.run(
             set_requester_id,
             effective_requester_id,
@@ -685,12 +739,20 @@ class ToolExecutor:
         return safe
 
     def available_tools(self) -> List[ToolSpec]:
-        """Return specs for all available tools."""
-        return [t.spec for t in self._tools.values()]
+        """Return specs for all model-visible tools."""
+        return [
+            t.spec
+            for name, t in self._tools.items()
+            if name not in HUMAN_ONLY_TOOL_NAMES
+        ]
 
     def get_openai_tools(self) -> List[Dict[str, Any]]:
-        """Return tools in OpenAI function-calling format."""
-        return [t.to_openai_function() for t in self._tools.values()]
+        """Return model-visible tools in OpenAI function-calling format."""
+        return [
+            t.to_openai_function()
+            for name, t in self._tools.items()
+            if name not in HUMAN_ONLY_TOOL_NAMES
+        ]
 
 
 def build_tool_descriptions(

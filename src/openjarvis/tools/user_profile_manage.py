@@ -9,6 +9,10 @@ from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
+from openjarvis.tools.memory_manage import (
+    SHARED_FILE_WRITE_REFUSAL,
+    shared_file_write_blocked,
+)
 
 
 @ToolRegistry.register("user_profile_manage")
@@ -55,6 +59,12 @@ class UserProfileManageTool(BaseTool):
         action = params.get("action", "read")
         entry = params.get("entry", "")
         new_entry = params.get("new_entry", "")
+        if action in ("add", "update", "remove") and shared_file_write_blocked():
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=SHARED_FILE_WRITE_REFUSAL,
+            )
         if action == "read":
             return self._read()
         elif action == "add":

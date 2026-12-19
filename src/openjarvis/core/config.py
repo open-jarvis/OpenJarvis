@@ -1261,6 +1261,13 @@ class AgentConfig:
 
 
 @dataclass(slots=True)
+class ServerAuthConfig:
+    """API authentication settings for the local server."""
+
+    api_key: str = ""
+
+
+@dataclass(slots=True)
 class ServerConfig:
     """API server settings."""
 
@@ -1270,6 +1277,7 @@ class ServerConfig:
     model: str = ""
     workers: int = 1
     shared_namespace: str = ""
+    auth: ServerAuthConfig = field(default_factory=ServerAuthConfig)
     cors_origins: list = field(
         default_factory=lambda: [
             "http://localhost:3000",

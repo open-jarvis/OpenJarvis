@@ -91,12 +91,14 @@ class QueryOrchestrator:
         try:
             from openjarvis.smart_home.policy import (
                 filter_homeassistant_appliances,
+                format_climate_temperature_summary,
                 format_homeassistant_active_summary,
                 homeassistant_entity_in_room,
                 idle_homeassistant_media,
                 infer_homeassistant_read_domains,
                 infer_homeassistant_room,
                 is_active_homeassistant_state,
+                is_temperature_query,
                 looks_like_homeassistant_follow_up,
                 looks_like_homeassistant_read,
             )
@@ -191,6 +193,82 @@ class QueryOrchestrator:
                     item for item in entities
                     if homeassistant_entity_in_room(item, room)
                 ]
+
+            if is_temperature_query(current_query):
+                climate_entities = [
+                    item
+                    for item in entities
+                    if str(item.get("domain") or "").strip().lower() == "climate"
+                    or str(item.get("entity_id") or "").startswith("climate.")
+                ]
+                if climate_entities:
+                    read_proxy = self._find_mcp_tool("ha_call_read_tool")
+                    if not read_proxy:
+                        return {
+                            "content": "לא הצלחתי לקרוא את נתוני הטמפרטורה כרגע.",
+                            "usage": {},
+                            "model": "home-assistant-deterministic-read",
+                            "engine": "home_assistant",
+                            "tool_results": tool_results,
+                            "turns": 1,
+                        }
+                    tool_executor = getattr(s, "tool_executor", None)
+                    payloads: dict[str, Any] = {}
+                    read_results: list[dict] = []
+                    for item in climate_entities:
+                        entity_id = str(item.get("entity_id") or "").strip()
+                        if not entity_id:
+                            continue
+                        read_call = ToolCall(
+                            id=f"ha_temperature_{entity_id}",
+                            name="ha_call_read_tool",
+                            arguments=json.dumps(
+                                {
+                                    "name": "ha_get_state",
+                                    "arguments": {"entity_id": entity_id},
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                        if tool_executor is not None:
+                            read_result = tool_executor.execute(read_call)
+                        else:
+                            read_result = read_proxy.execute(
+                                name="ha_get_state",
+                                arguments={"entity_id": entity_id},
+                            )
+                        read_results.append(
+                            {
+                                "tool_name": "ha_get_state",
+                                "success": read_result.success,
+                                "content": read_result.content,
+                            }
+                        )
+                        if read_result.success:
+                            payloads[entity_id] = read_result.content
+                    all_tool_results = tool_results + read_results
+                    if any(not item["success"] for item in read_results):
+                        return {
+                            "content": "לא הצלחתי לאמת את כל נתוני הטמפרטורה כרגע.",
+                            "usage": {},
+                            "model": "home-assistant-deterministic-read",
+                            "engine": "home_assistant",
+                            "tool_results": all_tool_results,
+                            "turns": 1,
+                        }
+                    content = format_climate_temperature_summary(
+                        climate_entities,
+                        payloads,
+                        hebrew=bool(re.search(r"[א-ת]", current_query)),
+                    )
+                    return {
+                        "content": content,
+                        "usage": {},
+                        "model": "home-assistant-deterministic-read",
+                        "engine": "home_assistant",
+                        "tool_results": all_tool_results,
+                        "turns": 1,
+                    }
 
             if not entities:
                 if any(not item["success"] for item in tool_results):
@@ -414,6 +492,32 @@ class QueryOrchestrator:
         friendly_name = str(
             data.get("friendly_name") or data.get("entity_id") or entity_id
         )
+        if is_temperature_query(current_query) and entity_domain == "climate":
+            return {
+                "content": format_climate_temperature_summary(
+                    [
+                        {
+                            "entity_id": entity_id,
+                            "friendly_name": friendly_name,
+                            "domain": "climate",
+                            "state": normalized_state,
+                        }
+                    ],
+                    {entity_id: state_result.content},
+                    hebrew=bool(re.search(r"[א-ת]", current_query)),
+                ),
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [
+                    {
+                        "tool_name": "ha_get_state",
+                        "success": True,
+                        "content": state_result.content,
+                    }
+                ],
+                "turns": 1,
+            }
         return {
             "content": f"המצב הנוכחי של **{friendly_name}** הוא **{state}**.",
             "usage": {},
@@ -850,6 +954,17 @@ class QueryOrchestrator:
                     "content": tr.content,
                     "success": tr.success,
                     "arguments": tr.metadata.get("arguments", {}),
+                    **(
+                        {
+                            "approval": {
+                                "action_id": tr.metadata.get("action_id", ""),
+                                "expires_at": tr.metadata.get("expires_at", ""),
+                                "tier": tr.metadata.get("approval_tier", ""),
+                            }
+                        }
+                        if tr.metadata.get("approval_pending")
+                        else {}
+                    ),
                 }
                 for tr in getattr(result, "tool_results", [])
             ],

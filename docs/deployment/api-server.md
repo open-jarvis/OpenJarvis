@@ -258,6 +258,16 @@ Show connection status for all configured channels.
 - `WS /v1/agents/events` streams agent lifecycle events and accepts an optional
   `agent_id` query parameter as a filter.
 
+API-key precedence is: explicit startup argument, `OPENJARVIS_API_KEY`, then
+`[server.auth].api_key`. This resolution is shared by `jarvis serve` and
+`create_app()`. Creating or revoking a key updates `config.toml`; it does not
+reload the key inside an already-running process. Restart after key changes.
+`jarvis auth revoke-key` reports when `OPENJARVIS_API_KEY` still overrides
+configuration and warns that HTTP/WebSocket credentials held by the active
+server remain in effect until reload/restart.
+With no key configured, keyless loopback compatibility remains available,
+but `/v1/approvals/*/approve` still fails closed.
+
 When `OPENJARVIS_API_KEY` or `[server.auth].api_key` is configured,
 programmatic WebSocket clients should send the same
 `Authorization: Bearer <key>` header used by HTTP requests. Browsers cannot set

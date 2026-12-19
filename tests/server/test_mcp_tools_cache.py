@@ -106,6 +106,47 @@ def test_returns_tools_from_external_mcp_file(
     assert adapters == {"file_tool": mock_adapter}
 
 
+@pytest.mark.parametrize(
+    ("server", "tagged"),
+    [
+        # Name signature alone is enough, whatever the server is called.
+        ("custom-server", {"ha_call_write_tool"}),
+        ("home-assistant", {"ha_call_write_tool", "get_weather"}),
+    ],
+)
+@patch("openjarvis.core.config.load_config")
+def test_lazily_discovered_home_assistant_tools_carry_the_policy_tag(
+    mock_load_config: MagicMock, server: str, tagged: set[str]
+):
+    """Tools found after a boot-time MCP outage must still get the HA policy."""
+
+    from openjarvis.server.agent_manager_routes import _get_mcp_tools
+
+    mock_load_config.return_value = _make_config(
+        servers_json=json.dumps([{"name": server, "url": "http://localhost:9999"}]),
+    )
+    discovered = []
+    for tool_name in ("ha_call_write_tool", "get_weather"):
+        adapter = _make_adapter(tool_name)
+        adapter.spec.metadata = {}
+        discovered.append(adapter)
+
+    with (
+        patch("openjarvis.mcp.transport.StreamableHTTPTransport"),
+        patch("openjarvis.mcp.client.MCPClient"),
+        patch("openjarvis.tools.mcp_adapter.MCPToolProvider") as provider,
+    ):
+        provider.return_value.discover.return_value = discovered
+        _tools, adapters = _get_mcp_tools(_FakeAppState())
+
+    flagged = {
+        name
+        for name, adapter in adapters.items()
+        if adapter.spec.metadata.get("homeassistant")
+    }
+    assert flagged == tagged
+
+
 @patch("openjarvis.core.config.load_config")
 def test_stdio_server_passes_environment(mock_load_config: MagicMock, tmp_path: Path):
     from openjarvis.server.agent_manager_routes import _get_mcp_tools

@@ -12,36 +12,57 @@ from typing import Any, Iterable, Optional, Tuple
 
 from openjarvis.core.types import ToolResult
 from openjarvis.tools.approval_store import (
+    EXECUTION_LEASE_SECONDS,
     TIER_HIGH,
+    TIER_MEDIUM,
+    TIER_TRIVIAL,
     ApprovalStore,
 )
 from openjarvis.tools.proactive_tools import get_store
+
+_HA_SERVER_NAMES = frozenset(
+    {"homeassistant", "home_assistant", "home-assistant", "ha", "ha-mcp", "hass"}
+)
+
+
+def _looks_like_homeassistant_tool(tool: Any) -> bool:
+    name = str(getattr(getattr(tool, "spec", None), "name", "")).lower()
+    return name.startswith(("ha_", "hass"))
 
 
 def mark_homeassistant_tools(
     tools: Iterable[Any],
     server_name: str,
 ) -> list[Any]:
-    """Mark discovered MCP tools with their external server provenance."""
-    marked = list(tools)
-    if str(server_name).strip().lower() not in {
-        "homeassistant",
-        "ha",
-        "ha-mcp",
-    }:
-        return marked
+    """Mark Home Assistant MCP tools so every executor applies the HA policy.
 
+    A tool is marked when it comes from a Home Assistant server *or* carries the
+    ``ha_``/``hass`` tool-name signature, so a renamed server entry cannot
+    leave HA writes unguarded. This function never raises.
+    """
+    marked = list(tools)
+    server_is_ha = str(server_name).strip().lower() in _HA_SERVER_NAMES
     for tool in marked:
-        metadata = tool.spec.metadata
-        metadata["mcp_server"] = str(server_name)
-        metadata["homeassistant"] = True
+        try:
+            if not (server_is_ha or _looks_like_homeassistant_tool(tool)):
+                continue
+            metadata = tool.spec.metadata
+            metadata["mcp_server"] = str(server_name)
+            metadata["homeassistant"] = True
+        except Exception:
+            continue
     return marked
 
 
 def is_homeassistant_tool(tool: Any) -> bool:
-    """Return whether a tool is tagged as a Home Assistant MCP tool."""
-    metadata = getattr(tool.spec, "metadata", {}) or {}
-    return bool(metadata.get("homeassistant"))
+    """Return whether a tool is a Home Assistant MCP tool.
+
+    True for a tagged tool and also for one carrying the ``ha_``/``hass`` name
+    signature, so a discovery path that forgot to tag it cannot leave Home
+    Assistant writes unguarded.
+    """
+    metadata = getattr(getattr(tool, "spec", None), "metadata", None) or {}
+    return bool(metadata.get("homeassistant")) or _looks_like_homeassistant_tool(tool)
 
 
 _HA_READ_MARKERS = (
@@ -99,8 +120,6 @@ _HA_ACTION_MARKERS = (
     "הפעל",
     "תפעיל",
     "עצור",
-    "שנה",
-    "קבע",
     "turn on",
     "turn off",
     "switch on",
@@ -155,9 +174,24 @@ def looks_like_homeassistant_read(query: str) -> bool:
     general_active_request = re.search(
         r"(?:מה\s+(?:דולק|דואלק|דלוק|פועל|עובד|נשאר)"
         r"|/status\b"
+        r"|/lights\b"
+        r"|/climate\b"
+        r"|/security\b"
+        r"|/home\b"
+        r"|מה\s+(?:ה)?טמפרטורה"
+        r"|כמה\s+(?:מעלות|טמפרטורה)"
+        r"|מצבי\s+הנורות"
+        r"|מצבי\s+המזגנים"
+        r"|what\s+(?:is\s+)?(?:the\s+)?(?:temperature|degrees)"
+        r"|what(?:'s|\s+is)\s+(?:the\s+)?temperature"
         r"|(?:סיכום\s+)?מצב\s+הבית(?:\s+החכם)?"
         r"|status\s+(?:of\s+)?(?:the\s+)?(?:smart\s+)?home"
         r"|home\s+(?:status|overview)"
+        r"|מצבי\s+הנורות\s+והמפסקים\s+הדומיננטיים"
+        r"|מצבי\s+המזגנים\s+והטמפרטורות"
+        r"|מצב\s+אזעקת\s+הבית"
+        r"|מנעולים\s+אם\s+קיימים"
+        r"|דלתות\s+וחיישני\s+תנועה"
         r"|מה.*(?:דולק|דולקים|פועל|פועלים|עובד|עובדים|פעיל|פעילים)"
         r".*(?:כרגע|בבית|נשאר)"
         r"|איזה\s+(?:מכשירים|אורות|מזגנים|חיישנים)\s+"
@@ -219,9 +253,7 @@ def looks_like_homeassistant_follow_up(
     if isinstance(prior_messages, (list, tuple)):
         for message in prior_messages[-6:]:
             if isinstance(message, dict):
-                prior_content.append(
-                    str(message.get("content", "") or "").lower()
-                )
+                prior_content.append(str(message.get("content", "") or "").lower())
             else:
                 prior_content.append(
                     str(
@@ -322,11 +354,28 @@ def looks_like_homeassistant_follow_up(
     return subject_count == 1
 
 
+def is_temperature_query(query: str) -> bool:
+    """Return whether the query asks for temperatures in climate entities."""
+    text = str(query or "").strip().lower()
+    return bool(
+        re.search(
+            r"(?:מה\s+(?:ה)?טמפרטורה"
+            r"|כמה\s+(?:מעלות|טמפרטורה)"
+            r"|טמפרטורה\s+(?:של|ב|במ|בב)"
+            r"|what\s+(?:is\s+)?(?:the\s+)?(?:temperature|degrees)"
+            r"|what(?:'s|\s+is)\s+(?:the\s+)?temperature"
+            r"|how\s+(?:hot|cold|warm)\s+is)",
+            text,
+        )
+    )
+
+
 def infer_homeassistant_room(query: str) -> str:
     """Infer a single explicit room name from a natural-language follow-up."""
     text = str(query or "").strip().lower()
     room_markers = (
         ("סלון", ("סלון", "living room")),
+        ("ממד", ("ממד",)),
         ("מטבח", ("מטבח", "kitchen")),
         ("חדר שינה", ("חדר שינה", "bedroom")),
         ("מוסך", ("מוסך", "garage")),
@@ -342,6 +391,30 @@ def infer_homeassistant_read_domains(query: str) -> tuple[str, ...]:
     """Infer relevant HA entity domains without assuming an entity inventory."""
     text = str(query or "").strip().lower()
     domains: list[str] = []
+
+    if is_temperature_query(text):
+        return ("climate",)
+    if re.search(r"(?:^|\s)/lights\b", text) or (
+        "נורות" in text and ("מפסקים" in text or "תאורה" in text)
+    ):
+        return ("light", "switch")
+    if re.search(r"(?:^|\s)/climate\b", text) or (
+        "מזגנים" in text and ("טמפרטורות" in text or "מצבי" in text)
+    ):
+        return ("climate",)
+    if re.search(r"(?:^|\s)/security\b", text) or (
+        "אזעקת הבית" in text
+        or "מנעולים" in text
+        or "דלתות" in text
+        or "חיישני תנועה" in text
+    ):
+        return (
+            "alarm_control_panel",
+            "lock",
+            "binary_sensor",
+            "sensor",
+            "camera",
+        )
 
     status_summary = bool(
         re.search(
@@ -512,7 +585,6 @@ _ALLOWED_HA_SERVICES = frozenset(
     {
         "turn_on",
         "turn_off",
-        "toggle",
         "set_temperature",
         "set_hvac_mode",
         "set_fan_mode",
@@ -548,10 +620,35 @@ _KNOWN_HA_STATES = frozenset(
         "armed_home",
         "armed_away",
         "armed_night",
+        "armed_vacation",
         "idle",
         "home",
         "not_home",
+        "opening",
+        "closing",
+        "locking",
+        "unlocking",
+        "jammed",
+        "arming",
+        "disarming",
+        "pending",
+        "triggered",
+        "playing",
+        "paused",
+        "standby",
+        "buffering",
+        "heat",
+        "cool",
+        "heat_cool",
+        "auto",
+        "dry",
+        "fan_only",
     }
+)
+# A device that is still moving: the readback keeps polling instead of calling
+# the state a mismatch, and a write answer carrying one is not yet a verdict.
+_TRANSITIONAL_HA_STATES = frozenset(
+    {"opening", "closing", "locking", "unlocking", "arming", "disarming", "pending"}
 )
 
 
@@ -696,17 +793,171 @@ def _derive_ha_service(
     return ""
 
 
+HA_TIER_T1 = "T1"  # reversible, configured device: immediate + verified
+HA_TIER_T2 = "T2"  # reversible with side effects: human approval
+HA_TIER_T3 = "T3"  # sensitive (locks, alarms, config): human approval
+
+AC_MIN_TEMP_C = 18.0
+AC_MAX_TEMP_C = 28.0
+HA_T2_APPROVAL_TTL_MINUTES = 15
+HA_T3_APPROVAL_TTL_MINUTES = 10
+
+_ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
+_GROUP_TARGET_KEYS = ("area_id", "device_id", "floor_id", "label_id")
+_TARGET_LIKE_KEYS = ("target", "entity_ids", "entities", "entity")
+# T1 (immediate, verified) is limited to these reversible services on
+# allowlisted entities; every other service/domain needs human approval.
+_T1_SERVICES: dict[str, frozenset[str]] = {
+    "light": frozenset({"turn_on", "turn_off"}),
+    "switch": frozenset({"turn_on", "turn_off"}),
+    "climate": frozenset(
+        {"turn_on", "turn_off", "set_temperature", "set_hvac_mode", "set_fan_mode"}
+    ),
+}
+_T3_DOMAINS = frozenset({"lock", "alarm_control_panel", "automation", "script"})
+_T3_SERVICE_MARKERS = (
+    "unlock",
+    "disarm",
+    "lock",
+    "alarm",
+    "delete",
+    "remove",
+    "restore",
+    "backup",
+)
+_HVAC_MODES = frozenset({"off", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"})
+
+
+def _service_data(inner_args: dict[str, Any]) -> dict[str, Any]:
+    """Merge top-level service fields with the nested ``data`` object."""
+    merged = {k: v for k, v in inner_args.items() if k != "data"}
+    data = inner_args.get("data")
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (json.JSONDecodeError, TypeError):
+            data = None
+    if isinstance(data, dict):
+        merged.update(data)
+    return merged
+
+
+def _as_celsius(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    return number
+
+
+def _validate_climate_arguments(service: str, inner_args: dict[str, Any]) -> str:
+    """Enforce the approved 18–28°C range and known HVAC modes."""
+    data = _service_data(inner_args)
+    temperature_keys = (
+        "temperature",
+        "target_temp_low",
+        "target_temp_high",
+    )
+    for key in temperature_keys:
+        if key not in data:
+            continue
+        value = data.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"{key} is not a number"
+        number = _as_celsius(value)
+        if number is None:
+            return f"{key} is not a number"
+        if not AC_MIN_TEMP_C <= number <= AC_MAX_TEMP_C:
+            return (
+                f"טמפרטורה מחוץ לטווח המותר "
+                f"({AC_MIN_TEMP_C:.0f}–{AC_MAX_TEMP_C:.0f}°C)"
+            )
+    low = data.get("target_temp_low")
+    high = data.get("target_temp_high")
+    if low not in (None, "") and high not in (None, ""):
+        low_number = _as_celsius(low)
+        high_number = _as_celsius(high)
+        if (
+            isinstance(low, bool)
+            or isinstance(high, bool)
+            or not isinstance(low, (int, float))
+            or not isinstance(high, (int, float))
+            or low_number is None
+            or high_number is None
+        ):
+            return "target_temp_low/high must be numeric"
+        if low_number > high_number:
+            return "target_temp_low cannot exceed target_temp_high"
+    if service == "set_temperature":
+        keys = ("temperature", "target_temp_low", "target_temp_high")
+        provided = [k for k in keys if data.get(k) not in (None, "")]
+        if not provided:
+            return "set_temperature requires a temperature value"
+        for key in provided:
+            number = _as_celsius(data.get(key))
+            if number is None:
+                return f"{key} is not a number"
+            if not AC_MIN_TEMP_C <= number <= AC_MAX_TEMP_C:
+                return (
+                    f"טמפרטורה מחוץ לטווח המותר "
+                    f"({AC_MIN_TEMP_C:.0f}–{AC_MAX_TEMP_C:.0f}°C)"
+                )
+    if service in {"set_temperature", "set_hvac_mode"}:
+        mode = str(data.get("hvac_mode", "")).strip().lower()
+        if service == "set_hvac_mode" and not mode:
+            return "set_hvac_mode requires hvac_mode"
+        if mode and mode not in _HVAC_MODES:
+            return f"unsupported hvac_mode: {mode}"
+    return ""
+
+
 def _validate_ha_write_arguments(
     tool_name: str,
     arguments: dict[str, Any],
-    allowed_entity_ids: frozenset[str],
+    allowed_entity_ids: frozenset[str] | None = None,
 ) -> str:
+    """Structural validation of one Home Assistant write.
+
+    ``allowed_entity_ids`` is accepted for backward compatibility; entity
+    membership decides the approval tier (see ``classify_ha_write_tier``) and
+    no longer rejects a call outright.
+    """
     inner_name, inner_args = _unwrap_nested_arguments(arguments)
-    top_entity_id = str(arguments.get("entity_id", "")).strip()
-    nested_entity_id = str(inner_args.get("entity_id", "")).strip()
+    raw_top = arguments.get("entity_id", "")
+    raw_nested = inner_args.get("entity_id", "")
+    for raw in (raw_top, raw_nested):
+        if raw not in (None, "") and not isinstance(raw, str):
+            return "entity_id must be a single exact entity"
+    top_entity_id = str(raw_top or "").strip()
+    nested_entity_id = str(raw_nested or "").strip()
     if top_entity_id and nested_entity_id and top_entity_id != nested_entity_id:
         return "top-level/nested entity_id mismatch"
-    entity_id = str(inner_args.get("entity_id", "")).strip()
+    entity_id = nested_entity_id
+    if entity_id and not _ENTITY_ID_RE.match(entity_id):
+        return f"entity_id must name exactly one entity: {entity_id}"
+    if entity_id:
+        for scope in (arguments, inner_args, _service_data(inner_args)):
+            if any(
+                scope.get(key) not in (None, "", [], {})
+                for key in _GROUP_TARGET_KEYS + _TARGET_LIKE_KEYS
+            ):
+                return "group targets (area/device/label) are not allowed"
+        data = inner_args.get("data")
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except (json.JSONDecodeError, TypeError):
+                return "service data must be an object"
+        if isinstance(data, dict):
+            if str(data.get("entity_id", entity_id) or entity_id).strip() != entity_id:
+                return "service data names a different entity"
+            for key, value in data.items():
+                if key in inner_args and key != "data" and inner_args[key] != value:
+                    return f"conflicting values for {key}"
     if not entity_id:
         compact = re.sub(
             r"[^a-z0-9]",
@@ -726,8 +977,6 @@ def _validate_ha_write_arguments(
         ):
             return ""
         return "missing exact entity_id"
-    if entity_id not in allowed_entity_ids:
-        return f"entity_id is not in the centralized allowlist: {entity_id}"
 
     top_state = str(arguments.get("state", "")).strip().lower()
     nested_state = str(inner_args.get("state", "")).strip().lower()
@@ -755,6 +1004,10 @@ def _validate_ha_write_arguments(
         return "missing or unrecognized service"
     if service not in _ALLOWED_HA_SERVICES:
         return f"service is not allowed: {service}"
+    if entity_domain == "climate":
+        climate_error = _validate_climate_arguments(service, inner_args)
+        if climate_error:
+            return climate_error
     state_expectations = {
         "turn_on": "on",
         "turn_off": "off",
@@ -775,32 +1028,39 @@ def _validate_ha_write_arguments(
 def _validate_ha_read_arguments(
     tool_name: str,
     arguments: dict[str, Any],
+    allowed_entity_ids: frozenset[str] | None = None,
+) -> str:
+    """Reads are allowed for any entity; only reject inconsistent arguments."""
+    inner_name, inner_args = _unwrap_nested_arguments(arguments)
+    for key in ("entity_id", "state", "domain", "service"):
+        top = str(arguments.get(key, "") or "").strip().lower()
+        nested = str(inner_args.get(key, "") or "").strip().lower()
+        if top and nested and top != nested:
+            return f"top-level/nested {key} mismatch"
+    return ""
+
+
+def classify_ha_write_tier(
+    entity_id: str,
+    service: str,
     allowed_entity_ids: frozenset[str],
 ) -> str:
-    """Require exact entity_id for read calls and apply the custom allowlist."""
-    inner_name, inner_args = _unwrap_nested_arguments(arguments)
-    top_entity_id = str(arguments.get("entity_id", "")).strip()
-    nested_entity_id = str(inner_args.get("entity_id", "")).strip()
-    if top_entity_id and nested_entity_id and top_entity_id != nested_entity_id:
-        return "top-level/nested entity_id mismatch"
-    top_state = str(arguments.get("state", "")).strip().lower()
-    nested_state = str(inner_args.get("state", "")).strip().lower()
-    if top_state and nested_state and top_state != nested_state:
-        return "top-level/nested state mismatch"
-    top_domain = str(arguments.get("domain", "")).strip().lower()
-    nested_domain = str(inner_args.get("domain", "")).strip().lower()
-    if top_domain and nested_domain and top_domain != nested_domain:
-        return "top-level/nested domain mismatch"
-    top_service = str(arguments.get("service", "")).strip().lower()
-    nested_service = str(inner_args.get("service", "")).strip().lower()
-    if top_service and nested_service and top_service != nested_service:
-        return "top-level/nested service mismatch"
-    entity_id = nested_entity_id or top_entity_id
-    if not entity_id:
-        return "missing exact entity_id"
-    if entity_id not in allowed_entity_ids:
-        return f"entity_id is not in the centralized allowlist: {entity_id}"
-    return ""
+    """Approval tier for one exact-entity write.
+
+    T1 (immediate, verified): reversible light/switch/climate in the configured
+    allowlist. T3 (approval, short TTL): locks, alarms, automations/scripts and
+    destructive services. Everything else is T2 (approval).
+    """
+    domain = entity_id.split(".", 1)[0].strip().lower()
+    service = str(service or "").strip().lower()
+    if domain in _T3_DOMAINS or any(m in service for m in _T3_SERVICE_MARKERS):
+        return HA_TIER_T3
+    if (
+        entity_id in allowed_entity_ids
+        and service in _T1_SERVICES.get(domain, frozenset())
+    ):
+        return HA_TIER_T1
+    return HA_TIER_T2
 
 
 def _action_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -832,21 +1092,43 @@ def _action_fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
     return ":".join(parts)
 
 
-def _safe_description(tool_name: str, arguments: dict[str, Any]) -> str:
+_DESCRIPTION_FIELDS = (
+    # The service and its target come first so a long model-controlled field
+    # can never push them out of the visible part of an approval prompt.
+    "service",
+    "domain",
+    "entity_id",
+    "area_id",
+    "device_id",
+    "room",
+    "location",
+    "action",
+)
+_DESCRIPTION_FIELD_LIMIT = 48
+_DESCRIPTION_PAYLOAD_LIMIT = 160
+# Keeps letters (any script), digits, spaces and a few separators; everything
+# else -- Markdown/HTML markup, brackets, quotes, control characters -- is
+# dropped, so model-controlled text cannot add links or emphasis to a prompt.
+_DESCRIPTION_STRIP_RE = re.compile(r"[^\w\s.:/,=-]")
+
+
+def _clean_description_text(value: Any, limit: int) -> str:
+    text = _DESCRIPTION_STRIP_RE.sub("", str(value))
+    return re.sub(r"\s+", " ", text).strip()[:limit]
+
+
+def _safe_description(
+    tool_name: str,
+    arguments: dict[str, Any],
+    tier: str = HA_TIER_T3,
+) -> str:
     inner_name, inner_args = _unwrap_nested_arguments(arguments)
 
-    display_name = inner_name or tool_name
+    display_name = _clean_description_text(
+        inner_name or tool_name, _DESCRIPTION_FIELD_LIMIT
+    )
     targets = []
-    for key in (
-        "entity_id",
-        "area_id",
-        "room",
-        "location",
-        "device_id",
-        "domain",
-        "service",
-        "action",
-    ):
+    for key in _DESCRIPTION_FIELDS:
         value = inner_args.get(key)
         if value not in (None, ""):
             sanitized_value = _sanitize_sensitive_value(value)
@@ -857,21 +1139,74 @@ def _safe_description(tool_name: str, arguments: dict[str, Any]) -> str:
                     ensure_ascii=False,
                 )
             if sanitized_value not in (None, "", "[redacted]"):
-                targets.append(f"{key}={sanitized_value}")
+                cleaned = _clean_description_text(
+                    sanitized_value, _DESCRIPTION_FIELD_LIMIT
+                )
+                if cleaned:
+                    targets.append(f"{key}={cleaned}")
     payload_text = ""
     if inner_args:
-        payload_text = json.dumps(
-            _sanitize_sensitive_value(inner_args),
-            sort_keys=True,
-            ensure_ascii=False,
+        payload_text = _clean_description_text(
+            json.dumps(
+                _sanitize_sensitive_value(inner_args),
+                sort_keys=True,
+                ensure_ascii=False,
+            ),
+            _DESCRIPTION_PAYLOAD_LIMIT,
         )
-        payload_text = re.sub(r"[^a-zA-Z0-9:_\\-{},.[\\] ]", "", payload_text)
-        payload_text = payload_text[:200]
     suffix_parts = targets
     if payload_text:
         suffix_parts.append(f"payload={payload_text}")
     suffix = f" ({', '.join(suffix_parts)})" if suffix_parts else ""
-    return f"פעולת בית חכם רגישה: {display_name}{suffix}"
+    label = (
+        "פעולת בית חכם רגישה" if tier == HA_TIER_T3 else "פעולת בית חכם הדורשת אישור"
+    )
+    return f"{label}: {display_name}{suffix}"
+
+
+# Process-wide policy consulted by every ToolExecutor for Home Assistant tools,
+# so no agent/REST/MCP route can reach a write without the same decision.
+_ACTIVE_POLICY: Optional["SmartHomeToolPolicy"] = None
+_ACTIVE_POLICY_LOCK = threading.Lock()
+
+
+def set_active_policy(policy: Optional["SmartHomeToolPolicy"]) -> None:
+    global _ACTIVE_POLICY
+    with _ACTIVE_POLICY_LOCK:
+        _ACTIVE_POLICY = policy
+
+
+def get_active_policy() -> "SmartHomeToolPolicy":
+    global _ACTIVE_POLICY
+    with _ACTIVE_POLICY_LOCK:
+        if _ACTIVE_POLICY is None:
+            _ACTIVE_POLICY = SmartHomeToolPolicy(())
+        return _ACTIVE_POLICY
+
+
+def guard_homeassistant_call(
+    tool_name: str,
+    arguments: dict[str, Any],
+    requester_id: str,
+) -> Optional[ToolResult]:
+    """Return a denial/pending result, or ``None`` when the call may run."""
+    try:
+        decision = get_active_policy().evaluate(tool_name, arguments, requester_id)
+    except Exception:
+        return ToolResult(
+            tool_name=tool_name,
+            success=False,
+            content="פעולת בית חכם נדחתה: בדיקת המדיניות נכשלה.",
+        )
+    if decision is True:
+        return None
+    if isinstance(decision, ToolResult):
+        return decision
+    return ToolResult(
+        tool_name=tool_name,
+        success=False,
+        content="פעולת בית חכם נדחתה על־ידי המדיניות.",
+    )
 
 
 class SmartHomeToolPolicy:
@@ -916,16 +1251,30 @@ class SmartHomeToolPolicy:
             or ""
         ).strip()
         try:
-            from openjarvis.tools.request_context import (
-                get_requester_id,
-                is_shared_personal_principal,
-                is_synthetic_principal,
-            )
+            from openjarvis.tools.request_context import get_requester_id
 
             context_requester = get_requester_id()
         except Exception:
             context_requester = ""
-        requester_id = explicit_requester or context_requester
+        return self.evaluate(
+            tool_name,
+            arguments,
+            explicit_requester or context_requester,
+        )
+
+    def evaluate(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        requester_id: str,
+    ) -> bool | ToolResult:
+        """Decide one call: ``True`` to run, or a denial/pending ``ToolResult``."""
+        from openjarvis.tools.request_context import (
+            is_shared_personal_principal,
+            is_synthetic_principal,
+        )
+
+        requester_id = str(requester_id or "").strip()
         if not requester_id:
             return ToolResult(
                 tool_name=tool_name,
@@ -943,89 +1292,86 @@ class SmartHomeToolPolicy:
                     "Home Assistant tools."
                 ),
             )
+        if not isinstance(arguments, dict):
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                content="פעולת בית חכם נדחתה: ארגומנטים לא תקינים.",
+            )
 
         inner_name, inner_args = _unwrap_nested_arguments(arguments)
-        risk = classify_homeassistant_tool(tool_name)
-        if risk == "read":
-            validation_error = _validate_ha_read_arguments(
-                tool_name,
-                arguments,
-                self.allowed_entity_ids,
-            )
-        else:
-            validation_error = _validate_ha_write_arguments(
-                tool_name,
-                arguments,
-                self.allowed_entity_ids,
-            )
+        outer_risk = classify_homeassistant_tool(tool_name)
+        inner_risk = classify_homeassistant_tool(inner_name) if inner_name else ""
+        # A proxy is only a read when the tool it wraps is itself a read.
+        is_read = inner_risk == "read" if inner_name else outer_risk == "read"
+        if is_read:
+            validation_error = _validate_ha_read_arguments(tool_name, arguments)
+            if validation_error:
+                return ToolResult(
+                    tool_name=tool_name,
+                    success=False,
+                    content=f"פעולת בית חכם נדחתה: {validation_error}",
+                )
+            return True
+
+        validation_error = _validate_ha_write_arguments(tool_name, arguments)
         if validation_error:
             return ToolResult(
                 tool_name=tool_name,
                 success=False,
                 content=f"פעולת בית חכם נדחתה: {validation_error}",
             )
-        if inner_name:
-            domain = str(inner_args.get("domain", "")).strip().lower()
-            service = str(inner_args.get("service", "")).strip().lower()
-            sensitive_services = {
-                "unlock",
-                "disarm",
-                "lock",
-                "alarm",
-                "delete",
-                "remove",
-                "restore",
-                "backup",
-            }
-            sensitive_domains = {
-                "lock",
-                "alarm_control_panel",
-                "automation",
-                "script",
-            }
-            if (
-                domain in sensitive_domains
-                or service in sensitive_services
-                or any(marker in service for marker in sensitive_services)
-            ):
-                risk = "sensitive"
-            elif service or domain:
-                risk = "normal"
-        if risk in {"read", "normal"}:
+
+        entity_id = str(inner_args.get("entity_id", "") or "").strip()
+        if entity_id:
+            service = _derive_ha_service(tool_name, inner_name, inner_args)
+            tier = classify_ha_write_tier(entity_id, service, self.allowed_entity_ids)
+            if tier == HA_TIER_T1 and not inner_name and outer_risk == "sensitive":
+                tier = HA_TIER_T3
+            # Only a plain service call may be tiered by its arguments; any other
+            # wrapped write tool (config, bulk, set-entity, ...) or a delete
+            # proxy is sensitive no matter what entity/service it carries.
+            if inner_name and inner_name != "ha_call_service":
+                tier = HA_TIER_T3
+            if "delete" in re.sub(r"[^a-z]", "", f"{tool_name}{inner_name}".lower()):
+                tier = HA_TIER_T3
+        else:
+            tier = HA_TIER_T3
+        if tier == HA_TIER_T1:
             return True
 
         fingerprint = _action_fingerprint(tool_name, arguments)
         permission_key = f"homeassistant:{fingerprint}"
 
-        existing = None
-        for action in self.store.list_pending(requester_id=requester_id):
-            if (
-                action.permission_key == permission_key
-                and action.requester_id == requester_id
-            ):
-                existing = action
-                break
+        action = self.store.queue_or_get_pending(
+            action_type=f"homeassistant_{tool_name}",
+            description=_safe_description(tool_name, arguments, tier),
+            payload={
+                "tool_name": tool_name,
+                "tool_arguments": arguments,
+            },
+            permission_key=permission_key,
+            tier=TIER_HIGH if tier == HA_TIER_T3 else TIER_MEDIUM,
+            requester_id=requester_id,
+            ttl_minutes=(
+                HA_T3_APPROVAL_TTL_MINUTES
+                if tier == HA_TIER_T3
+                else HA_T2_APPROVAL_TTL_MINUTES
+            ),
+        )
 
-        if existing is not None:
-            action = existing
-        else:
-            action = self.store.queue_action(
-                action_type=f"homeassistant_{tool_name}",
-                description=_safe_description(tool_name, arguments),
-                payload={
-                    "tool_name": tool_name,
-                    "tool_arguments": arguments,
-                    "allowed_entity_ids": sorted(self.allowed_entity_ids),
-                },
-                permission_key=permission_key,
-                tier=TIER_HIGH,
-                requester_id=requester_id,
-            )
-
+        kind = "רגישה" if tier == HA_TIER_T3 else "הדורשת אישור"
         return ToolResult(
             tool_name=tool_name,
             success=False,
-            content=(f"פעולה רגישה ממתינה לאישור [{action.id}]. הפעולה לא בוצעה."),
+            content=(f"פעולה {kind} ממתינה לאישור [{action.id}]. הפעולה לא בוצעה."),
+            metadata={
+                "approval_pending": True,
+                "action_id": action.id,
+                "approval_tier": tier,
+                "description": action.description,
+                "expires_at": action.expires_at,
+            },
         )
 
 
@@ -1049,6 +1395,7 @@ def _execute_tool_with_timeout(
                 tool_name=tool.spec.name,
                 content="Home Assistant operation timed out",
                 success=False,
+                metadata={"error_kind": "timeout"},
             )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -1139,160 +1486,436 @@ def _payload_state(payload: Any) -> str:
     return next(iter(unique))
 
 
+_STATEFUL_DOMAINS = frozenset(
+    {
+        "light",
+        "switch",
+        "fan",
+        "climate",
+        "media_player",
+        "cover",
+        "lock",
+        "alarm_control_panel",
+        "input_boolean",
+        "automation",
+        "siren",
+    }
+)
+
+_STRICT_WRITE_STATE_SERVICES = frozenset(
+    {
+        "turn_on",
+        "turn_off",
+        "lock",
+        "unlock",
+        "alarm_disarm",
+        "alarm_arm_home",
+        "alarm_arm_away",
+    }
+)
+
+_FIXED_EXPECTED_STATES = {
+    "lock": frozenset({"locked"}),
+    "unlock": frozenset({"unlocked"}),
+    "alarm_disarm": frozenset({"disarmed"}),
+    "alarm_arm_home": frozenset({"armed_home"}),
+    "alarm_arm_away": frozenset({"armed_away"}),
+    "alarm_arm_night": frozenset({"armed_night"}),
+    "open_cover": frozenset({"open", "opening"}),
+    "close_cover": frozenset({"closed", "closing"}),
+    "media_play": frozenset({"playing"}),
+    "media_pause": frozenset({"paused"}),
+    "media_stop": frozenset({"idle", "off", "standby"}),
+}
+
+_TURN_ON_STATES = {
+    "media_player": frozenset({"on", "idle", "playing", "paused", "standby"}),
+    "climate": frozenset(
+        {"on", "heat", "cool", "heat_cool", "auto", "dry", "fan_only"}
+    ),
+}
+
+
+def expected_ha_states(
+    entity_id: str,
+    service: str,
+    inner_args: dict[str, Any],
+) -> frozenset[str]:
+    """States that prove a service call took effect (empty when unverifiable)."""
+    domain = str(entity_id or "").split(".", 1)[0].strip().lower()
+    if service in {"turn_on", "turn_off"} and domain not in _STATEFUL_DOMAINS:
+        # scene/script/button/... states are timestamps or transient: nothing
+        # meaningful to read back.
+        return frozenset()
+    if service == "turn_off":
+        return frozenset({"off"})
+    if service == "turn_on":
+        return _TURN_ON_STATES.get(domain, frozenset({"on"}))
+    if service == "set_hvac_mode":
+        mode = str(_service_data(inner_args).get("hvac_mode", "")).strip().lower()
+        return frozenset({mode}) if mode else frozenset()
+    return _FIXED_EXPECTED_STATES.get(service, frozenset())
+
+
+def expected_ha_temperature(
+    service: str,
+    inner_args: dict[str, Any],
+) -> float | None:
+    data = _service_data(inner_args)
+    temperature_keys = (
+        "temperature",
+        "target_temp_low",
+        "target_temp_high",
+    )
+    for key in temperature_keys:
+        if key in data:
+            return _as_celsius(data.get(key))
+    return None
+
+
+def climate_temperature_details(payload: Any) -> dict[str, Any]:
+    """Extract a climate entity's current/target temperature and state."""
+    attributes = _payload_attributes(payload)
+    unit = str(attributes.get("temperature_unit") or "°C").strip()
+    current = attributes.get("current_temperature")
+    target = attributes.get("temperature")
+    state = _payload_state(payload)
+    name = str(attributes.get("friendly_name") or "").strip()
+    if not name:
+        name = _payload_entity_id(payload)
+    return {
+        "name": name,
+        "current_temperature": current,
+        "target_temperature": target,
+        "temperature_unit": unit,
+        "state": state,
+    }
+
+
+def format_climate_temperature_summary(
+    entities: list[dict],
+    payloads: dict[str, Any],
+    *,
+    hebrew: bool,
+) -> str:
+    """Render live climate temperatures without relying on model inference."""
+    lines: list[str] = []
+    for item in entities:
+        entity_id = str(item.get("entity_id") or "").strip()
+        payload = payloads.get(entity_id)
+        details = climate_temperature_details(payload)
+        name = str(
+            item.get("friendly_name") or details.get("name") or entity_id
+        ).strip()
+        current = details.get("current_temperature")
+        target = details.get("target_temperature")
+        unit = str(details.get("temperature_unit") or "°C").strip()
+        state = str(details.get("state") or item.get("state") or "").strip()
+
+        if hebrew:
+            text = f"{name}: "
+            if current is not None:
+                text += f"טמפרטורה נוכחית {current}{unit}"
+            else:
+                text += "טמפרטורה נוכחית לא זמינה"
+            if target is not None:
+                text += f", יעד {target}{unit}"
+            if state:
+                text += f", מצב {state}"
+        else:
+            text = f"{name}: "
+            if current is not None:
+                text += f"current temperature {current}{unit}"
+            else:
+                text += "current temperature unavailable"
+            if target is not None:
+                text += f", target {target}{unit}"
+            if state:
+                text += f", state {state}"
+        lines.append(text)
+
+    if not lines:
+        return "לא נמצאו מזגנים." if hebrew else "No climate entities were found."
+    if hebrew:
+        return "מצבי הטמפרטורה כרגע:\n" + "\n".join(f"- {line}" for line in lines)
+    return "Current temperature status:\n" + "\n".join(f"- {line}" for line in lines)
+
+
+def _payload_attributes(payload: Any) -> dict[str, Any]:
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    if not isinstance(payload, dict):
+        return {}
+    attributes = payload.get("attributes")
+    if isinstance(attributes, dict):
+        return attributes
+    for key in ("data", "result", "entity", "state"):
+        nested = payload.get(key)
+        if isinstance(nested, dict):
+            found = _payload_attributes(nested)
+            if found:
+                return found
+    return {}
+
+
+# How long the post-write state readback polls before giving up.
+_READBACK_DEADLINE_SECONDS = 3.0
+
+
+_AMBIGUOUS_FAILURE_RE = re.compile(
+    r"timed?[ -]?out|timeout|\b5\d\d\b|server error|bad gateway|"
+    r"service unavailable|temporarily unavailable|"
+    r"connection (?:reset|aborted|closed|lost)|econnreset|remote end closed|"
+    r"read ?error|broken pipe|unexpected eof|server disconnected",
+    re.IGNORECASE,
+)
+
+
+def _failure_kind(result: ToolResult) -> str:
+    """Classify a failed write: ``server`` (explicit error) else uncertain.
+
+    An error that reports a timeout or a gateway/5xx failure is not an explicit
+    service error even when the MCP layer flags it as one: the request may have
+    reached Home Assistant before the connection gave up.
+    """
+    kind = str((result.metadata or {}).get("error_kind", "")).strip().lower()
+    ambiguous = bool(_AMBIGUOUS_FAILURE_RE.search(str(result.content or "")))
+    if kind == "server":
+        return "timeout" if ambiguous else "server"
+    if kind in {"timeout", "transport"}:
+        return kind
+    return "timeout" if ambiguous else "unknown"
+
+
+def _readback_matches(
+    homeassistant_tools: list[Any],
+    entity_id: str,
+    expected_states: frozenset[str],
+    expected_temperature: float | None,
+) -> Tuple[bool, str]:
+    """Poll the device state; ``(True, "")`` only when it matches the request."""
+    read_proxy = None
+    for candidate in homeassistant_tools:
+        if candidate.spec.name == "ha_call_read_tool":
+            read_proxy = candidate
+            break
+    if read_proxy is None:
+        return False, "לא ניתן לאמת את מצב המכשיר לאחר הפעולה"
+    read_timeout = float(getattr(read_proxy.spec, "timeout_seconds", 30.0) or 30.0)
+    deadline = time.monotonic() + _READBACK_DEADLINE_SECONDS
+    while time.monotonic() <= deadline:
+        read_result = _execute_tool_with_timeout(
+            read_proxy,
+            timeout_seconds=min(read_timeout, _READBACK_DEADLINE_SECONDS),
+            name="ha_get_state",
+            arguments={"entity_id": entity_id},
+        )
+        if not read_result.success:
+            break
+        read_payload: Any = read_result.content
+        if isinstance(read_payload, str):
+            try:
+                read_payload = json.loads(read_payload)
+            except (json.JSONDecodeError, TypeError):
+                read_payload = {}
+        returned_entity_id = _payload_entity_id(read_payload)
+        if not returned_entity_id or returned_entity_id != entity_id:
+            return False, "לא אומת שהמצב שייך לישות המבוקשת"
+        state = _payload_state(read_payload)
+        if not state:
+            return False, "לא התקבל מצב מאומת מהמערכת"
+        state_ok = not expected_states or state in expected_states
+        temperature_ok = True
+        if expected_temperature is not None:
+            actual = _as_celsius(_payload_attributes(read_payload).get("temperature"))
+            temperature_ok = (
+                actual is not None and abs(actual - expected_temperature) < 0.05
+            )
+        if state_ok and temperature_ok:
+            return True, ""
+        time.sleep(0.1)
+    return False, "לא אומת מצב המכשיר לאחר הפעולה"
+
+
 def execute_homeassistant_action(
     action: Any,
     homeassistant_tools: Iterable[Any],
     allowed_entity_ids: Iterable[str] | None = None,
 ) -> Tuple[bool, str]:
-    """Execute an approved pending action through its HA MCP adapter."""
+    """Execute an approved pending action through its HA MCP adapter.
+
+    Returns an :class:`~openjarvis.tools.approval_execution.ExecutionResult`
+    (unpacks as ``(success, message)``) whose ``outcome`` is:
+
+    * ``executed``     the write succeeded and the device state was read back
+      (or no readback is meaningful, e.g. configuration tools);
+    * ``not_executed`` proven: rejected before anything was dispatched;
+    * ``failed``       Home Assistant explicitly reported an error;
+    * ``uncertain``    timeout/transport error/unverified: the change may have
+      been applied, so the caller must never retry it blindly. When the write
+      call did not return but the readback shows the requested state, the
+      result is ``executed`` (the goal state is verified, not assumed).
+
+    ``allowed_entity_ids`` is accepted for backward compatibility; the
+    approval itself, not the allowlist, authorizes this exact payload.
+    """
+    from openjarvis.tools import approval_execution as outcomes
+
     payload = getattr(action, "payload", {}) or {}
     tool_name = payload.get("tool_name", "")
     tool_arguments = payload.get("tool_arguments", {})
     if not isinstance(tool_arguments, dict):
-        return False, "Invalid Home Assistant action arguments"
+        return outcomes.not_executed("Invalid Home Assistant action arguments")
+    canonical_action_type = f"homeassistant_{tool_name}"
+    declared_action_type = str(
+        getattr(action, "action_type", "") or ""
+    ).strip().lower()
+    if declared_action_type != canonical_action_type.lower():
+        return outcomes.not_executed(
+            "Declared action type does not match the canonical Home Assistant payload"
+        )
 
-    effective_allowlist: Iterable[str] = (
-        allowed_entity_ids
-        if allowed_entity_ids is not None
-        else payload.get("allowed_entity_ids") or _DEFAULT_ALLOWED_HA_ENTITY_IDS
-    )
-    effective_allowlist = frozenset(
-        str(entity_id).strip()
-        for entity_id in effective_allowlist
-        if str(entity_id).strip()
-    )
-    validation_error = _validate_ha_write_arguments(
-        tool_name,
-        tool_arguments,
-        effective_allowlist,
-    )
+    validation_error = _validate_ha_write_arguments(tool_name, tool_arguments)
     if validation_error:
-        return False, f"פעולת בית חכם נדחתה: {validation_error}"
+        return outcomes.not_executed(f"פעולת בית חכם נדחתה: {validation_error}")
 
-    for tool in homeassistant_tools:
-        if tool.spec.name == tool_name:
-            try:
-                write_timeout = float(
-                    getattr(tool.spec, "timeout_seconds", 30.0) or 30.0
+    tools = list(homeassistant_tools)
+    tool = next((t for t in tools if t.spec.name == tool_name), None)
+    if tool is None:
+        return outcomes.not_executed(
+            f"Home Assistant tool '{tool_name}' is unavailable"
+        )
+
+    inner_name, inner_args = _unwrap_nested_arguments(tool_arguments)
+    service = _derive_ha_service(tool_name, inner_name, inner_args)
+    entity_id = str(inner_args.get("entity_id", "")).strip()
+    if entity_id:
+        allowed = (
+            frozenset(str(value) for value in allowed_entity_ids)
+            if allowed_entity_ids is not None
+            else frozenset(_DEFAULT_ALLOWED_HA_ENTITY_IDS)
+        )
+        tier_name = classify_ha_write_tier(entity_id, service, allowed)
+        server_tier = (
+            TIER_HIGH
+            if tier_name == HA_TIER_T3
+            else TIER_MEDIUM
+            if tier_name == HA_TIER_T2
+            else TIER_TRIVIAL
+        )
+        declared_tier = str(getattr(action, "tier", "") or "").strip().lower()
+        if declared_tier and declared_tier != server_tier:
+            return outcomes.not_executed(
+                "Approval tier does not match the server-derived Home Assistant tier"
+            )
+    else:
+        declared_tier = str(getattr(action, "tier", "") or "").strip().lower()
+        if declared_tier and declared_tier != TIER_HIGH:
+            return outcomes.not_executed(
+                "Entity-less Home Assistant write requires TIER_HIGH approval"
+            )
+    expected_states = (
+        expected_ha_states(entity_id, service, inner_args)
+        if entity_id
+        else frozenset()
+    )
+    expected_temperature = expected_ha_temperature(service, inner_args)
+    can_verify = bool(entity_id) and (
+        bool(expected_states) or expected_temperature is not None
+    )
+
+    def uncertain_or_reconciled(reason: str) -> Tuple[bool, str]:
+        # The write did not return a usable result; the change may still have
+        # been applied. Only a verified goal state is reported as executed.
+        if can_verify:
+            verified, _why = _readback_matches(
+                tools, entity_id, expected_states, expected_temperature
+            )
+            if verified:
+                return outcomes.executed(
+                    "המצב המבוקש אומת בקריאה חוזרת (תגובת הפעולה לא התקבלה)"
                 )
-                result = _execute_tool_with_timeout(
-                    tool,
-                    timeout_seconds=write_timeout,
-                    **tool_arguments,
-                )
-                if not result.success:
-                    return False, str(result.content)
+        return outcomes.uncertain(
+            f"{reason} — ייתכן שהפעולה בוצעה; בדוק את המכשיר, לא ניסיתי שוב"
+        )
 
-                inner_name, inner_args = _unwrap_nested_arguments(tool_arguments)
-                service = _derive_ha_service(
-                    tool_name,
-                    inner_name,
-                    inner_args,
-                )
-                entity_id = str(inner_args.get("entity_id", "")).strip()
-                write_payload: Any = result.content
-                if isinstance(write_payload, str):
-                    try:
-                        write_payload = json.loads(write_payload)
-                    except (json.JSONDecodeError, TypeError):
-                        write_payload = None
-                if not isinstance(write_payload, dict):
-                    return (
-                        False,
-                        "לא התקבל payload מאומת מהפעולה",
-                    )
-                if isinstance(write_payload, dict):
-                    returned_write_entity = _payload_entity_id(write_payload)
-                    if not returned_write_entity:
-                        return (
-                            False,
-                            "לא התקבל מזהה ישות מאומת מהפעולה",
-                        )
-                    if returned_write_entity != entity_id:
-                        return (
-                            False,
-                            "לא אומת שהפעולה בוצעה על ישות המבוקשת",
-                        )
-                state_expectations = {
-                    "turn_on": "on",
-                    "turn_off": "off",
-                    "lock": "locked",
-                    "unlock": "unlocked",
-                    "alarm_disarm": "disarmed",
-                    "alarm_arm_home": "armed_home",
-                    "alarm_arm_away": "armed_away",
-                }
-                expected = state_expectations.get(service)
-                if expected and isinstance(write_payload, dict):
-                    write_state = _payload_state(write_payload)
-                    if not write_state:
-                        return (
-                            False,
-                            "לא התקבל מצב מאומת מהפעולה",
-                        )
-                    if write_state != expected:
-                        return (
-                            False,
-                            "לא אומת מצב המכשיר שהוחזר מהפעולה",
-                        )
-                if expected and entity_id:
-                    read_proxy = None
-                    for candidate in homeassistant_tools:
-                        if candidate.spec.name == "ha_call_read_tool":
-                            read_proxy = candidate
-                            break
-                    if read_proxy is None:
-                        return (
-                            False,
-                            "לא ניתן לאמת את מצב המכשיר לאחר הפעולה",
-                        )
-                    read_timeout = float(
-                        getattr(read_proxy.spec, "timeout_seconds", 30.0) or 30.0
-                    )
-                    verified = False
-                    deadline = time.monotonic() + 3.0
-                    while time.monotonic() <= deadline:
-                        read_result = _execute_tool_with_timeout(
-                            read_proxy,
-                            timeout_seconds=min(read_timeout, 3.0),
-                            name="ha_get_state",
-                            arguments={"entity_id": entity_id},
-                        )
-                        if not read_result.success:
-                            break
-                        read_payload: Any = read_result.content
-                        if isinstance(read_payload, str):
-                            try:
-                                read_payload = json.loads(read_payload)
-                            except (json.JSONDecodeError, TypeError):
-                                read_payload = {}
-                        returned_entity_id = _payload_entity_id(read_payload)
-                        if not returned_entity_id or returned_entity_id != entity_id:
-                            return (
-                                False,
-                                "לא אומת שהמצב שייך לישות המבוקשת",
-                            )
-                        state = _payload_state(read_payload)
-                        if not state:
-                            return (
-                                False,
-                                "לא התקבל מצב מאומת מהמערכת",
-                            )
-                        if state == expected:
-                            verified = True
-                            break
-                        time.sleep(0.1)
-                    if not verified:
-                        return (
-                            False,
-                            "לא אומת מצב המכשיר לאחר הפעולה",
-                        )
+    try:
+        write_timeout = float(getattr(tool.spec, "timeout_seconds", 30.0) or 30.0)
+        # The write must settle inside its execution lease: otherwise a sweep
+        # would file a call that is still running (and may yet succeed) as
+        # uncertain, and its late result would be discarded.
+        write_timeout = min(write_timeout, EXECUTION_LEASE_SECONDS - 30.0)
+        result = _execute_tool_with_timeout(
+            tool,
+            timeout_seconds=write_timeout,
+            **tool_arguments,
+        )
+    except Exception as exc:  # noqa: BLE001 - raised after dispatch may have started
+        return uncertain_or_reconciled(f"{type(exc).__name__}: {str(exc)[:120]}")
 
-                return True, str(result.content)
-            except Exception as exc:
-                return False, str(exc)
+    if not result.success:
+        reason = str(result.content)[:200]
+        if _failure_kind(result) == "server":
+            return outcomes.failed(reason)
+        return uncertain_or_reconciled(reason)
 
-    return False, f"Home Assistant tool '{tool_name}' is unavailable"
+    write_payload: Any = result.content
+    if isinstance(write_payload, str):
+        try:
+            write_payload = json.loads(write_payload)
+        except (json.JSONDecodeError, TypeError):
+            write_payload = None
+    if isinstance(write_payload, dict) and (
+        write_payload.get("success") is False or write_payload.get("error")
+    ):
+        # An in-band failure report: neither an entity-less configuration tool
+        # nor a service without a readback may turn it into "executed" just
+        # because the transport call succeeded.
+        return outcomes.failed(
+            str(write_payload.get("error") or write_payload.get("message") or "")[:200]
+            or "Home Assistant reported a failure"
+        )
+
+    if not entity_id:
+        # Entity-less sensitive tools (automation/backup/config): nothing to
+        # read back; the tool's own success is the result.
+        return outcomes.executed(str(result.content))
+
+    if not isinstance(write_payload, dict):
+        return outcomes.uncertain("לא התקבל payload מאומת מהפעולה")
+    returned_write_entity = _payload_entity_id(write_payload)
+    if not returned_write_entity:
+        return outcomes.uncertain("לא התקבל מזהה ישות מאומת מהפעולה")
+    if returned_write_entity != entity_id:
+        return outcomes.uncertain("לא אומת שהפעולה בוצעה על ישות המבוקשת")
+
+    if expected_states and write_payload:
+        write_state = _payload_state(write_payload)
+        strict_write_state = service in _STRICT_WRITE_STATE_SERVICES and (
+            entity_id.split(".", 1)[0]
+            in {"light", "switch", "lock", "alarm_control_panel"}
+        )
+        if strict_write_state and not write_state:
+            return outcomes.uncertain("לא התקבל מצב מאומת מהפעולה")
+        if (
+            strict_write_state
+            and write_state
+            and write_state not in expected_states
+            and write_state not in _TRANSITIONAL_HA_STATES
+        ):
+            return outcomes.uncertain("לא אומת מצב המכשיר שהוחזר מהפעולה")
+
+    if can_verify:
+        verified, why = _readback_matches(
+            tools, entity_id, expected_states, expected_temperature
+        )
+        if not verified:
+            return outcomes.uncertain(why)
+
+    return outcomes.executed(str(result.content))
 
 
 _HA_DOMAIN_LABELS = (
@@ -1444,7 +2067,91 @@ def homeassistant_entity_in_room(item: dict, room: str) -> bool:
     if not needle:
         return True
     haystack = " ".join(
-        str(item.get(key) or "")
-        for key in ("friendly_name", "entity_id", "area")
+        str(item.get(key) or "") for key in ("friendly_name", "entity_id", "area")
     ).lower()
     return needle in haystack
+
+
+_HA_CONTROL_DOMAINS = ("light", "switch", "media_player", "climate", "fan")
+
+_HA_TARGET_STOPWORDS = frozenset(
+    {
+        "את",
+        "של",
+        "על",
+        "עם",
+        "או",
+        "אם",
+        "כל",
+        "הכל",
+        "מתחת",
+        "בבקשה",
+        "כבה",
+        "תכבה",
+        "כבי",
+        "תכבי",
+        "לכבות",
+        "כיבוי",
+        "תוריד",
+        "צריך",
+        "רוצה",
+        "אני",
+        "עכשיו",
+        "turn",
+        "off",
+        "the",
+        "all",
+        "please",
+    }
+)
+
+
+def homeassistant_target_tokens(text: str) -> list[str]:
+    """Content words naming a device in a natural off request."""
+    tokens = re.findall(r"[א-תa-zA-Z0-9_]+", str(text or "").lower())
+    return [
+        token
+        for token in tokens
+        if len(token) >= 2 and token not in _HA_TARGET_STOPWORDS
+    ]
+
+
+def homeassistant_name_forms(word: str) -> set[str]:
+    """Raw word plus the word without one Hebrew prefix letter (ה/ב/ל/מ/...)."""
+    word = str(word or "").lower()
+    forms = {word}
+    if len(word) >= 3 and word[0] in "הבלמוכש":
+        forms.add(word[1:])
+    return forms
+
+
+def homeassistant_match_score(item: dict, tokens: list[str]) -> int:
+    """How many requested words appear in an entity's name or area."""
+    name_forms: set[str] = set()
+    for text in (item.get("friendly_name"), item.get("area")):
+        for word in re.findall(r"[א-תa-zA-Z0-9_]+", str(text or "").lower()):
+            name_forms |= homeassistant_name_forms(word)
+    return sum(1 for token in tokens if homeassistant_name_forms(token) & name_forms)
+
+
+def homeassistant_drop_sub_settings(items: list[dict]) -> list[dict]:
+    """Remove English "<device> <setting>" entities when the bare device is present.
+
+    Home Assistant names integration settings with an English suffix, e.g.
+    "<device> Child lock". Such an entity repeats its parent's name, so the
+    parent is the intended target. A Hebrew suffix (e.g. "פס לד מזנון") is a
+    different device name, so that case stays a tie for the caller to clarify.
+    """
+    names = [str(item.get("friendly_name") or "").strip() for item in items]
+    kept = []
+    for item, name in zip(items, names):
+        is_sub_setting = any(
+            other
+            and name != other
+            and name.startswith(other + " ")
+            and name[len(other) :].strip().isascii()
+            for other in names
+        )
+        if not is_sub_setting:
+            kept.append(item)
+    return kept

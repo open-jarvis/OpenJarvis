@@ -255,6 +255,7 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "check_permission": [Capability.MEMORY_READ],
     "code_interpreter": [Capability.CODE_EXECUTE],
     "code_interpreter_docker": [Capability.CODE_EXECUTE],
+    "current_datetime": [],
     "db_query": [Capability.CODE_EXECUTE],
     "digest_collect": [Capability.MEMORY_READ, Capability.NETWORK_FETCH],
     "docker_shell_exec": [Capability.CODE_EXECUTE],
@@ -306,6 +307,7 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
 
 _SAFE_BUILTIN_PROVENANCE = {
     "calculator": ("openjarvis.tools.calculator", "CalculatorTool"),
+    "current_datetime": ("openjarvis.tools.current_datetime", "CurrentDateTimeTool"),
     "think": ("openjarvis.tools.think", "ThinkTool"),
 }
 

@@ -42,16 +42,21 @@ class MCPToolAdapter(BaseTool):
             text = "\n".join(
                 p.get("text", "") for p in content_parts if isinstance(p, dict)
             )
+            is_error = bool(result.get("isError", False))
             return ToolResult(
                 tool_name=self._spec.name,
                 content=text,
-                success=not result.get("isError", False),
+                success=not is_error,
+                # An explicit server-side error is a *reported* failure; a
+                # transport exception (below) leaves the outcome unknown.
+                metadata={"error_kind": "server"} if is_error else {},
             )
         except Exception as exc:
             return ToolResult(
                 tool_name=self._spec.name,
                 content=f"MCP tool error: {exc}",
                 success=False,
+                metadata={"error_kind": "transport"},
             )
 
 

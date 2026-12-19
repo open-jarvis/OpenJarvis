@@ -151,6 +151,66 @@ class TestBackwardCompatible:
 
 
 class TestCommandParsing:
+    @pytest.mark.parametrize(
+        ("command", "marker"),
+        [
+            ("/lights", "נורות"),
+            ("/climate", "מזגנים"),
+            ("/security", "אזעקת הבית"),
+            ("/home", "מצב הבית"),
+            ("/status", "מצב הבית"),
+        ],
+    )
+    def test_predefined_live_status_commands_route_to_agent(
+        self,
+        bridge,
+        mock_system,
+        command,
+        marker,
+    ):
+        reply = bridge.handle_incoming("user1", command, "telegram")
+
+        mock_system.ask.assert_called_once()
+        prompt = str(mock_system.ask.call_args.args[0])
+        assert marker in prompt
+        assert reply == "Hello from Jarvis!"
+
+    @pytest.mark.parametrize(
+        ("command", "usage"),
+        [
+            ("/approve", "/approve"),
+            ("/deny", "/deny"),
+            ("/notify", "/notify"),
+            ("/agent", "/agent"),
+        ],
+    )
+    def test_predefined_commands_with_missing_arguments_show_usage(
+        self,
+        bridge,
+        command,
+        usage,
+    ):
+        reply = bridge.handle_incoming("user1", command, "telegram")
+        assert usage in reply
+
+    @pytest.mark.parametrize(
+        ("command", "expected"),
+        [
+            ("/export", "הייצוא"),
+            ("/settings", "הגדרות"),
+            ("/unsubscribe", "cleared"),
+            ("/sessions", "No active sessions"),
+        ],
+    )
+    def test_additional_predefined_commands_return_direct_results(
+        self,
+        bridge,
+        command,
+        expected,
+    ):
+        reply = bridge.handle_incoming("user1", command, "telegram")
+        assert expected.lower() in reply.lower()
+
     def test_help_command(self, bridge):
         reply = bridge.handle_incoming("user1", "/help", "fake")
         assert "/status" in reply
@@ -289,8 +349,20 @@ class TestChatRouting:
         reply = bridge.handle_incoming("user1", "hello", "fake")
         assert reply == "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
 
-    def test_ollama_timeout_returns_hebrew_fallback(self, bridge, mock_system):
+    def test_ollama_timeout_returns_specific_timeout_reply(self, bridge, mock_system):
         mock_system.ask.side_effect = TimeoutError("ollama timeout")
+        reply = bridge.handle_incoming("user1", "שלום", "fake")
+        assert "לא הספקתי לסיים" in reply
+        assert "60" in reply
+        assert reply != "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+
+    def test_timeout_reply_follows_the_user_language(self, bridge, mock_system):
+        mock_system.ask.side_effect = TimeoutError("ollama timeout")
+        reply = bridge.handle_incoming("user1", "tell me a long story", "fake")
+        assert "couldn't finish" in reply
+
+    def test_other_model_errors_keep_the_generic_fallback(self, bridge, mock_system):
+        mock_system.ask.side_effect = RuntimeError("boom")
         reply = bridge.handle_incoming("user1", "שלום", "fake")
         assert reply == "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
 
@@ -329,22 +401,16 @@ class TestChatRouting:
         session = bridge._session_store.get_or_create("user1", "telegram")
         assert session["conversation_history"][0]["content"] == "/status"
 
-    def test_known_door_light_alias_executes_without_clarification(
+    def test_device_command_reaches_the_agent_unchanged(
         self,
         bridge,
         mock_system,
     ):
+        """The deterministic router (not a model instruction) handles commands."""
         mock_system.ask.return_value = {
-            "content": "הדלקתי",
-            "tool_results": [
-                {
-                    "tool_name": "ha_call_write_tool",
-                    "success": True,
-                    "content": (
-                        '{"entity_id":"switch.mtbkh_channel_1_switch","state":"on"}'
-                    ),
-                }
-            ],
+            "content": "הדלקתי את האור מעל הדלת.",
+            "metadata": {"home_assistant_action": True, "ha_outcome": "verified"},
+            "tool_results": [],
         }
         reply = bridge.handle_incoming(
             "user1",
@@ -352,44 +418,28 @@ class TestChatRouting:
             "telegram",
         )
         mock_system.ask.assert_called_once()
-        prompt = str(mock_system.ask.call_args.args[0])
-        assert "ha_call_service" in prompt
-        assert "domain=switch" in prompt
-        assert "service=turn_on" in prompt
-        assert "switch.mtbkh_channel_1_switch" in prompt
-        assert reply == "הדלקתי"
+        assert mock_system.ask.call_args.args[0] == "הדלק את האור מעל הדלת"
+        assert reply == "הדלקתי את האור מעל הדלת."
 
-    def test_alias_verification_requires_write_result(
+    def test_deterministic_outcomes_are_trusted_not_rewritten(
+        self,
+        bridge,
+        mock_system,
+    ):
+        mock_system.ask.return_value = {
+            "content": "הפעולה על האור לא הסתיימה בזמן ולא אומתה. בדוק את המכשיר.",
+            "metadata": {"home_assistant_action": True, "ha_outcome": "timeout"},
+            "tool_results": [
+                {"tool_name": "ha_call_write_tool", "success": False, "content": "x"}
+            ],
+        }
+        reply = bridge.handle_incoming("user1", "תכבה את האור בסלון", "telegram")
+        assert "לא הסתיימה בזמן" in reply
+
+    def test_general_verification_still_requires_matching_state(
         self,
         bridge,
     ):
-        alias_query = "service=turn_on entity_id=switch.test return_response=true"
-        assert (
-            bridge._alias_action_verified(
-                alias_query,
-                [
-                    {
-                        "tool_name": "ha_call_read_tool",
-                        "success": True,
-                        "content": '{"state":"on"}',
-                    }
-                ],
-            )
-            is False
-        )
-        assert (
-            bridge._alias_action_verified(
-                alias_query,
-                [
-                    {
-                        "tool_name": "ha_call_write_tool",
-                        "success": True,
-                        "content": '{"entity_id":"switch.test","verified_state":"on"}',
-                    }
-                ],
-            )
-            is True
-        )
         assert (
             bridge._general_ha_tool_results_verified(
                 [
@@ -407,33 +457,86 @@ class TestChatRouting:
             is False
         )
 
-    def test_alias_does_not_claim_success_without_verified_state(
+    @pytest.mark.parametrize(
+        ("user_text", "model_reply"),
+        [
+            ("הדלק את האור מעל הדלת", "הדלקתי"),
+            ("turn off the kitchen light", "I've turned off the kitchen light."),
+            ("turn off the kitchen light", "I’ve turned off the kitchen light."),
+            ("turn off the kitchen light", "Done."),
+            (
+                "turn off the kitchen light",
+                "The kitchen light has been turned off.",
+            ),
+            ("תכבה את האור במטבח", "האור כובה"),
+            # Even when the user asked NOT to, a "done" claim is still false.
+            ("don't turn off the kitchen light", "I've turned it off."),
+            # Lock/door/alarm requests are answered by the model (the router
+            # does not execute them): a "done" claim without a write is false.
+            ("lock the front door", "I've locked the front door."),
+            ("please close the garage door", "Done."),
+            ("arm the alarm", "The alarm has been armed."),
+            ("נעל את דלת הכניסה", "נעלתי את הדלת"),
+            ("תפתח את שער החניה", "השער נפתח"),
+        ],
+    )
+    def test_model_cannot_claim_a_device_change_without_a_verified_write(
         self,
         bridge,
         mock_system,
+        user_text,
+        model_reply,
     ):
+        mock_system.ask.return_value = {"content": model_reply, "tool_results": []}
+        reply = bridge.handle_incoming("user1", user_text, "telegram")
+        assert reply != model_reply
+        assert "לא ביצעתי" in reply or "did not change" in reply
+
+    @pytest.mark.parametrize(
+        ("user_text", "model_reply"),
+        [
+            ("is the front door locked?", "The front door is now locked."),
+            ("what is the status of the garage door?", "The garage door is open."),
+            ("האם דלת הכניסה נעולה?", "דלת הכניסה נעולה"),
+        ],
+    )
+    def test_state_questions_about_sensitive_devices_are_not_touched(
+        self, bridge, mock_system, user_text, model_reply
+    ):
+        mock_system.ask.return_value = {"content": model_reply, "tool_results": []}
+        assert bridge.handle_incoming("user1", user_text, "telegram") == model_reply
+
+    def test_claim_is_allowed_after_a_verified_write(self, bridge, mock_system):
         mock_system.ask.return_value = {
             "content": "הדלקתי",
             "tool_results": [
                 {
+                    "tool_name": "ha_call_write_tool",
                     "success": True,
-                    "content": '{"ok":true}',
+                    "arguments": {
+                        "name": "ha_call_service",
+                        "arguments": {
+                            "service": "turn_on",
+                            "entity_id": "light.test",
+                        },
+                    },
+                    "content": '{"entity_id":"light.test","state":"on"}',
                 }
             ],
         }
-        reply = bridge.handle_incoming(
-            "user1",
-            "הדלק את האור מעל הדלת",
-            "telegram",
+        assert (
+            bridge.handle_incoming("user1", "הדלק את האור במוסך", "telegram")
+            == "הדלקתי"
         )
-        assert "לא אומתה" in reply
 
-    def test_negated_door_light_alias_is_not_executed(
-        self,
-        bridge,
-        mock_system,
+    def test_ordinary_sentences_with_claim_words_are_not_touched(
+        self, bridge, mock_system
     ):
-        assert bridge._resolve_smart_home_alias_query("אל תדליק את האור מעל הדלת") == ""
+        mock_system.ask.return_value = {"content": "I've set a reminder idea for you."}
+        reply = bridge.handle_incoming(
+            "user1", "give me a productivity tip", "telegram"
+        )
+        assert reply == "I've set a reminder idea for you."
 
     def test_missing_telegram_sender_is_rejected(
         self,
@@ -1134,3 +1237,204 @@ class TestNotificationDelivery:
         bridge._on_notification_event(event)
 
         assert "שגיאה נסיונית" in fake.sent[0]["content"]
+
+
+class TestExplicitMemoryAndApprovals:
+    @pytest.fixture(autouse=True)
+    def _memory_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+
+    def test_explicit_memory_command_bypasses_the_model(self, bridge, mock_system):
+        reply = bridge.handle_incoming(
+            "user1", "תזכור ש: אני אלרגי לבוטנים", "telegram"
+        )
+        assert reply and "בוטנים" in reply
+        mock_system.ask.assert_not_called()
+
+    def test_ordinary_chat_is_not_remembered(self, bridge, mock_system):
+        bridge.handle_incoming("user1", "אני אוהב קפה", "telegram")
+        recall = bridge.handle_incoming("user1", "מה אתה זוכר עליי?", "telegram")
+        assert "קפה" not in recall
+
+    def test_memory_is_not_shared_between_requesters(self, bridge, mock_system):
+        bridge.handle_incoming(
+            "user1", "remember that my door code hint is blue", "telegram"
+        )
+        other = bridge.handle_incoming(
+            "user2",
+            "what do you remember about me?",
+            "telegram",
+            requester_id="telegram:user:user2",
+        )
+        assert "blue" not in (other or "")
+
+    def test_yes_all_explains_it_never_approves_sensitive_actions(
+        self, tmp_path, bus, mock_system
+    ):
+        session_store = SessionStore(str(tmp_path / "sessions.db"))
+        approval_store = ApprovalStore(str(tmp_path / "approvals.db"))
+        action = approval_store.queue_action(
+            action_type="homeassistant_ha_call_write_tool",
+            description="unlock",
+            payload={},
+            permission_key="k",
+            tier=TIER_HIGH,
+            requester_id="user1",
+        )
+        bridge = ChannelBridge(
+            channels={"fake": MagicMock()},
+            session_store=session_store,
+            bus=bus,
+            system=mock_system,
+            approval_store=approval_store,
+            allowed_senders={"telegram": "user1"},
+            require_authorized_senders={"telegram": True},
+        )
+        reply = bridge.handle_incoming("user1", "yes all", "telegram")
+        assert "/approve" in reply
+        assert approval_store.get_action(action.id).status == "pending"
+        mock_system.ask.assert_not_called()
+        approval_store.close()
+        session_store.close()
+
+    def test_model_driven_approval_notice_shows_what_is_waiting(
+        self, tmp_path, bus, mock_system
+    ):
+        from openjarvis.tools.approval_store import TIER_MEDIUM
+
+        session_store = SessionStore(str(tmp_path / "sessions.db"))
+        approval_store = ApprovalStore(str(tmp_path / "approvals.db"))
+        action = approval_store.queue_action(
+            action_type="homeassistant_ha_call_write_tool",
+            description="פעולת בית חכם: service=open_cover, entity_id=cover.garage",
+            payload={},
+            permission_key="k",
+            tier=TIER_MEDIUM,
+            requester_id="user1",
+        )
+        mock_system.ask.return_value = {
+            "content": "Done, the garage is opening",
+            "tool_results": [
+                {
+                    "tool_name": "ha_call_write_tool",
+                    "content": "pending",
+                    "success": False,
+                    "approval": {
+                        "action_id": action.id,
+                        "expires_at": action.expires_at,
+                        "tier": TIER_MEDIUM,
+                    },
+                }
+            ],
+        }
+        bridge = ChannelBridge(
+            channels={"fake": MagicMock()},
+            session_store=session_store,
+            bus=bus,
+            system=mock_system,
+            approval_store=approval_store,
+            allowed_senders={"telegram": "user1"},
+            require_authorized_senders={"telegram": True},
+        )
+        reply = bridge.handle_incoming("user1", "open the garage", "telegram")
+        # The human sees the server-built description, not only an id, and the
+        # model's own "Done" claim is replaced.
+        assert action.id in reply
+        assert "service=open_cover" in reply and "cover.garage" in reply
+        assert "Done" not in reply
+        approval_store.close()
+        session_store.close()
+
+
+class TestNotificationRecovery:
+    def _bridge(self, store, bus, fake):
+        bridge = ChannelBridge(
+            channels={"telegram": fake}, session_store=store, bus=bus
+        )
+        sender = "telegram:user:111:chat:-222"
+        store.get_or_create(sender, "telegram")
+        store.set_notification_preference(
+            sender,
+            "telegram",
+            "telegram",
+            recipient="-222",
+            requester_id="telegram:user:111",
+        )
+        return bridge
+
+    def _event(self):
+        return SimpleNamespace(
+            event_type=EventType.SCHEDULER_TASK_END,
+            data={
+                "name": "digest",
+                "success": True,
+                "requester_id": "telegram:user:111",
+                "chat_id": "-222",
+            },
+        )
+
+    def test_failed_notification_is_retried_once_then_not_repeated(self, store, bus):
+        fake = FakeChannel()
+        results = iter([False, True, True])
+        fake.send = MagicMock(side_effect=lambda *a, **k: next(results))
+        bridge = self._bridge(store, bus, fake)
+
+        bridge._on_notification_event(self._event())
+        assert fake.send.call_count == 1
+        (item,) = [
+            row
+            for row in store._db.execute(
+                "SELECT dedup_key FROM channel_notification_deliveries"
+            ).fetchall()
+        ]
+        key = item[0]
+        assert store.get_notification_status(key)["status"] == "failed"
+
+        # Recovery: the failed row becomes due again and is re-sent exactly once.
+        store._db.execute(
+            "UPDATE channel_notification_deliveries "
+            "SET next_attempt_at = datetime('now', '-1 minute')"
+        )
+        store._db.commit()
+        bridge._drain_notification_queue()
+        assert fake.send.call_count == 2
+        assert store.get_notification_status(key)["status"] == "sent"
+
+        bridge._drain_notification_queue()
+        bridge._on_notification_event(self._event())
+        assert fake.send.call_count == 2
+
+
+class TestMemoryHonesty:
+    @pytest.fixture(autouse=True)
+    def _memory_home(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENJARVIS_HOME", str(tmp_path))
+
+    @pytest.mark.parametrize(
+        "text",
+        ["keep in mind that I hate cilantro", "אל תשכח שאני אלרגי לבוטנים"],
+    )
+    def test_unsupported_memory_phrase_never_reaches_the_model(
+        self, bridge, mock_system, text
+    ):
+        reply = bridge.handle_incoming("user1", text, "telegram")
+        mock_system.ask.assert_not_called()
+        assert "remember that" in reply or "תזכור ש" in reply
+
+    def test_model_cannot_claim_it_saved_something(self, bridge, mock_system):
+        # An ordinary statement reaches the model; its "saved" claim is false
+        # because the channel persisted nothing, so the guard rewrites it.
+        mock_system.ask.return_value = {"content": "Sure, I've saved that for you."}
+        reply = bridge.handle_incoming("user1", "my dog is called Rex", "telegram")
+        mock_system.ask.assert_called_once()
+        assert "saved that for you" not in reply
+        assert "remember that" in reply or "תזכור ש" in reply
+
+    def test_explicit_save_request_is_handled_without_the_model(
+        self, bridge, mock_system
+    ):
+        reply = bridge.handle_incoming(
+            "user1", "please save to memory that my dog is Rex", "telegram"
+        )
+        mock_system.ask.assert_not_called()
+        assert "Rex" in reply

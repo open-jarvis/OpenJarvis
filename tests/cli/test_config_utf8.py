@@ -55,8 +55,11 @@ def config_path(tmp_path: Path) -> Path:
 
 def test_auth_create_key_preserves_utf8_config(config_path: Path) -> None:
     with (
-        patch("openjarvis.cli.auth_cmd.DEFAULT_CONFIG_PATH", config_path),
-        patch("openjarvis.cli.auth_cmd.DEFAULT_CONFIG_DIR", config_path.parent),
+        patch("openjarvis.cli.auth_cmd.get_config_path", return_value=config_path),
+        patch(
+            "openjarvis.cli.auth_cmd.get_config_dir",
+            return_value=config_path.parent,
+        ),
     ):
         result = CliRunner().invoke(cli, ["auth", "create-key"])
 
@@ -66,14 +69,150 @@ def test_auth_create_key_preserves_utf8_config(config_path: Path) -> None:
     assert 'api_key = "old"' not in text
 
 
+def test_auth_revoke_updates_single_quoted_toml_key(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[server.auth]\napi_key = 'oj_sk_single_quoted'\n",
+        encoding="utf-8",
+    )
+    with patch("openjarvis.cli.auth_cmd.get_config_path", return_value=config_path):
+        result = CliRunner().invoke(cli, ["auth", "revoke-key"])
+
+    assert result.exit_code == 0, result.output
+    import tomlkit
+
+    document = tomlkit.parse(config_path.read_text(encoding="utf-8"))
+    assert document["server"]["auth"]["api_key"] == ""
+    assert "oj_sk_single_quoted" not in config_path.read_text(encoding="utf-8")
+
+
+def test_auth_revoke_without_config_warns_about_environment_key(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    missing = tmp_path / "missing.toml"
+    monkeypatch.setenv("OPENJARVIS_CONFIG", str(missing))
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "oj_sk_env_active")
+
+    result = CliRunner().invoke(cli, ["auth", "revoke-key"])
+
+    assert result.exit_code == 0, result.output
+    assert "No config file found" in result.output
+    assert "OPENJARVIS_API_KEY" in result.output
+    assert "restart" in result.output.lower()
+
+
+def test_auth_revoke_without_auth_section_warns_about_environment_key(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text("[server]\nport = 8000\n", encoding="utf-8")
+    monkeypatch.setenv("OPENJARVIS_CONFIG", str(config_path))
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "oj_sk_env_active")
+
+    result = CliRunner().invoke(cli, ["auth", "revoke-key"])
+
+    assert result.exit_code == 0, result.output
+    assert "No API key found in config" in result.output
+    assert "OPENJARVIS_API_KEY" in result.output
+    assert "restart" in result.output.lower()
+
+
+def test_auth_revoke_malformed_toml_fails_closed(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[server.auth\napi_key = 'unterminated'\n",
+        encoding="utf-8",
+    )
+    with patch("openjarvis.cli.auth_cmd.get_config_path", return_value=config_path):
+        result = CliRunner().invoke(cli, ["auth", "revoke-key"])
+
+    assert result.exit_code != 0
+    assert "Could not parse config TOML" in result.output
+    assert "unterminated" not in result.output
+
+
+def test_auth_create_updates_single_quoted_toml_key(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        "[server.auth]\napi_key = 'oj_sk_old'\n",
+        encoding="utf-8",
+    )
+    with (
+        patch("openjarvis.cli.auth_cmd.get_config_path", return_value=config_path),
+        patch("openjarvis.cli.auth_cmd.get_config_dir", return_value=tmp_path),
+    ):
+        result = CliRunner().invoke(cli, ["auth", "create-key"])
+
+    assert result.exit_code == 0, result.output
+    import tomlkit
+
+    document = tomlkit.parse(config_path.read_text(encoding="utf-8"))
+    value = str(document["server"]["auth"]["api_key"])
+    assert value.startswith("oj_sk_")
+    assert value != "oj_sk_old"
+
+
 def test_auth_revoke_key_preserves_utf8_config(config_path: Path) -> None:
-    with patch("openjarvis.cli.auth_cmd.DEFAULT_CONFIG_PATH", config_path):
+    with patch("openjarvis.cli.auth_cmd.get_config_path", return_value=config_path):
         result = CliRunner().invoke(cli, ["auth", "revoke-key"])
 
     assert result.exit_code == 0, result.output
     text = _read_utf8(config_path)
     assert text.startswith(_NON_CP1252_COMMENT)
     assert 'api_key = ""' in text
+
+
+def test_auth_revoke_is_explicit_when_environment_key_overrides(
+    config_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "oj_sk_env_still_active")
+    with patch("openjarvis.cli.auth_cmd.get_config_path", return_value=config_path):
+        result = CliRunner().invoke(cli, ["auth", "revoke-key"])
+
+    assert result.exit_code == 0, result.output
+    assert "running server does not reload" in result.output
+    assert "environment key" in result.output.lower()
+    assert "restart" in result.output.lower()
+
+
+def test_auth_commands_honor_openjarvis_config(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    custom = tmp_path / "custom.toml"
+    custom.write_text('[server.auth]\napi_key = "oj_sk_old"\n', encoding="utf-8")
+    monkeypatch.setenv("OPENJARVIS_CONFIG", str(custom))
+
+    created = CliRunner().invoke(cli, ["auth", "create-key"])
+    assert created.exit_code == 0, created.output
+    assert 'api_key = "oj_sk_' in custom.read_text(encoding="utf-8")
+
+    revoked = CliRunner().invoke(cli, ["auth", "revoke-key"])
+    assert revoked.exit_code == 0, revoked.output
+    assert 'api_key = ""' in custom.read_text(encoding="utf-8")
+
+
+def test_auth_create_key_warns_when_environment_key_overrides(
+    config_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "oj_sk_env_old")
+    with (
+        patch("openjarvis.cli.auth_cmd.get_config_path", return_value=config_path),
+        patch(
+            "openjarvis.cli.auth_cmd.get_config_dir",
+            return_value=config_path.parent,
+        ),
+    ):
+        result = CliRunner().invoke(cli, ["auth", "create-key"])
+
+    assert result.exit_code == 0, result.output
+    assert "OPENJARVIS_API_KEY" in result.output
+    assert "overrides" in result.output
+    assert "Restart Jarvis" in result.output
 
 
 def test_tunnel_status_reads_utf8_config(tmp_path: Path) -> None:

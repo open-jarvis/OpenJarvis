@@ -2780,7 +2780,21 @@ async def channel_status(request: Request):
     bridge = getattr(request.app.state, "channel_bridge", None)
     if bridge is None:
         return {"status": "not_configured"}
-    return {"status": bridge.status().value}
+    payload: dict[str, Any] = {"status": bridge.status().value}
+    diagnostics = getattr(bridge, "delivery_diagnostics", None)
+    if callable(diagnostics):
+        try:
+            # SQLite under a lock: keep it off the event loop.
+            snapshot = await asyncio.to_thread(diagnostics)
+        except Exception:
+            logging.getLogger("openjarvis.server").debug(
+                "Delivery diagnostics unavailable", exc_info=True
+            )
+            snapshot = None
+        # Counts and polling health only: no tokens, chat ids or message text.
+        if isinstance(snapshot, dict):
+            payload["delivery"] = snapshot
+    return payload
 
 
 # ---------------------------------------------------------------------------

@@ -68,10 +68,16 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 request.state.requester_id = "rest:local"
             else:
                 request.state.requester_id = self._requester_id_for_key(token)
+            # The caller proved possession of the API key.
+            request.state.auth_method = "api_key"
             request.state.chat_id = f"rest:{request.state.requester_id}"
             request.state.correlation_id = secrets.token_hex(16)
         elif not self._api_key and self._requires_auth(request.url.path):
+            # Keyless local mode: nobody was authenticated, so ``rest:local``
+            # is a placeholder identity and must not be able to *approve*
+            # privileged actions (see approval_routes).
             request.state.requester_id = "rest:local"
+            request.state.auth_method = "none"
             request.state.chat_id = "rest:rest:local"
             request.state.correlation_id = secrets.token_hex(16)
         return await call_next(request)

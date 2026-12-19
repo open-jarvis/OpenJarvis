@@ -11,6 +11,7 @@ e.g. ``"email_delete:domain:noreply.github.com"``
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -44,6 +45,50 @@ def _is_disallowed_requester(requester_id: str) -> bool:
         )
 
 
+def looks_like_homeassistant_payload(payload: Any) -> bool:
+    """Fail closed if a generic queued action appears to carry an HA write."""
+    if not isinstance(payload, dict):
+        return False
+    tool_name = str(payload.get("tool_name", "")).strip().lower()
+    tool_arguments = payload.get("tool_arguments")
+    if tool_name.startswith(("ha_", "hass")) or tool_name == "ha_call_service":
+        return True
+    if isinstance(tool_arguments, dict):
+        nested_name = str(tool_arguments.get("name", "")).strip().lower()
+        if (
+            nested_name.startswith(("ha_", "hass"))
+            or nested_name == "ha_call_service"
+        ):
+            return True
+    keys = {
+        str(key).strip().lower()
+        for key in payload.keys()
+        if isinstance(key, str)
+    }
+    ha_domains = {
+        "light",
+        "switch",
+        "climate",
+        "lock",
+        "alarm_control_panel",
+        "cover",
+        "fan",
+        "media_player",
+        "scene",
+        "script",
+        "automation",
+        "camera",
+        "button",
+    }
+    return bool(
+        {"tool_name", "tool_arguments"} & keys
+        or (
+            {"domain", "service", "entity_id"} <= keys
+            and str(payload.get("domain", "")).strip().lower() in ha_domains
+        )
+    )
+
+
 # ---------------------------------------------------------------------------
 # Decision constants
 # ---------------------------------------------------------------------------
@@ -58,12 +103,68 @@ STATUS_EXECUTING = "executing"
 STATUS_DENIED = "denied"
 STATUS_EXPIRED = "expired"
 STATUS_EXECUTED = "executed"
+# Terminal outcomes of an execution attempt. None of them is ever retried
+# automatically and none can return to pending/approved:
+STATUS_NOT_EXECUTED = "not_executed"  # proven: nothing was dispatched
+STATUS_FAILED = "failed"  # the target explicitly reported failure
+STATUS_UNCERTAIN = "uncertain"  # the side effect may (partly) have happened
+
+OUTCOME_EXECUTED = "executed"
+OUTCOME_NOT_EXECUTED = "not_executed"
+OUTCOME_FAILED = "failed"
+OUTCOME_UNCERTAIN = "uncertain"
+
+_OUTCOME_TO_STATUS = {
+    OUTCOME_EXECUTED: STATUS_EXECUTED,
+    OUTCOME_NOT_EXECUTED: STATUS_NOT_EXECUTED,
+    OUTCOME_FAILED: STATUS_FAILED,
+    OUTCOME_UNCERTAIN: STATUS_UNCERTAIN,
+}
+_OUTCOME_AUDIT_EVENT = {
+    OUTCOME_EXECUTED: "executed",
+    OUTCOME_NOT_EXECUTED: "not_executed",
+    OUTCOME_FAILED: "execution_failed",
+    OUTCOME_UNCERTAIN: "execution_uncertain",
+}
+
+# The complete state machine. A state absent from this table is terminal.
+ALLOWED_TRANSITIONS: Dict[str, frozenset] = {
+    STATUS_PENDING: frozenset({STATUS_APPROVED, STATUS_DENIED, STATUS_EXPIRED}),
+    STATUS_APPROVED: frozenset({STATUS_EXECUTING, STATUS_EXPIRED}),
+    STATUS_EXECUTING: frozenset(
+        {STATUS_EXECUTED, STATUS_NOT_EXECUTED, STATUS_FAILED, STATUS_UNCERTAIN}
+    ),
+}
+TERMINAL_STATUSES = frozenset(
+    {
+        STATUS_DENIED,
+        STATUS_EXPIRED,
+        STATUS_EXECUTED,
+        STATUS_NOT_EXECUTED,
+        STATUS_FAILED,
+        STATUS_UNCERTAIN,
+    }
+)
+
+# An ``executing`` lease older than this was abandoned (crash/hang). The side
+# effect may have happened, so it becomes ``uncertain`` — never retryable.
+EXECUTION_LEASE_SECONDS = 300
 
 # Tiers govern default ask behavior
 TIER_TRIVIAL = "trivial"  # Execute immediately, no ask
 TIER_LOW = "low"  # Ask once, then remember
 TIER_MEDIUM = "medium"  # Ask each time unless remembered
 TIER_HIGH = "high"  # Always ask, never auto-remember
+
+# Approvals must be answered soon after they are requested.
+MAX_APPROVAL_TTL_MINUTES = 15
+
+
+def payload_digest(payload: Dict[str, Any]) -> str:
+    """Stable digest binding an approval to the exact action payload."""
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
 
 
 @dataclass
@@ -210,7 +311,17 @@ class ApprovalStore:
                 expires_at TEXT NOT NULL,
                 notification_sent INTEGER NOT NULL DEFAULT 0,
                 decision_at TEXT,
-                requester_id TEXT NOT NULL DEFAULT ''
+                requester_id TEXT NOT NULL DEFAULT '',
+                payload_sha256 TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS approval_audit (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                action_id TEXT NOT NULL,
+                requester_id TEXT NOT NULL,
+                event TEXT NOT NULL,
+                detail TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS permission_memory (
@@ -231,6 +342,16 @@ class ApprovalStore:
                 notes TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (requester_id, permission_key)
             );
+            CREATE TABLE IF NOT EXISTS approval_batches (
+                batch_id TEXT PRIMARY KEY,
+                requester_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL DEFAULT '',
+                action_ids TEXT NOT NULL,
+                payload_sha256s TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active'
+            );
         """)
         columns = {
             row[1]
@@ -243,6 +364,54 @@ class ApprovalStore:
                 "ALTER TABLE pending_actions "
                 "ADD COLUMN requester_id TEXT NOT NULL DEFAULT ''"
             )
+        if "payload_sha256" not in columns:
+            self._conn.execute(
+                "ALTER TABLE pending_actions "
+                "ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''"
+            )
+        batch_columns = {
+            row[1]
+            for row in self._conn.execute(
+                "PRAGMA table_info(approval_batches)"
+            ).fetchall()
+        }
+        if batch_columns and "chat_id" not in batch_columns:
+            self._conn.execute(
+                "ALTER TABLE approval_batches "
+                "ADD COLUMN chat_id TEXT NOT NULL DEFAULT ''"
+            )
+
+    def _audit(
+        self,
+        action_id: str,
+        requester_id: str,
+        event: str,
+        detail: str = "",
+    ) -> None:
+        """Append an audit record; the caller commits."""
+        self._conn.execute(
+            "INSERT INTO approval_audit "
+            "(ts, action_id, requester_id, event, detail) VALUES (?, ?, ?, ?, ?)",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                action_id,
+                requester_id,
+                event,
+                detail[:200],
+            ),
+        )
+
+    def list_audit(self, action_id: str) -> List[Dict[str, str]]:
+        """Return the audit trail for one action, oldest first."""
+        rows = self._conn.execute(
+            "SELECT ts, requester_id, event, detail FROM approval_audit "
+            "WHERE action_id = ? ORDER BY id",
+            (action_id,),
+        ).fetchall()
+        return [
+            {"ts": r[0], "requester_id": r[1], "event": r[2], "detail": r[3]}
+            for r in rows
+        ]
 
     # -- Pending actions -------------------------------------------------------
 
@@ -253,10 +422,49 @@ class ApprovalStore:
         payload: Dict[str, Any],
         permission_key: str,
         tier: str,
-        ttl_hours: int = 24,
+        ttl_hours: Optional[int] = None,
         requester_id: str = "",
+        ttl_minutes: int = MAX_APPROVAL_TTL_MINUTES,
     ) -> PendingAction:
-        """Create and persist a new pending action."""
+        """Create and persist a new pending action.
+
+        The approval window never exceeds ``MAX_APPROVAL_TTL_MINUTES``.
+        """
+        action_type = str(action_type or "").strip()
+        is_ha_action = action_type.lower().startswith("homeassistant_")
+        looks_ha_payload = looks_like_homeassistant_payload(payload)
+        if is_ha_action:
+            tool_name = str(payload.get("tool_name", "")).strip()
+            tool_arguments = payload.get("tool_arguments")
+            if tool_name or tool_arguments is not None:
+                canonical_action_type = f"homeassistant_{tool_name}"
+                if (
+                    not tool_name
+                    or not isinstance(tool_arguments, dict)
+                    or action_type.lower() != canonical_action_type.lower()
+                ):
+                    raise ValueError(
+                        "Home Assistant actions require a canonical "
+                        "server-owned action type and payload."
+                    )
+            else:
+                # Preserve legacy Home Assistant pending rows by canonicalizing
+                # their plain payload into the server-owned service-call shape.
+                payload = {
+                    "tool_name": "ha_call_write_tool",
+                    "tool_arguments": {
+                        "name": "ha_call_service",
+                        "arguments": dict(payload),
+                    },
+                }
+                action_type = "homeassistant_ha_call_write_tool"
+        elif looks_ha_payload:
+            raise ValueError(
+                "Home Assistant payload cannot be queued under a generic action type."
+            )
+        if ttl_hours is not None:
+            ttl_minutes = int(ttl_hours) * 60
+        ttl_minutes = max(0, min(int(ttl_minutes), MAX_APPROVAL_TTL_MINUTES))
         requester_id = str(requester_id or "").strip()
         if not requester_id:
             requester_id = "rest:local"
@@ -274,34 +482,285 @@ class ApprovalStore:
             tier=tier,
             status=STATUS_PENDING,
             created_at=now.isoformat(),
-            expires_at=(now + timedelta(hours=ttl_hours)).isoformat(),
+            expires_at=(now + timedelta(minutes=ttl_minutes)).isoformat(),
             requester_id=requester_id,
         )
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO pending_actions
-                (id, action_type, description, payload, permission_key,
-                 tier, status, created_at, expires_at, notification_sent,
-                 decision_at, requester_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
+        digest = payload_digest(action.payload)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO pending_actions
+                    (id, action_type, description, payload, permission_key,
+                     tier, status, created_at, expires_at, notification_sent,
+                     decision_at, requester_id, payload_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    action.id,
+                    action.action_type,
+                    action.description,
+                    json.dumps(action.payload),
+                    action.permission_key,
+                    action.tier,
+                    action.status,
+                    action.created_at,
+                    action.expires_at,
+                    int(action.notification_sent),
+                    action.decision_at,
+                    action.requester_id,
+                    digest,
+                ),
+            )
+            self._audit(
                 action.id,
-                action.action_type,
-                action.description,
-                json.dumps(action.payload),
-                action.permission_key,
-                action.tier,
-                action.status,
-                action.created_at,
-                action.expires_at,
-                int(action.notification_sent),
-                action.decision_at,
-                action.requester_id,
-            ),
-        )
-        self._conn.commit()
+                requester_id,
+                "queued",
+                f"{action_type}/{tier}/sha256:{digest[:16]}",
+            )
+            self._conn.commit()
         return action
+
+    def create_approval_batch(
+        self,
+        requester_id: str,
+        action_ids: List[str],
+        chat_id: str = "",
+    ) -> Optional[str]:
+        """Persist the exact T2 set and payload hashes presented for bulk approval."""
+        requester_id = str(requester_id or "").strip()
+        chat_id = str(chat_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return None
+        with self._lock:
+            self._conn.execute(
+                "UPDATE approval_batches SET status = 'expired' "
+                "WHERE requester_id = ? AND status = 'active'",
+                (requester_id,),
+            )
+            self._conn.commit()
+        unique_ids = list(
+            dict.fromkeys(
+                str(action_id).strip()
+                for action_id in action_ids
+                if action_id
+            )
+        )
+        if not unique_ids:
+            return None
+        with self._lock:
+            actions = [self.get_action(action_id) for action_id in unique_ids]
+            if any(action is None for action in actions):
+                return None
+            actions = [action for action in actions if action is not None]
+            if any(action.requester_id != requester_id for action in actions):
+                return None
+            if any(action.status != STATUS_PENDING for action in actions):
+                return None
+            if any(action.tier != TIER_MEDIUM for action in actions):
+                return None
+            current_medium_ids = {
+                action.id
+                for action in self.list_pending(requester_id=requester_id)
+                if action.tier == TIER_MEDIUM
+            }
+            if current_medium_ids != set(unique_ids):
+                return None
+
+            batch_id = uuid.uuid4().hex[:12]
+            now = datetime.now(timezone.utc)
+            expires = min(
+                (
+                    datetime.fromisoformat(action.expires_at)
+                    if action.expires_at
+                    else now
+                )
+                for action in actions
+            )
+            payload_sha256s = {
+                action.id: payload_digest(action.payload)
+                for action in actions
+            }
+            self._conn.execute(
+                "UPDATE approval_batches SET status = 'expired' "
+                "WHERE requester_id = ? AND status = 'active'",
+                (requester_id,),
+            )
+            self._conn.execute(
+                "INSERT INTO approval_batches "
+                "(batch_id, requester_id, chat_id, action_ids, payload_sha256s, "
+                "created_at, expires_at, status) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'active')",
+                (
+                    batch_id,
+                    requester_id,
+                    chat_id,
+                    json.dumps(unique_ids, sort_keys=True),
+                    json.dumps(payload_sha256s, sort_keys=True),
+                    now.isoformat(),
+                    expires.isoformat(),
+                ),
+            )
+            self._audit(
+                batch_id,
+                requester_id,
+                "approval_batch_presented",
+                f"{len(unique_ids)} T2 action(s)",
+            )
+            self._conn.commit()
+            return batch_id
+
+    def get_live_approval_batch(self, requester_id: str) -> Optional[Dict[str, Any]]:
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT batch_id, requester_id, chat_id, action_ids, payload_sha256s, "
+                "created_at, expires_at, status "
+                "FROM approval_batches "
+                "WHERE requester_id = ? AND status = 'active' "
+                "AND expires_at > ? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (requester_id, now),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            action_ids = json.loads(row[3])
+            payload_sha256s = json.loads(row[4])
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(action_ids, list) or not isinstance(payload_sha256s, dict):
+            return None
+        return {
+            "batch_id": row[0],
+            "requester_id": row[1],
+            "chat_id": row[2],
+            "action_ids": [str(action_id) for action_id in action_ids],
+            "payload_sha256s": payload_sha256s,
+            "created_at": row[5],
+            "expires_at": row[6],
+            "status": row[7],
+        }
+
+    def verify_approval_batch(
+        self,
+        batch_id: str,
+        requester_id: str,
+        chat_id: str = "",
+    ) -> Optional[List[PendingAction]]:
+        """Verify exact requester/action/payload set before bulk approval."""
+        requester_id = str(requester_id or "").strip()
+        batch_id = str(batch_id or "").strip()
+        chat_id = str(chat_id or "").strip()
+        if not batch_id or not requester_id or _is_disallowed_requester(requester_id):
+            return None
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT requester_id, chat_id, action_ids, payload_sha256s, "
+                "expires_at, status "
+                "FROM approval_batches WHERE batch_id = ?",
+                (batch_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            (
+                batch_requester,
+                batch_chat_id,
+                action_ids_json,
+                hashes_json,
+                expires_at,
+                status,
+            ) = row
+            if (
+                str(batch_requester) != requester_id
+                or (
+                    chat_id
+                    and str(batch_chat_id or "").strip()
+                    and str(batch_chat_id).strip() != chat_id
+                )
+                or status != "active"
+                or str(expires_at) <= now
+            ):
+                return None
+            try:
+                action_ids = json.loads(action_ids_json)
+                expected_hashes = json.loads(hashes_json)
+            except (json.JSONDecodeError, TypeError):
+                return None
+            if (
+                not isinstance(action_ids, list)
+                or not isinstance(expected_hashes, dict)
+            ):
+                return None
+
+            pending_medium = [
+                action
+                for action in self.list_pending(requester_id=requester_id)
+                if action.tier == TIER_MEDIUM
+            ]
+            actual_ids = {action.id for action in pending_medium}
+            expected_ids = {str(action_id) for action_id in action_ids}
+            if actual_ids != expected_ids:
+                return None
+            for action in pending_medium:
+                if action.requester_id != requester_id:
+                    return None
+                if action.tier != TIER_MEDIUM:
+                    return None
+                if expected_hashes.get(action.id) != payload_digest(action.payload):
+                    return None
+            return pending_medium
+
+    def consume_approval_batch(self, batch_id: str, requester_id: str) -> bool:
+        requester_id = str(requester_id or "").strip()
+        batch_id = str(batch_id or "").strip()
+        if not batch_id or not requester_id:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE approval_batches SET status = 'used' "
+                "WHERE batch_id = ? AND requester_id = ? AND status = 'active'",
+                (batch_id, requester_id),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def queue_or_get_pending(
+        self,
+        *,
+        action_type: str,
+        description: str,
+        payload: Dict[str, Any],
+        permission_key: str,
+        tier: str,
+        requester_id: str,
+        ttl_minutes: int = MAX_APPROVAL_TTL_MINUTES,
+    ) -> PendingAction:
+        """Atomically return the live pending action for ``permission_key``.
+
+        Concurrent identical requests (parallel tool calls) therefore share one
+        pending action instead of creating duplicates.
+        """
+        requester_id = str(requester_id or "").strip()
+        with self._lock:
+            for existing in self.list_pending(requester_id=requester_id):
+                if (
+                    existing.permission_key == permission_key
+                    and existing.requester_id == requester_id
+                ):
+                    return existing
+            return self.queue_action(
+                action_type=action_type,
+                description=description,
+                payload=payload,
+                permission_key=permission_key,
+                tier=tier,
+                requester_id=requester_id,
+                ttl_minutes=ttl_minutes,
+            )
 
     def get_action(self, action_id: str) -> Optional[PendingAction]:
         row = self._conn.execute(
@@ -335,20 +794,118 @@ class ApprovalStore:
                 or not action.requester_id
                 or action.requester_id != requester_id
             ):
+                self._audit(
+                    action_id,
+                    requester_id,
+                    "decision_rejected",
+                    "unknown action or requester mismatch",
+                )
+                self._conn.commit()
                 return False
             now = datetime.now(timezone.utc).isoformat()
-            self._conn.execute(
+            expired = self._conn.execute(
                 "UPDATE pending_actions SET status = ?, decision_at = ? "
                 "WHERE id = ? AND status = ? AND expires_at <= ?",
                 (STATUS_EXPIRED, now, action_id, STATUS_PENDING, now),
             )
+            if expired.rowcount:
+                self._audit(action_id, requester_id, "expired")
             cur = self._conn.execute(
                 "UPDATE pending_actions SET status = ?, decision_at = ? "
                 "WHERE id = ? AND status = ? AND expires_at > ?",
                 (status, now, action_id, STATUS_PENDING, now),
             )
+            self._audit(
+                action_id,
+                requester_id,
+                status if cur.rowcount == 1 else "decision_rejected",
+                "" if cur.rowcount == 1 else f"not pending (was {action.status})",
+            )
             self._conn.commit()
             return cur.rowcount == 1
+
+    def claim_action_for_execution(
+        self,
+        action_id: str,
+        *,
+        requester_id: str = "",
+    ) -> Optional[PendingAction]:
+        """Atomically lease one approved action and return the exact payload.
+
+        The returned action is the row whose payload digest was verified and
+        whose state changed to ``executing`` in ONE conditional UPDATE (the
+        payload text is part of the WHERE clause), so the caller executes
+        precisely what the human approved. ``None`` means nothing was leased
+        (unknown id, wrong requester, not approved, expired, replay, tampered
+        payload, or another worker already holds the lease).
+        """
+        requester_id = str(requester_id or "").strip()
+        if not requester_id:
+            return None
+        if _is_disallowed_requester(requester_id):
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload, payload_sha256 FROM pending_actions WHERE id = ?",
+                (action_id,),
+            ).fetchone()
+            action = self.get_action(action_id)
+            if (
+                action is None
+                or row is None
+                or not action.requester_id
+                or action.requester_id != requester_id
+            ):
+                self._audit(
+                    action_id,
+                    requester_id,
+                    "execution_rejected",
+                    "unknown action or requester mismatch",
+                )
+                self._conn.commit()
+                return None
+            stored_payload, stored_digest = row
+            try:
+                verified = stored_digest == payload_digest(
+                    json.loads(stored_payload) if stored_payload else {}
+                )
+            except (json.JSONDecodeError, TypeError, ValueError):
+                verified = False
+            if not verified:
+                self._audit(
+                    action_id, requester_id, "execution_rejected", "payload mismatch"
+                )
+                self._conn.commit()
+                return None
+            now = datetime.now(timezone.utc).isoformat()
+            cur = self._conn.execute(
+                "UPDATE pending_actions SET status = ?, decision_at = ? "
+                "WHERE id = ? AND status = ? AND expires_at > ? "
+                "AND requester_id = ? AND payload = ? AND payload_sha256 = ?",
+                (
+                    STATUS_EXECUTING,
+                    now,
+                    action_id,
+                    STATUS_APPROVED,
+                    now,
+                    requester_id,
+                    stored_payload,
+                    stored_digest,
+                ),
+            )
+            claimed = cur.rowcount == 1
+            self._audit(
+                action_id,
+                requester_id,
+                "executing" if claimed else "execution_rejected",
+                "" if claimed else f"not approved/live (was {action.status})",
+            )
+            self._conn.commit()
+            if not claimed:
+                return None
+            action.status = STATUS_EXECUTING
+            action.decision_at = now
+            return action
 
     def claim_for_execution(
         self,
@@ -356,26 +913,65 @@ class ApprovalStore:
         *,
         requester_id: str = "",
     ) -> bool:
-        """Atomically move one approved action to executing before side effects."""
+        """Boolean form of :meth:`claim_action_for_execution`."""
+        return (
+            self.claim_action_for_execution(action_id, requester_id=requester_id)
+            is not None
+        )
+
+    def finish_execution(
+        self,
+        action_id: str,
+        *,
+        requester_id: str,
+        outcome: str,
+        detail: str = "",
+    ) -> bool:
+        """Record the outcome of a leased execution; terminal and one-shot.
+
+        ``outcome`` is one of the ``OUTCOME_*`` values; anything unrecognized
+        is treated as ``uncertain`` (fail safe). A finished action never goes
+        back to ``pending``/``approved``: a failed or uncertain execution must
+        never become eligible for a blind retry, because the side effect may
+        have been applied (the target cannot guarantee exactly-once).
+        """
         requester_id = str(requester_id or "").strip()
-        if not requester_id:
+        if not requester_id or _is_disallowed_requester(requester_id):
             return False
-        if _is_disallowed_requester(requester_id):
-            return False
+        outcome = outcome if outcome in _OUTCOME_TO_STATUS else OUTCOME_UNCERTAIN
         with self._lock:
             action = self.get_action(action_id)
-            if (
-                action is None
-                or not action.requester_id
-                or action.requester_id != requester_id
-            ):
+            if action is None or action.requester_id != requester_id:
+                return False
+            if action.status != STATUS_EXECUTING:
+                # e.g. the lease was already settled as "uncertain" (abandoned).
+                # Keep the conservative state, but leave a trace of the late result.
+                self._audit(
+                    action_id,
+                    requester_id,
+                    "late_outcome_ignored",
+                    f"{outcome} (was {action.status}): {detail}",
+                )
+                self._conn.commit()
                 return False
             now = datetime.now(timezone.utc).isoformat()
             cur = self._conn.execute(
                 "UPDATE pending_actions SET status = ?, decision_at = ? "
-                "WHERE id = ? AND status = ? AND expires_at > ?",
-                (STATUS_EXECUTING, now, action_id, STATUS_APPROVED, now),
+                "WHERE id = ? AND status = ? AND requester_id = ?",
+                (
+                    _OUTCOME_TO_STATUS[outcome],
+                    now,
+                    action_id,
+                    STATUS_EXECUTING,
+                    requester_id,
+                ),
             )
+            event = (
+                _OUTCOME_AUDIT_EVENT[outcome]
+                if cur.rowcount == 1
+                else "execution_rejected"
+            )
+            self._audit(action_id, requester_id, event, detail)
             self._conn.commit()
             return cur.rowcount == 1
 
@@ -384,81 +980,38 @@ class ApprovalStore:
         action_id: str,
         *,
         requester_id: str,
+        detail: str = "",
     ) -> bool:
-        """Complete an executing lease after the side effect succeeded."""
-        requester_id = str(requester_id or "").strip()
-        if not requester_id or _is_disallowed_requester(requester_id):
-            return False
-        with self._lock:
-            action = self.get_action(action_id)
-            if (
-                action is None
-                or action.requester_id != requester_id
-                or action.status != STATUS_EXECUTING
-            ):
-                return False
-            now = datetime.now(timezone.utc).isoformat()
-            cur = self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ? "
-                "WHERE id = ? AND status = ? AND requester_id = ?",
-                (
-                    STATUS_EXECUTED,
-                    now,
-                    action_id,
-                    STATUS_EXECUTING,
-                    requester_id,
-                ),
-            )
-            self._conn.commit()
-            return cur.rowcount == 1
+        """Record a successful execution (side effect completed/verified)."""
+        return self.finish_execution(
+            action_id,
+            requester_id=requester_id,
+            outcome=OUTCOME_EXECUTED,
+            detail=detail,
+        )
 
     def fail_execution(
         self,
         action_id: str,
         *,
         requester_id: str,
+        outcome: str = OUTCOME_UNCERTAIN,
+        detail: str = "",
     ) -> bool:
-        """Restore a live executing lease to pending for retry or expire it."""
-        requester_id = str(requester_id or "").strip()
-        if not requester_id or _is_disallowed_requester(requester_id):
-            return False
-        with self._lock:
-            action = self.get_action(action_id)
-            if (
-                action is None
-                or action.requester_id != requester_id
-                or action.status != STATUS_EXECUTING
-            ):
-                return False
-            now = datetime.now(timezone.utc).isoformat()
-            cur = self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = NULL "
-                "WHERE id = ? AND status = ? AND requester_id = ? AND expires_at > ?",
-                (
-                    STATUS_PENDING,
-                    action_id,
-                    STATUS_EXECUTING,
-                    requester_id,
-                    now,
-                ),
-            )
-            if cur.rowcount == 0:
-                expired_cur = self._conn.execute(
-                    "UPDATE pending_actions SET status = ?, decision_at = ? "
-                    "WHERE id = ? AND status = ? AND requester_id = ?",
-                    (
-                        STATUS_EXPIRED,
-                        now,
-                        action_id,
-                        STATUS_EXECUTING,
-                        requester_id,
-                    ),
-                )
-                expired_rowcount = expired_cur.rowcount
-            else:
-                expired_rowcount = 0
-            self._conn.commit()
-            return cur.rowcount == 1 or expired_rowcount == 1
+        """Record a failed execution as a terminal state (never retried).
+
+        The default outcome is ``uncertain``: unless the executor proved that
+        nothing was dispatched (``not_executed``) or that the target reported
+        an explicit failure (``failed``), the side effect may have happened.
+        """
+        if outcome not in (OUTCOME_NOT_EXECUTED, OUTCOME_FAILED):
+            outcome = OUTCOME_UNCERTAIN
+        return self.finish_execution(
+            action_id,
+            requester_id=requester_id,
+            outcome=outcome,
+            detail=detail,
+        )
 
     def list_pending(self, requester_id: str = "") -> List[PendingAction]:
         """Return all non-expired pending actions."""
@@ -515,33 +1068,51 @@ class ApprovalStore:
         notification_sent: Optional[bool] = None,
         requester_id: str,
     ) -> None:
+        """Apply one *valid* state-machine transition (never a regression).
+
+        Only transitions listed in ``ALLOWED_TRANSITIONS`` are applied, and a
+        decision (approve/deny) still needs a live, unexpired pending action.
+        Terminal states can never change, so this cannot be used to replay or
+        re-open an executed/failed/uncertain action. Execution outcomes are
+        recorded through :meth:`finish_execution` instead.
+        """
         requester_id = str(requester_id or "").strip()
         if not requester_id or _is_disallowed_requester(requester_id):
             return
         action = self.get_action(action_id)
         if action is None or action.requester_id != requester_id:
             return
-        now = datetime.now(timezone.utc).isoformat()
-        with self._lock:
+        if status not in ALLOWED_TRANSITIONS.get(action.status, frozenset()):
+            return
+        if status in (STATUS_APPROVED, STATUS_DENIED):
+            self.claim_action(action_id, status, requester_id=requester_id)
             if notification_sent is not None:
-                self._conn.execute(
-                    "UPDATE pending_actions SET status = ?, decision_at = ?, "
-                    "notification_sent = ? WHERE id = ? AND requester_id = ?",
+                self.mark_notification_sent(
+                    action_id, notification_sent, requester_id=requester_id
+                )
+            return
+        if status == STATUS_EXPIRED:
+            with self._lock:
+                now = datetime.now(timezone.utc).isoformat()
+                cur = self._conn.execute(
+                    "UPDATE pending_actions SET status = ?, decision_at = ? "
+                    "WHERE id = ? AND requester_id = ? AND status IN (?, ?)",
                     (
-                        status,
+                        STATUS_EXPIRED,
                         now,
-                        int(notification_sent),
                         action_id,
                         requester_id,
+                        STATUS_PENDING,
+                        STATUS_APPROVED,
                     ),
                 )
-            else:
-                self._conn.execute(
-                    "UPDATE pending_actions SET status = ?, decision_at = ? "
-                    "WHERE id = ? AND requester_id = ?",
-                    (status, now, action_id, requester_id),
-                )
-            self._conn.commit()
+                if cur.rowcount == 1:
+                    self._audit(action_id, requester_id, "expired", "closed manually")
+                self._conn.commit()
+            return
+        # executing/executed/... must go through claim_action_for_execution /
+        # finish_execution so the payload digest, lease and audit apply.
+        return
 
     def mark_notification_sent(
         self,
@@ -566,7 +1137,13 @@ class ApprovalStore:
             self._conn.commit()
 
     def expire_stale(self) -> int:
-        """Mark past-TTL pending actions as expired. Returns count."""
+        """Expire past-TTL pending/approved actions; settle abandoned leases.
+
+        An ``executing`` lease older than :data:`EXECUTION_LEASE_SECONDS` was
+        abandoned (crash or hang). It becomes ``uncertain`` — not ``expired``
+        and not retryable — because the side effect may have been applied.
+        Returns the number of rows changed.
+        """
         now = datetime.now(timezone.utc).isoformat()
         with self._lock:
             cur = self._conn.execute(
@@ -579,16 +1156,75 @@ class ApprovalStore:
                     now,
                 ),
             )
-            lease_cutoff = (
-                datetime.now(timezone.utc) - timedelta(minutes=5)
-            ).isoformat()
-            lease_cur = self._conn.execute(
-                "UPDATE pending_actions SET status = ? "
-                "WHERE status = ? AND decision_at <= ?",
-                (STATUS_EXPIRED, STATUS_EXECUTING, lease_cutoff),
-            )
+            interrupted = self._settle_abandoned_leases_locked()
             self._conn.commit()
-            return cur.rowcount + lease_cur.rowcount
+            return cur.rowcount + len(interrupted)
+
+    def _settle_abandoned_leases_locked(
+        self, lease_seconds: int = EXECUTION_LEASE_SECONDS
+    ) -> List[PendingAction]:
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(seconds=lease_seconds)
+        ).isoformat()
+        rows = self._conn.execute(
+            "SELECT id, requester_id FROM pending_actions "
+            "WHERE status = ? AND decision_at <= ?",
+            (STATUS_EXECUTING, cutoff),
+        ).fetchall()
+        settled: List[PendingAction] = []
+        now = datetime.now(timezone.utc).isoformat()
+        for action_id, requester_id in rows:
+            cur = self._conn.execute(
+                "UPDATE pending_actions SET status = ?, decision_at = ? "
+                "WHERE id = ? AND status = ?",
+                (STATUS_UNCERTAIN, now, action_id, STATUS_EXECUTING),
+            )
+            if cur.rowcount == 1:
+                self._audit(
+                    action_id,
+                    requester_id,
+                    "execution_uncertain",
+                    "lease abandoned (interrupted); outcome unknown",
+                )
+                action = self.get_action(action_id)
+                if action is not None:
+                    settled.append(action)
+        return settled
+
+    def recover_interrupted(
+        self, lease_seconds: int = EXECUTION_LEASE_SECONDS
+    ) -> List[PendingAction]:
+        """Settle abandoned ``executing`` leases as ``uncertain`` (startup hook).
+
+        Never retries anything. Returns the settled actions so callers can log
+        or surface them; running it twice settles nothing the second time.
+        """
+        with self._lock:
+            settled = self._settle_abandoned_leases_locked(lease_seconds)
+            self._conn.commit()
+            return settled
+
+    def list_uncertain(
+        self, requester_id: str = "", within_hours: int = 24
+    ) -> List[PendingAction]:
+        """Executions whose outcome is unknown and needs a human check."""
+        requester_id = str(requester_id or "").strip()
+        if not requester_id or _is_disallowed_requester(requester_id):
+            return []
+        self.expire_stale()
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(hours=within_hours)
+        ).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, "
+                "decision_at, requester_id "
+                "FROM pending_actions WHERE status = ? AND requester_id = ? "
+                "AND decision_at >= ? ORDER BY decision_at",
+                (STATUS_UNCERTAIN, requester_id, cutoff),
+            ).fetchall()
+        return [PendingAction.from_row(r) for r in rows]
 
     # -- Permission memory -----------------------------------------------------
 
@@ -737,6 +1373,16 @@ __all__ = [
     "STATUS_DENIED",
     "STATUS_EXPIRED",
     "STATUS_EXECUTED",
+    "STATUS_NOT_EXECUTED",
+    "STATUS_FAILED",
+    "STATUS_UNCERTAIN",
+    "OUTCOME_EXECUTED",
+    "OUTCOME_NOT_EXECUTED",
+    "OUTCOME_FAILED",
+    "OUTCOME_UNCERTAIN",
+    "ALLOWED_TRANSITIONS",
+    "TERMINAL_STATUSES",
+    "EXECUTION_LEASE_SECONDS",
     "TIER_TRIVIAL",
     "TIER_LOW",
     "TIER_MEDIUM",

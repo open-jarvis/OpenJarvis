@@ -10,6 +10,29 @@ from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
+#: Shown when a channel user's request tries to mutate a shared global file.
+SHARED_FILE_WRITE_REFUSAL = (
+    "Shared memory files are read-only for channel users. Personal memory is "
+    "saved only when the user explicitly asks (e.g. 'remember that ...')."
+)
+
+
+def shared_file_write_blocked() -> bool:
+    """Whether the current request is a channel user's (``<channel>:user:<id>``).
+
+    ``MEMORY.md`` / ``USER.md`` are single global files injected into every
+    requester's system prompt, so a model-initiated write on behalf of one
+    channel user would silently become permanent memory for all of them.
+    Requests outside a request context (CLI, tests) and non-channel principals
+    (``rest:local``, managed agents) are unaffected.
+    """
+    from openjarvis.tools.request_context import (
+        get_requester_id,
+        is_request_context_active,
+    )
+
+    return is_request_context_active() and ":user:" in get_requester_id()
+
 
 @ToolRegistry.register("memory_manage")
 class MemoryManageTool(BaseTool):
@@ -57,6 +80,12 @@ class MemoryManageTool(BaseTool):
         action = params.get("action", "read")
         entry = params.get("entry", "")
         new_entry = params.get("new_entry", "")
+        if action in ("add", "update", "remove") and shared_file_write_blocked():
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=SHARED_FILE_WRITE_REFUSAL,
+            )
         if action == "read":
             return self._read()
         elif action == "add":

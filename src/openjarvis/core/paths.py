@@ -101,6 +101,10 @@ def get_config_dir() -> Path:
 
 def get_config_path() -> Path:
     """Resolve the path to ``config.toml`` under the OpenJarvis root."""
+    env_config = os.environ.get("OPENJARVIS_CONFIG")
+    if env_config:
+        resolved = Path(env_config).expanduser().resolve()
+        return _reject_source_tree(resolved)
     return get_config_dir() / "config.toml"
 
 

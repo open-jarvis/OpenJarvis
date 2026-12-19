@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
+import time
+import uuid
 from functools import wraps
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from openjarvis.core.paths import get_config_dir
 
@@ -17,6 +21,162 @@ logger = logging.getLogger(__name__)
 
 _MAX_HISTORY_TURNS = 20
 _MAX_NOTIFICATION_ATTEMPTS = 3
+
+# -- delivery ledger -----------------------------------------------------------
+# A durable, per-correlation-id record of what happened to one inbound channel
+# update: received -> processing -> reply_generated -> send_attempted ->
+# delivered | delivery_failed | delivery_unknown, plus ``interrupted`` (the
+# process died before a reply existed) and ``ignored`` (authorised update that
+# legitimately produced no reply).
+#
+# Delivery semantics (this is what the states MEAN; nothing is exactly-once):
+#
+# * ``delivered``        -- the Telegram Bot API answered HTTP 2xx with ``ok:
+#                           true`` for EVERY chunk of the reply, returning
+#                           message ids.  The ONLY evidence that sets this state
+#                           is an API acknowledgement.
+# * ``delivery_failed``  -- definitely NOT accepted: no token/recipient, a 4xx
+#                           other than flood control, 429 after the bounded
+#                           retries, or a connection error before any request
+#                           bytes left.  Retried only inside the adapter's
+#                           bounded retry budget; once final, nothing retries it
+#                           later (the reply stays in the session history).
+# * ``delivery_unknown`` -- ambiguous: read/write timeout or any error after the
+#                           request may have reached Telegram, a 5xx at any point
+#                           of a chunk, a 2xx without ``ok: true``, a crash while
+#                           sending, or a multi-chunk reply of which only some
+#                           chunks were accepted.  NEVER resent automatically (a
+#                           blind resend could double-post).
+#
+# Net effect: at-least-once for definitely-not-accepted failures within the
+# bounded retries, at-most-once (no automatic resend) for unknown outcomes.
+DELIVERY_STATES: tuple[str, ...] = (
+    "received",
+    "processing",
+    "reply_generated",
+    "send_attempted",
+    "delivered",
+    "delivery_failed",
+    "delivery_unknown",
+    "interrupted",
+    "ignored",
+)
+DELIVERY_NON_TERMINAL_STATES: tuple[str, ...] = (
+    "received",
+    "processing",
+    "reply_generated",
+    "send_attempted",
+)
+DELIVERY_TERMINAL_STATES = frozenset(DELIVERY_STATES) - frozenset(
+    DELIVERY_NON_TERMINAL_STATES
+)
+# Explicit transition table.  A state absent from the keys is terminal and can
+# never change again (terminal states never regress).
+_DELIVERY_TRANSITIONS: Dict[str, frozenset[str]] = {
+    "received": frozenset(
+        {"processing", "ignored", "interrupted", "delivery_failed"}
+    ),
+    "processing": frozenset(
+        {"reply_generated", "ignored", "interrupted", "delivery_failed"}
+    ),
+    "reply_generated": frozenset(
+        {"send_attempted", "interrupted", "delivery_failed"}
+    ),
+    "send_attempted": frozenset(
+        {"delivered", "delivery_failed", "delivery_unknown"}
+    ),
+}
+# Column name -> DDL fragment.  One source of truth for CREATE TABLE and for the
+# ADD COLUMN migration of a ledger table created by an older build.  Routing
+# columns (chat_id, requester_id, owner_id, session_key, reply_to_message_id)
+# exist only so crash recovery can reach the right chat; they are never
+# returned by the public accessors and never logged.
+_LEDGER_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("update_id", "TEXT NOT NULL DEFAULT ''"),
+    ("chat_id", "TEXT NOT NULL DEFAULT ''"),
+    ("chat_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("requester_id", "TEXT NOT NULL DEFAULT ''"),
+    ("requester_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("owner_id", "TEXT NOT NULL DEFAULT ''"),
+    ("session_key", "TEXT NOT NULL DEFAULT ''"),
+    ("reply_to_message_id", "TEXT NOT NULL DEFAULT ''"),
+    ("boot_id", "TEXT NOT NULL DEFAULT ''"),
+    ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("accepted_chunks", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_chunks", "INTEGER NOT NULL DEFAULT 0"),
+    ("message_ids", "TEXT NOT NULL DEFAULT '[]'"),
+    ("error_class", "TEXT NOT NULL DEFAULT ''"),
+    ("http_status", "INTEGER"),
+    ("retry_after", "REAL"),
+    ("reason", "TEXT NOT NULL DEFAULT ''"),
+    ("recovery_action", "TEXT NOT NULL DEFAULT ''"),
+    ("created_at", "REAL NOT NULL DEFAULT 0"),
+    ("updated_at", "REAL NOT NULL DEFAULT 0"),
+)
+# Columns a public accessor may return (everything else is routing/internal).
+_LEDGER_PUBLIC_COLUMNS: tuple[str, ...] = (
+    "channel_type",
+    "correlation_id",
+    "update_id",
+    "state",
+    "chat_ref",
+    "requester_ref",
+    "attempts",
+    "accepted_chunks",
+    "total_chunks",
+    "message_ids",
+    "error_class",
+    "http_status",
+    "retry_after",
+    "reason",
+    "recovery_action",
+    "created_at",
+    "updated_at",
+)
+_LEDGER_RETENTION_DAYS = 30
+# Same window as the duplicate-update receipts (``claim_update``): after this
+# long an update id is treated as new again, so its old terminal row is replaced.
+_LEDGER_ID_REUSE_DAYS = 7
+_BOT_TOKEN_SHAPE_RE = re.compile(r"\d{5,}:[A-Za-z0-9_-]{20,}")
+_BOT_URL_SHAPE_RE = re.compile(r"(/(?:file/)?bot)[^/\s\"'?#]+")
+
+
+def _ledger_label(value: Any, limit: int = 64) -> str:
+    """Reduce ``value`` to a short, secret-free label (class names, slugs).
+
+    The ledger only ever stores identifiers such as exception class names; this
+    is the last line of defence so that a token or URL can never reach the
+    table even if a caller passes free text by mistake.
+    """
+    text = str(value or "")
+    try:
+        from openjarvis.channels.telegram import redact_telegram_secrets
+
+        text = redact_telegram_secrets(text)
+    except Exception:  # pragma: no cover - adapter import is best effort
+        pass
+    text = _BOT_URL_SHAPE_RE.sub(r"\1[REDACTED]", text)
+    text = _BOT_TOKEN_SHAPE_RE.sub("[REDACTED]", text)
+    text = re.sub(r"[^A-Za-z0-9_.:\[\]-]", "_", text)
+    return text[:limit]
+
+
+def _ledger_ref(value: str) -> str:
+    """Stable pseudonymous handle for an identity (12 hex chars of a hash).
+
+    Not a secret: a Telegram user id has few enough digits to brute-force, so
+    the handle only keeps raw ids out of casual output; it is not encryption.
+    """
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    return "h:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+
+
+def _ledger_chat_ref(chat_id: str) -> str:
+    """Last four characters only, in the same ``*NNNN`` form as the logs."""
+    chat_id = str(chat_id or "").strip()
+    return f"*{chat_id[-4:]}" if chat_id else ""
 
 
 def _parse_owner_qualified_sender_key(
@@ -122,9 +282,18 @@ class SessionStore:
 
             secure_create(Path(db_path))
         self._db_lock = threading.RLock()
+        # Identifies THIS process lifetime.  Ledger rows remember the boot that
+        # wrote them so crash recovery can tell "abandoned by a dead process"
+        # from "still being handled by this one".
+        self._boot_id = uuid.uuid4().hex
         self._db = sqlite3.connect(db_path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._create_tables()
+
+    @property
+    def boot_id(self) -> str:
+        """Opaque id of this store instance (one per process lifetime)."""
+        return self._boot_id
 
     # ------------------------------------------------------------------
     # Schema
@@ -213,6 +382,7 @@ class SessionStore:
                 "ALTER TABLE channel_notification_deliveries ADD COLUMN owner_id TEXT"
             )
         self._db.commit()
+        self._create_delivery_ledger()
         # Pending/failed work is durable across server lifetimes. Rebind it
         # to the new process instead of deleting it, while sent rows stay
         # append-only history.
@@ -232,6 +402,45 @@ class SessionStore:
             "WHERE status = 'sent' "
             "AND process_id IS NOT NULL AND process_id != ?",
             (current_process_id,),
+        )
+        self._db.commit()
+
+    @_db_locked
+    def _create_delivery_ledger(self) -> None:
+        """Create (or upgrade) the delivery ledger without touching other tables.
+
+        Purely additive and idempotent, so an existing live database keeps
+        working: ``CREATE TABLE IF NOT EXISTS`` for a fresh table, then
+        ``ADD COLUMN`` for any column a table written by an older build lacks.
+        """
+        states = ", ".join(f"'{state}'" for state in DELIVERY_STATES)
+        columns = ", ".join(f"{name} {ddl}" for name, ddl in _LEDGER_COLUMNS)
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS channel_delivery_ledger ("
+            "channel_type TEXT NOT NULL, "
+            "correlation_id TEXT NOT NULL, "
+            f"state TEXT NOT NULL CHECK(state IN ({states})), "
+            f"{columns}, "
+            "PRIMARY KEY (channel_type, correlation_id))"
+        )
+        existing = {
+            row[1]
+            for row in self._db.execute(
+                "PRAGMA table_info(channel_delivery_ledger)"
+            ).fetchall()
+        }
+        for name, ddl in _LEDGER_COLUMNS:
+            if name not in existing:
+                self._db.execute(
+                    f"ALTER TABLE channel_delivery_ledger ADD COLUMN {name} {ddl}"
+                )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_delivery_ledger_state "
+            "ON channel_delivery_ledger (state, updated_at)"
+        )
+        self._db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_delivery_ledger_update "
+            "ON channel_delivery_ledger (channel_type, update_id)"
         )
         self._db.commit()
 
@@ -640,6 +849,28 @@ class SessionStore:
         return cursor.rowcount == 1
 
     @_db_locked
+    def mark_notification_unknown(self, dedup_key: str, *, error: str = "") -> bool:
+        """Retire a notification whose delivery outcome is ambiguous.
+
+        The channel may already have delivered it, so a retry could post it
+        twice.  The table only allows pending/sent/failed, so the row stays
+        ``failed`` with its attempts exhausted: no drain will pick it up again,
+        and ``last_error`` records why.
+        """
+        dedup_key = str(dedup_key or "").strip()
+        if not dedup_key:
+            return False
+        cursor = self._db.execute(
+            "UPDATE channel_notification_deliveries "
+            "SET status = 'failed', attempts = ?, last_error = ?, "
+            "updated_at = datetime('now') "
+            "WHERE dedup_key = ? AND status != 'sent'",
+            (_MAX_NOTIFICATION_ATTEMPTS, str(error or "")[:1000], dedup_key),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
     def get_pending_notifications(
         self,
         limit: int = 100,
@@ -649,7 +880,11 @@ class SessionStore:
         process_id: str = "",
         recipient: str = "",
     ) -> List[Dict[str, Any]]:
-        """Get notifications due for a retry, excluding exhausted entries."""
+        """Get notifications due for a retry, excluding exhausted entries.
+
+        Rows retired by :meth:`mark_notification_unknown` have their attempts
+        exhausted, so an ambiguous delivery is never retried.
+        """
         limit = max(1, min(500, int(limit)))
         requester_id = str(requester_id or "").strip()
         owner_id = str(owner_id or "").strip() or requester_id
@@ -1248,6 +1483,524 @@ class SessionStore:
                 item["conversation_history"] = []
             sessions.append(item)
         return sessions
+
+    # ------------------------------------------------------------------
+    # Delivery ledger (per-correlation-id delivery state, crash recovery)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ledger_internal(row: sqlite3.Row) -> Dict[str, Any]:
+        """Full row INCLUDING routing identifiers.  Internal use only."""
+        item = dict(row)
+        try:
+            ids = json.loads(item.get("message_ids") or "[]")
+        except (TypeError, ValueError):
+            ids = []
+        item["message_ids"] = [
+            value
+            for value in ids
+            if isinstance(value, int) and not isinstance(value, bool)
+        ]
+        return item
+
+    @classmethod
+    def _ledger_public(cls, row: sqlite3.Row) -> Dict[str, Any]:
+        """Sanitised view: no chat/requester/owner ids, no session keys."""
+        internal = cls._ledger_internal(row)
+        return {name: internal.get(name) for name in _LEDGER_PUBLIC_COLUMNS}
+
+    @_db_locked
+    def begin_delivery(
+        self,
+        channel_type: str,
+        correlation_id: str,
+        *,
+        update_id: str = "",
+        chat_id: str = "",
+        requester_id: str = "",
+        owner_id: str = "",
+        session_key: str = "",
+        reply_to_message_id: str = "",
+        now: Optional[float] = None,
+    ) -> bool:
+        """Create the ledger row in state ``received`` (idempotent).
+
+        Returns ``True`` only for the call that created the row, so a duplicate
+        inbound update can never produce a second row.  The full ``chat_id``,
+        ``requester_id`` and ``owner_id`` are kept solely so crash recovery can
+        reach the right chat through the notification queue's ownership checks;
+        the public accessors expose only ``chat_ref`` (last four characters)
+        and ``requester_ref`` (hash prefix).
+
+        Housekeeping rides along (like ``claim_update``): terminal rows past
+        the retention window are pruned, and a terminal row for the same id
+        older than the duplicate-receipt window is replaced -- Telegram may
+        reuse an update id after a long quiet period, and that is a new update.
+        """
+        channel_type = str(channel_type or "").strip()
+        correlation_id = str(correlation_id or "").strip()
+        if not channel_type or not correlation_id:
+            return False
+        chat_id = str(chat_id or "").strip()
+        requester_id = str(requester_id or "").strip()
+        stamp = time.time() if now is None else float(now)
+        terminal = ",".join("?" for _ in DELIVERY_TERMINAL_STATES)
+        terminal_states = sorted(DELIVERY_TERMINAL_STATES)
+        self._db.execute(
+            f"DELETE FROM channel_delivery_ledger WHERE state IN ({terminal}) "
+            "AND updated_at < ?",
+            (*terminal_states, stamp - _LEDGER_RETENTION_DAYS * 86400.0),
+        )
+        self._db.execute(
+            "DELETE FROM channel_delivery_ledger "
+            f"WHERE channel_type = ? AND correlation_id = ? AND state IN ({terminal}) "
+            "AND updated_at < ?",
+            (
+                channel_type,
+                correlation_id,
+                *terminal_states,
+                stamp - _LEDGER_ID_REUSE_DAYS * 86400.0,
+            ),
+        )
+        cursor = self._db.execute(
+            "INSERT OR IGNORE INTO channel_delivery_ledger "
+            "(channel_type, correlation_id, state, update_id, chat_id, chat_ref, "
+            " requester_id, requester_ref, owner_id, session_key, "
+            " reply_to_message_id, boot_id, created_at, updated_at) "
+            "VALUES (?, ?, 'received', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                channel_type,
+                correlation_id,
+                _ledger_label(update_id),
+                chat_id,
+                _ledger_chat_ref(chat_id),
+                requester_id,
+                _ledger_ref(requester_id),
+                str(owner_id or "").strip(),
+                str(session_key or "").strip(),
+                _ledger_label(reply_to_message_id),
+                self._boot_id,
+                stamp,
+                stamp,
+            ),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def advance_delivery(
+        self,
+        channel_type: str,
+        correlation_id: str,
+        new_state: str,
+        *,
+        expected_from: Optional[str] = None,
+        attempts: Optional[int] = None,
+        accepted_chunks: Optional[int] = None,
+        total_chunks: Optional[int] = None,
+        message_ids: Optional[Iterable[int]] = None,
+        error_class: Optional[str] = None,
+        http_status: Optional[int] = None,
+        retry_after: Optional[float] = None,
+        reason: Optional[str] = None,
+        recovery_action: Optional[str] = None,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Apply one validated state transition; never regress a terminal state.
+
+        Returns ``True`` when the transition was applied.  An unknown row, an
+        illegal transition (including any move out of a terminal state or a
+        repeat of the current state) and a failed ``expected_from`` guard all
+        return ``False`` and change nothing.  The update is a compare-and-swap
+        on the previously read state, so two writers cannot both win.
+        ``error_class``/``reason``/``recovery_action`` are reduced to short
+        secret-free labels; message bodies and URLs cannot be stored.
+        """
+        new_state = str(new_state or "").strip()
+        if new_state not in DELIVERY_STATES:
+            raise ValueError(f"unknown delivery state: {new_state!r}")
+        channel_type = str(channel_type or "").strip()
+        correlation_id = str(correlation_id or "").strip()
+        row = self._db.execute(
+            "SELECT state FROM channel_delivery_ledger "
+            "WHERE channel_type = ? AND correlation_id = ?",
+            (channel_type, correlation_id),
+        ).fetchone()
+        if row is None:
+            return False
+        current = str(row["state"])
+        if expected_from is not None and current != expected_from:
+            return False
+        if new_state not in _DELIVERY_TRANSITIONS.get(current, frozenset()):
+            return False
+        stamp = time.time() if now is None else float(now)
+        assignments = ["state = ?", "updated_at = ?"]
+        params: List[Any] = [new_state, stamp]
+        if attempts is not None:
+            assignments.append("attempts = ?")
+            params.append(max(0, int(attempts)))
+        if accepted_chunks is not None:
+            assignments.append("accepted_chunks = ?")
+            params.append(max(0, int(accepted_chunks)))
+        if total_chunks is not None:
+            assignments.append("total_chunks = ?")
+            params.append(max(0, int(total_chunks)))
+        if message_ids is not None:
+            ids = [
+                int(value)
+                for value in message_ids
+                if isinstance(value, int) and not isinstance(value, bool)
+            ]
+            assignments.append("message_ids = ?")
+            params.append(json.dumps(ids))
+        if error_class is not None:
+            assignments.append("error_class = ?")
+            params.append(_ledger_label(error_class))
+        if http_status is not None:
+            assignments.append("http_status = ?")
+            params.append(int(http_status))
+        if retry_after is not None:
+            assignments.append("retry_after = ?")
+            params.append(float(retry_after))
+        if reason is not None:
+            assignments.append("reason = ?")
+            params.append(_ledger_label(reason))
+        if recovery_action is not None:
+            assignments.append("recovery_action = ?")
+            params.append(_ledger_label(recovery_action))
+        cursor = self._db.execute(
+            "UPDATE channel_delivery_ledger SET "
+            + ", ".join(assignments)
+            + " WHERE channel_type = ? AND correlation_id = ? AND state = ?",
+            (*params, channel_type, correlation_id, current),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def mark_delivery_recovery(
+        self,
+        channel_type: str,
+        correlation_id: str,
+        action: str,
+        *,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Record what crash recovery did for a row (no state change)."""
+        stamp = time.time() if now is None else float(now)
+        cursor = self._db.execute(
+            "UPDATE channel_delivery_ledger SET recovery_action = ?, "
+            "updated_at = ? WHERE channel_type = ? AND correlation_id = ?",
+            (
+                _ledger_label(action),
+                stamp,
+                str(channel_type or "").strip(),
+                str(correlation_id or "").strip(),
+            ),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def get_delivery(
+        self,
+        correlation_id: str,
+        channel_type: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """Sanitised delivery record for diagnostics, or ``None``.
+
+        Contains the state, attempt/chunk accounting, the Telegram message ids
+        the API returned for accepted chunks, the error class name and
+        timestamps.  It never contains full chat/requester/owner ids, session
+        keys, tokens, URLs or message bodies.
+        """
+        correlation_id = str(correlation_id or "").strip()
+        if not correlation_id:
+            return None
+        sql = "SELECT * FROM channel_delivery_ledger WHERE correlation_id = ?"
+        params: List[Any] = [correlation_id]
+        channel_type = str(channel_type or "").strip()
+        if channel_type:
+            sql += " AND channel_type = ?"
+            params.append(channel_type)
+        sql += " ORDER BY updated_at DESC LIMIT 1"
+        row = self._db.execute(sql, tuple(params)).fetchone()
+        return self._ledger_public(row) if row is not None else None
+
+    @_db_locked
+    def list_deliveries(
+        self,
+        limit: int = 50,
+        states: Optional[Iterable[str]] = None,
+        channel_type: str = "",
+    ) -> List[Dict[str, Any]]:
+        """Most recent sanitised delivery records, optionally filtered."""
+        limit = max(1, min(int(limit), 500))
+        sql = "SELECT * FROM channel_delivery_ledger"
+        conditions: List[str] = []
+        params: List[Any] = []
+        if states is not None:
+            wanted = [
+                state
+                for state in (str(value).strip() for value in states)
+                if state in DELIVERY_STATES
+            ]
+            if not wanted:
+                return []
+            conditions.append("state IN (" + ",".join("?" for _ in wanted) + ")")
+            params.extend(wanted)
+        channel_type = str(channel_type or "").strip()
+        if channel_type:
+            conditions.append("channel_type = ?")
+            params.append(channel_type)
+        if conditions:
+            sql += " WHERE " + " AND ".join(conditions)
+        sql += " ORDER BY updated_at DESC, created_at DESC LIMIT ?"
+        params.append(limit)
+        return [
+            self._ledger_public(row)
+            for row in self._db.execute(sql, tuple(params)).fetchall()
+        ]
+
+    @_db_locked
+    def delivery_counts(self, channel_type: str = "") -> Dict[str, int]:
+        """Row count per delivery state (every state present, zeros included)."""
+        sql = "SELECT state, COUNT(*) AS n FROM channel_delivery_ledger"
+        params: List[Any] = []
+        channel_type = str(channel_type or "").strip()
+        if channel_type:
+            sql += " WHERE channel_type = ?"
+            params.append(channel_type)
+        sql += " GROUP BY state"
+        counts = {state: 0 for state in DELIVERY_STATES}
+        for row in self._db.execute(sql, tuple(params)).fetchall():
+            counts[str(row["state"])] = int(row["n"])
+        return counts
+
+    @_db_locked
+    def get_delivery_routing(
+        self,
+        channel_type: str,
+        *,
+        correlation_id: str = "",
+        update_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        """INTERNAL: full ledger row incl. chat/requester/owner ids.
+
+        Used by the bridge for recovery routing and ownership revalidation.
+        Callers must never log or return this dict.
+        """
+        channel_type = str(channel_type or "").strip()
+        correlation_id = str(correlation_id or "").strip()
+        update_id = str(update_id or "").strip()
+        if not channel_type or not (correlation_id or update_id):
+            return None
+        if correlation_id:
+            row = self._db.execute(
+                "SELECT * FROM channel_delivery_ledger "
+                "WHERE channel_type = ? AND correlation_id = ?",
+                (channel_type, correlation_id),
+            ).fetchone()
+        else:
+            row = self._db.execute(
+                "SELECT * FROM channel_delivery_ledger "
+                "WHERE channel_type = ? AND (update_id = ? OR correlation_id = ?) "
+                "ORDER BY created_at DESC LIMIT 1",
+                (channel_type, update_id, update_id),
+            ).fetchone()
+        return self._ledger_internal(row) if row is not None else None
+
+    @_db_locked
+    def claim_orphaned_deliveries(
+        self,
+        channel_type: str = "telegram",
+        *,
+        stale_after_seconds: float = 60.0,
+        include_current_boot: bool = False,
+        limit: int = 100,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Atomically reclassify rows abandoned by a crashed/restarted process.
+
+        A row is *orphaned* when it is still non-terminal, was last touched at
+        least ``stale_after_seconds`` ago and (unless ``include_current_boot``)
+        was written by a different process lifetime -- rows this process is
+        still handling are never touched.  In one transaction:
+
+        * ``received``/``processing``  -> ``interrupted`` (no reply existed);
+          ``recovery_action`` becomes ``notice_pending``.
+        * ``send_attempted``           -> ``delivery_unknown`` (the request may
+          or may not have reached Telegram; never resent automatically).
+        * ``reply_generated``          -> left unchanged and returned for the
+          caller to resolve with :meth:`advance_delivery` (``expected_from``).
+
+        Re-running is idempotent: reclassified rows are terminal and no longer
+        match.  Rows ``interrupted`` earlier whose notice was never queued
+        (``notice_pending``) are returned again so a crash between the claim
+        and the enqueue cannot lose the notice.  Returns internal rows (with
+        routing ids) in ``interrupted`` / ``unknown`` / ``reply_generated`` /
+        ``notice_pending`` plus the count of ``deferred`` (too fresh) rows.
+        """
+        try:
+            return self._claim_orphaned(
+                channel_type, stale_after_seconds, include_current_boot, limit, now
+            )
+        except Exception:
+            self._db.rollback()
+            raise
+
+    def _claim_orphaned(
+        self,
+        channel_type: str,
+        stale_after_seconds: float,
+        include_current_boot: bool,
+        limit: int,
+        now: Optional[float],
+    ) -> Dict[str, Any]:
+        result: Dict[str, Any] = {
+            "interrupted": [],
+            "unknown": [],
+            "reply_generated": [],
+            "notice_pending": [],
+            "deferred": 0,
+        }
+        channel_type = str(channel_type or "").strip()
+        if not channel_type:
+            return result
+        stamp = time.time() if now is None else float(now)
+        cutoff = stamp - max(0.0, float(stale_after_seconds))
+        limit = max(1, min(int(limit), 500))
+        sql = (
+            "SELECT * FROM channel_delivery_ledger WHERE channel_type = ? AND "
+            "state IN (" + ",".join("?" for _ in DELIVERY_NON_TERMINAL_STATES) + ")"
+        )
+        params: List[Any] = [channel_type, *DELIVERY_NON_TERMINAL_STATES]
+        if not include_current_boot:
+            sql += " AND boot_id != ?"
+            params.append(self._boot_id)
+        sql += " ORDER BY created_at ASC, correlation_id ASC LIMIT ?"
+        params.append(limit)
+        claimed: set[str] = set()
+        for row in self._db.execute(sql, tuple(params)).fetchall():
+            if float(row["updated_at"]) > cutoff:
+                result["deferred"] += 1
+                continue
+            state = str(row["state"])
+            cid = str(row["correlation_id"])
+            if state == "reply_generated":
+                result["reply_generated"].append(self._ledger_internal(row))
+                continue
+            if state == "send_attempted":
+                target, bucket = "delivery_unknown", "unknown"
+                reason, action = "crash_during_send", "no_auto_resend"
+            else:
+                target, bucket = "interrupted", "interrupted"
+                reason, action = "crash_before_reply", "notice_pending"
+            cursor = self._db.execute(
+                "UPDATE channel_delivery_ledger SET state = ?, updated_at = ?, "
+                "reason = ?, recovery_action = ? "
+                "WHERE channel_type = ? AND correlation_id = ? AND state = ?",
+                (target, stamp, reason, action, channel_type, cid, state),
+            )
+            if cursor.rowcount != 1:
+                continue
+            claimed.add(cid)
+            fresh = self._db.execute(
+                "SELECT * FROM channel_delivery_ledger "
+                "WHERE channel_type = ? AND correlation_id = ?",
+                (channel_type, cid),
+            ).fetchone()
+            result[bucket].append(self._ledger_internal(fresh))
+        for row in self._db.execute(
+            "SELECT * FROM channel_delivery_ledger "
+            "WHERE channel_type = ? AND recovery_action = 'notice_pending' "
+            "AND state IN ('interrupted', 'delivery_failed') "
+            "ORDER BY created_at ASC, correlation_id ASC LIMIT ?",
+            (channel_type, limit),
+        ).fetchall():
+            if str(row["correlation_id"]) not in claimed:
+                result["notice_pending"].append(self._ledger_internal(row))
+        self._db.commit()
+        return result
+
+    @_db_locked
+    def prune_deliveries(
+        self,
+        older_than_days: int = _LEDGER_RETENTION_DAYS,
+        *,
+        now: Optional[float] = None,
+    ) -> int:
+        """Delete TERMINAL ledger rows older than ``older_than_days``."""
+        stamp = time.time() if now is None else float(now)
+        cutoff = stamp - max(1, int(older_than_days)) * 86400.0
+        placeholders = ",".join("?" for _ in DELIVERY_TERMINAL_STATES)
+        cursor = self._db.execute(
+            "DELETE FROM channel_delivery_ledger "
+            f"WHERE state IN ({placeholders}) AND updated_at < ?",
+            (*sorted(DELIVERY_TERMINAL_STATES), cutoff),
+        )
+        self._db.commit()
+        return cursor.rowcount
+
+    @_db_locked
+    def get_assistant_reply(
+        self,
+        sender_id: str,
+        channel_type: str,
+        correlation_id: str,
+        *,
+        requester_id: str = "",
+        owner_id: str = "",
+    ) -> Optional[str]:
+        """Stored assistant text for ``correlation_id`` (read-only, owner-scoped).
+
+        Used by crash recovery to re-send a reply that was generated but never
+        handed to the channel; the ledger itself deliberately keeps no bodies.
+        Returns ``None`` when there is no such session/message or the owner
+        does not match.  Never creates or migrates a session row.
+        """
+        sender_id = str(sender_id or "").strip()
+        channel_type = str(channel_type or "").strip()
+        correlation_id = str(correlation_id or "").strip()
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip() or requester_id
+        if not sender_id or not channel_type or not correlation_id:
+            return None
+        if requester_id and not self._requester_may_own_session(requester_id):
+            return None
+        if owner_id and not self._requester_may_own_session(owner_id):
+            return None
+        try:
+            internal_sender_id = (
+                _owned_sender_key(sender_id, channel_type, requester_id, owner_id)
+                if requester_id or owner_id
+                else sender_id
+            )
+        except PermissionError:
+            return None
+        row = self._db.execute(
+            "SELECT conversation_history, owner_id FROM channel_sessions "
+            "WHERE sender_id = ? AND channel_type = ?",
+            (internal_sender_id, channel_type),
+        ).fetchone()
+        if row is None:
+            return None
+        existing_owner = str(row["owner_id"] or "").strip()
+        if existing_owner and owner_id and existing_owner != owner_id:
+            return None
+        try:
+            history = json.loads(row["conversation_history"] or "[]")
+        except (TypeError, ValueError):
+            return None
+        for entry in reversed(history):
+            if (
+                isinstance(entry, dict)
+                and entry.get("role") == "assistant"
+                and str(entry.get("correlation_id") or "") == correlation_id
+            ):
+                text = str(entry.get("content") or "").strip()
+                return text or None
+        return None
 
     @_db_locked
     def close(self) -> None:

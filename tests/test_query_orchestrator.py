@@ -67,6 +67,10 @@ class TestHomeAssistantReadRouting:
             "מה מצב התאורה?",
             "המזגן עדיין עובד?",
             "/status",
+            "/lights",
+            "/climate",
+            "/security",
+            "/home",
             "תן סיכום קצר בעברית של מצב הבית החכם",
             "status of the smart home",
             "What devices are currently on?",
@@ -236,47 +240,121 @@ class TestHomeAssistantReadRouting:
         assert "לא נמצאו" not in result["content"]
         assert result["engine"] == "home_assistant"
 
-    def test_general_english_devices_bypass_llm(self):
-        engine = _FakeEngine({"content": "stale model answer"})
+        def test_temperature_query_reads_live_current_and_target_attributes(self):
+            engine = _FakeEngine({"content": "stale model temperature"})
+            calls: Dict[str, Any] = {}
 
-        class _FakeSearchProxy:
-            spec = SimpleNamespace(name="ha_search")
+            class _SearchProxy:
+                spec = SimpleNamespace(name="ha_search")
 
-            def execute(self, **params):
-                domain = str(params.get("domain_filter") or "")
-                if domain == "switch":
-                    entities = [
-                        {
-                            "entity_id": "switch.garage_microphone",
-                            "friendly_name": "Garage Microphone",
-                            "domain": "switch",
-                            "state": "on",
-                        }
-                    ]
-                else:
-                    entities = []
-                return ToolResult(
-                    tool_name="ha_search",
-                    success=True,
-                    content=json.dumps(
-                        {"success": True, "entities": entities},
-                        ensure_ascii=False,
-                    ),
-                )
+                def execute(self, **params):
+                    return ToolResult(
+                        tool_name="ha_search",
+                        success=True,
+                        content=json.dumps(
+                            {
+                                "success": True,
+                                "entities": [
+                                    {
+                                        "entity_id": "climate.midea_3",
+                                        "friendly_name": "סלון",
+                                        "domain": "climate",
+                                        "state": "heat",
+                                        "area": "סלון",
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
 
-        system = _FakeSystem(
-            engine=engine,
-            agent_name="none",
-            tools=[_FakeSearchProxy()],
-        )
-        result = QueryOrchestrator(system).ask(
-            "What devices are currently on?",
-            context=False,
-        )
+            class _ReadProxy:
+                spec = SimpleNamespace(name="ha_call_read_tool")
 
-        assert engine.calls == []
-        assert "Garage Microphone" in result["content"]
-        assert result["engine"] == "home_assistant"
+                def execute(self, **params):
+                    calls.update(params)
+                    return ToolResult(
+                        tool_name="ha_call_read_tool",
+                        success=True,
+                        content=json.dumps(
+                            {
+                                "data": {
+                                    "entity_id": "climate.midea_3",
+                                    "state": "heat",
+                                    "attributes": {
+                                        "friendly_name": "סלון",
+                                        "temperature_unit": "°C",
+                                        "current_temperature": 28,
+                                        "temperature": 27,
+                                    },
+                                }
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+
+            system = _FakeSystem(
+                engine=engine,
+                agent_name="none",
+                tools=[_SearchProxy(), _ReadProxy()],
+            )
+            result = QueryOrchestrator(system).ask(
+                "מה הטמפרטורה בסלון?",
+                context=False,
+            )
+
+            assert engine.calls == []
+            assert "סלון" in result["content"]
+            assert "28°C" in result["content"]
+            assert "27°C" in result["content"]
+            assert "heat" in result["content"]
+            assert calls == {
+                "name": "ha_get_state",
+                "arguments": {"entity_id": "climate.midea_3"},
+            }
+            assert result["engine"] == "home_assistant"
+
+        def test_general_english_devices_bypass_llm(self):
+            engine = _FakeEngine({"content": "stale model answer"})
+
+            class _FakeSearchProxy:
+                spec = SimpleNamespace(name="ha_search")
+
+                def execute(self, **params):
+                    domain = str(params.get("domain_filter") or "")
+                    if domain == "switch":
+                        entities = [
+                            {
+                                "entity_id": "switch.garage_microphone",
+                                "friendly_name": "Garage Microphone",
+                                "domain": "switch",
+                                "state": "on",
+                            }
+                        ]
+                    else:
+                        entities = []
+                    return ToolResult(
+                        tool_name="ha_search",
+                        success=True,
+                        content=json.dumps(
+                            {"success": True, "entities": entities},
+                            ensure_ascii=False,
+                        ),
+                    )
+
+            system = _FakeSystem(
+                engine=engine,
+                agent_name="none",
+                tools=[_FakeSearchProxy()],
+            )
+            result = QueryOrchestrator(system).ask(
+                "What devices are currently on?",
+                context=False,
+            )
+
+            assert engine.calls == []
+            assert "Garage Microphone" in result["content"]
+            assert result["engine"] == "home_assistant"
 
     def test_follow_up_room_context_uses_ha_live_search(self):
         engine = _FakeEngine({"content": "stale model answer"})
@@ -612,6 +690,34 @@ def test_config_switches_without_area_are_dropped_but_appliances_kept():
     assert homeassistant_entity_in_room(entities[0], "סלון") is False
 
 
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        (
+            "בדוק ודווח בעברית קצרה מהם מצבי הנורות והמפסקים הדומיננטיים בבית.",
+            ("light", "switch"),
+        ),
+        (
+            "בדוק ודווח בעברית קצרה את מצבי המזגנים והטמפרטורות הזמינות בבית.",
+            ("climate",),
+        ),
+        (
+            "בדוק ודווח בעברית קצרה את מצב אזעקת הבית, מנעולים, דלתות וחיישני תנועה.",
+            ("alarm_control_panel", "lock", "binary_sensor", "sensor", "camera"),
+        ),
+    ],
+)
+def test_smart_home_command_prompts_select_live_domains(prompt, expected):
+    from openjarvis.smart_home.policy import (
+        infer_homeassistant_read_domains,
+        looks_like_homeassistant_read,
+    )
+
+    assert looks_like_homeassistant_read(prompt) is True
+    domains = infer_homeassistant_read_domains(prompt)
+    assert all(domain in domains for domain in expected)
+
+
 def test_status_synthetic_prompt_reads_live_home_assistant_domains():
     from openjarvis.smart_home.policy import (
         infer_homeassistant_read_domains,
@@ -695,6 +801,51 @@ def test_status_synthetic_prompt_bypasses_model_and_filters_config_switches():
     assert "טלוויזיה" in result["content"]
     assert "פס לד" in result["content"]
     assert "Garage Camera setting" not in result["content"]
+
+
+def test_temperature_query_is_detected_and_climate_domains_only():
+    from openjarvis.smart_home.policy import (
+        infer_homeassistant_read_domains,
+        is_temperature_query,
+    )
+
+    assert is_temperature_query("מה הטמפרטורה בסלון?")
+    assert is_temperature_query("What is the temperature in the living room?")
+    assert is_temperature_query("כמה מעלות בממד?")
+    assert not is_temperature_query("מה דולק?")
+    assert infer_homeassistant_read_domains("מה הטמפרטורה בבבית") == ("climate",)
+
+
+def test_climate_temperature_summary_uses_live_attributes():
+    from openjarvis.smart_home.policy import format_climate_temperature_summary
+
+    payload = {
+        "data": {
+            "entity_id": "climate.midea_3",
+            "state": "heat",
+            "attributes": {
+                "friendly_name": "סלון",
+                "temperature_unit": "°C",
+                "current_temperature": 28,
+                "temperature": 27,
+            },
+        }
+    }
+    text = format_climate_temperature_summary(
+        [{
+            "entity_id": "climate.midea_3",
+            "friendly_name": "סלון",
+            "domain": "climate",
+            "state": "heat",
+        }],
+        {"climate.midea_3": payload},
+        hebrew=True,
+    )
+
+    assert "סלון" in text
+    assert "28°C" in text
+    assert "27°C" in text
+    assert "heat" in text
 
 
 def test_tv_that_is_off_is_still_listed_with_its_state():

@@ -13,6 +13,8 @@ from openjarvis.tools.approval_store import (
     STATUS_DENIED,
     STATUS_EXECUTED,
     STATUS_EXECUTING,
+    STATUS_FAILED,
+    STATUS_NOT_EXECUTED,
     STATUS_PENDING,
     TIER_HIGH,
     TIER_LOW,
@@ -83,7 +85,12 @@ def test_sms_draft_uses_documented_body_and_marks_success(tmp_path) -> None:
     assert persisted is not None
     assert persisted.status == STATUS_EXECUTED
     assert persisted.payload["body"] == "Sounds good, see you tomorrow."
-    assert result.metadata == {"attempted": 1, "executed": 1, "failed": 0}
+    assert result.metadata == {
+        "attempted": 1,
+        "executed": 1,
+        "failed": 0,
+        "uncertain": 0,
+    }
     store.close()
 
 
@@ -102,10 +109,16 @@ def test_invalid_sms_draft_does_not_report_or_mark_success(tmp_path) -> None:
     assert entry["success"] is False
     assert entry["message"] == "Missing body in payload"
     assert result.success is False
-    assert result.metadata == {"attempted": 1, "executed": 0, "failed": 1}
+    assert result.metadata == {
+        "attempted": 1,
+        "executed": 0,
+        "failed": 1,
+        "uncertain": 0,
+    }
     persisted = store.get_action(action.id)
     assert persisted is not None
-    assert persisted.status == STATUS_PENDING
+    # Proven not dispatched: terminal (single-use), never silently re-queued.
+    assert persisted.status == STATUS_NOT_EXECUTED
     store.close()
 
 
@@ -132,10 +145,16 @@ def test_non_string_sms_fields_are_not_executed(
     assert result.success is False
     assert entry["success"] is False
     assert entry["message"] == expected_message
-    assert result.metadata == {"attempted": 1, "executed": 0, "failed": 1}
+    assert result.metadata == {
+        "attempted": 1,
+        "executed": 0,
+        "failed": 1,
+        "uncertain": 0,
+    }
     persisted = store.get_action(action.id)
     assert persisted is not None
-    assert persisted.status == STATUS_PENDING
+    # Proven not dispatched: terminal (single-use), never silently re-queued.
+    assert persisted.status == STATUS_NOT_EXECUTED
     store.close()
 
 
@@ -415,7 +434,9 @@ def test_sms_send_failure_is_not_reported_success(tmp_path) -> None:
     entry = json.loads(result.content)[0]
     assert entry["success"] is False
     assert "send failed" in entry["message"].lower()
-    assert store.get_action(action.id).status == STATUS_PENDING
+    assert entry["outcome"] == "failed"
+    # The daemon reported failure: terminal, never auto-retried.
+    assert store.get_action(action.id).status == STATUS_FAILED
     store.close()
 
 

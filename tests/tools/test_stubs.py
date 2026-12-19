@@ -349,7 +349,13 @@ class TestToolExecutor:
 
     @pytest.mark.parametrize(
         ("tool_name", "canonical_capabilities"),
-        list(DEFAULT_TOOL_CAPABILITIES.items()),
+        [
+            item
+            for item in DEFAULT_TOOL_CAPABILITIES.items()
+            # Human-only tools are rejected before policy evaluation; covered by
+            # tests/security/test_approval_self_approval.py.
+            if item[0] not in {"record_decision", "execute_pending_actions"}
+        ],
     )
     def test_every_canonical_tool_capability_is_enforced(
         self, tool_name, canonical_capabilities

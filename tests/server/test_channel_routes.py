@@ -310,3 +310,23 @@ class TestChannelStatus:
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "not_configured"
+
+    def test_status_includes_delivery_diagnostics(
+        self, client_with_bridge, mock_bridge
+    ):
+        snapshot = {
+            "ledger": {"counts": {"delivered": 3}, "unresolved": 0},
+            "channels": {"telegram": {"conflict_count": 0}},
+        }
+        mock_bridge.delivery_diagnostics.return_value = snapshot
+        data = client_with_bridge.get("/v1/channels/status").json()
+        assert data["status"] == "connected"
+        assert data["delivery"] == snapshot
+
+    def test_status_survives_failing_diagnostics(self, client_with_bridge, mock_bridge):
+        mock_bridge.delivery_diagnostics.side_effect = RuntimeError("db locked")
+        resp = client_with_bridge.get("/v1/channels/status")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["status"] == "connected"
+        assert "delivery" not in data

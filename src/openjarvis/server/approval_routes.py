@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -64,7 +65,12 @@ def _executor_for_request(request: Request) -> Optional[Any]:
 
 
 def _requester_id_for_request(request: Request) -> str:
-    """Require an explicit authenticated requester identity."""
+    """Return the requester identity established by the auth middleware.
+
+    Fails closed: the identity is taken ONLY from ``request.state`` (set by
+    :class:`AuthMiddleware`, never from headers or the body). A missing
+    identity, or a shared/synthetic principal, is refused.
+    """
     requester_id = str(
         getattr(
             getattr(request, "state", None),
@@ -74,11 +80,6 @@ def _requester_id_for_request(request: Request) -> str:
         or ""
     ).strip()
     if not requester_id:
-        app = getattr(request, "app", None)
-        app_state = getattr(app, "state", None)
-        api_key = str(getattr(app_state, "api_key", "") or "").strip()
-        if not api_key:
-            return "rest:local"
         raise HTTPException(
             status_code=403,
             detail="Authenticated requester identity is required",
@@ -95,6 +96,25 @@ def _requester_id_for_request(request: Request) -> str:
             detail="Shared or synthetic principals cannot access personal approvals",
         )
     return requester_id
+
+
+def _require_authenticated_approver(request: Request) -> None:
+    """Approving needs a *proven* caller, not just a placeholder identity.
+
+    In keyless local mode the middleware assigns ``rest:local`` to every
+    caller, so an unauthenticated caller could otherwise create a privileged
+    action (through chat) and approve it itself. Approval therefore requires
+    API-key authentication; denying stays available (it is the safe direction).
+    """
+    method = str(getattr(getattr(request, "state", None), "auth_method", "") or "")
+    if method != "api_key":
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Approving actions over REST requires API-key authentication. "
+                "Set OPENJARVIS_API_KEY, or approve in the authorized chat."
+            ),
+        )
 
 
 def _sanitize_payload(value: Any) -> Any:
@@ -189,6 +209,7 @@ async def list_pending_approvals(request: Request) -> Dict[str, Any]:
 @router.post("/v1/approvals/{action_id}/approve")
 async def approve_action(action_id: str, request: Request) -> Dict[str, Any]:
     requester_id = _requester_id_for_request(request)
+    _require_authenticated_approver(request)
     store = _store_for_request(request)
     action = store.get_action(action_id)
     if action is None:
@@ -208,28 +229,41 @@ async def approve_action(action_id: str, request: Request) -> Dict[str, Any]:
             detail="Action is no longer pending or has expired",
         )
     executor_fn = _executor_for_request(request)
-    if executor_fn is not None:
-        from openjarvis.tools.proactive_tools import ExecutePendingActionsTool
+    if executor_fn is None:
+        logger.info("Action %s approved via REST (no executor)", action_id)
+        return {"status": "approved", "id": action_id}
 
-        tool = ExecutePendingActionsTool(
-            store=store,
-            executor_fn=executor_fn,
-        )
-        tool.set_requester(requester_id)
-        result = tool.execute(action_ids=[action_id], human_approval=True)
-        metadata = result.metadata or {}
-        if metadata.get("executed") == 1:
-            return {"status": "executed", "id": action_id}
+    from openjarvis.tools.approval_execution import (
+        OUTCOME_NOT_CLAIMED,
+        execute_approved_action,
+    )
+    from openjarvis.tools.approval_store import OUTCOME_EXECUTED
+
+    # The executor performs a blocking Home Assistant call (plus readback): keep
+    # it off the event loop so one slow approval cannot stall every request.
+    report = await asyncio.to_thread(
+        execute_approved_action,
+        store,
+        action_id,
+        requester_id=requester_id,
+        executor=executor_fn,
+    )
+    if report.outcome == OUTCOME_EXECUTED:
+        return {"status": "executed", "id": action_id}
+    if report.outcome == OUTCOME_NOT_CLAIMED:
         raise HTTPException(
-            status_code=502,
-            detail={
-                "status": "failed",
-                "id": action_id,
-                "message": result.content,
-            },
+            status_code=409,
+            detail="Action is already executing or was already settled",
         )
-    logger.info("Action %s approved via UI", action_id)
-    return {"status": "approved", "id": action_id}
+    # not_executed / failed / uncertain: reported distinctly and never retried.
+    raise HTTPException(
+        status_code=502,
+        detail={
+            "status": report.outcome,
+            "id": action_id,
+            "message": report.message,
+        },
+    )
 
 
 @router.post("/v1/approvals/{action_id}/deny")

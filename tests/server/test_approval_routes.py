@@ -14,6 +14,7 @@ from openjarvis.tools.approval_store import (
     STATUS_EXECUTING,
     STATUS_EXPIRED,
     STATUS_PENDING,
+    STATUS_UNCERTAIN,
     TIER_HIGH,
     TIER_LOW,
     TIER_MEDIUM,
@@ -65,6 +66,8 @@ def client(approval_store):  # noqa: ARG001 — triggers store injection as a si
             "X-OpenJarvis-Requester-ID",
             TEST_REQUESTER_ID,
         )
+        # This fixture models an *authenticated* caller (API key proven).
+        request.state.auth_method = "api_key"
         return await call_next(request)
 
     app.include_router(router)
@@ -306,56 +309,37 @@ class TestApproveAction:
             is False
         )
 
-    def test_failed_execution_can_be_retried(self, approval_store):
+    def test_failed_execution_is_terminal_and_never_requeued(self, approval_store):
         action_id = _queue(approval_store)
-        assert (
-            approval_store.claim_action(
-                action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
-            )
-            is True
+        assert approval_store.claim_action(
+            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
         )
-        assert (
-            approval_store.claim_for_execution(
-                action_id, requester_id=TEST_REQUESTER_ID
-            )
-            is True
+        assert approval_store.claim_for_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
         )
 
-        approval_store.fail_execution(
-            action_id,
-            requester_id=TEST_REQUESTER_ID,
+        # A plain failure is "uncertain": the side effect may have happened.
+        assert approval_store.fail_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
         )
 
-        assert approval_store.get_action(action_id).status == STATUS_PENDING
-        assert (
-            approval_store.claim_action(
-                action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
-            )
-            is True
+        assert approval_store.get_action(action_id).status == STATUS_UNCERTAIN
+        assert not approval_store.claim_action(
+            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
         )
-        assert (
-            approval_store.claim_for_execution(
-                action_id, requester_id=TEST_REQUESTER_ID
-            )
-            is True
+        assert not approval_store.claim_for_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
         )
 
-    def test_expired_execution_fails_and_returns_success(self, approval_store):
+    def test_ttl_expiry_during_execution_is_uncertain_not_expired(
+        self, approval_store
+    ):
         action_id = _queue(approval_store)
-        assert (
-            approval_store.claim_action(
-                action_id,
-                STATUS_APPROVED,
-                requester_id=TEST_REQUESTER_ID,
-            )
-            is True
+        assert approval_store.claim_action(
+            action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
         )
-        assert (
-            approval_store.claim_for_execution(
-                action_id,
-                requester_id=TEST_REQUESTER_ID,
-            )
-            is True
+        assert approval_store.claim_for_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
         )
         now = datetime.now(timezone.utc) - timedelta(hours=1)
         with approval_store._lock:
@@ -365,14 +349,12 @@ class TestApproveAction:
             )
             approval_store._conn.commit()
 
-        assert (
-            approval_store.fail_execution(
-                action_id,
-                requester_id=TEST_REQUESTER_ID,
-            )
-            is True
+        # The lease was already taken, so the side effect may have run:
+        # "expired" would wrongly imply that nothing happened.
+        assert approval_store.fail_execution(
+            action_id, requester_id=TEST_REQUESTER_ID
         )
-        assert approval_store.get_action(action_id).status == STATUS_EXPIRED
+        assert approval_store.get_action(action_id).status == STATUS_UNCERTAIN
 
     def test_completed_execution_is_not_expired_by_ttl(self, approval_store):
         action_id = _queue(approval_store)

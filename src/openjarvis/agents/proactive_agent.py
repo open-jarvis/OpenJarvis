@@ -58,8 +58,9 @@ from openjarvis.tools.approval_store import (
     TIER_MEDIUM,
     TIER_TRIVIAL,
     ApprovalStore,
+    looks_like_homeassistant_payload,
 )
-from openjarvis.tools.proactive_tools import get_store
+from openjarvis.tools.proactive_tools import RESERVED_ACTION_PREFIXES, get_store
 
 logger = logging.getLogger(__name__)
 
@@ -332,7 +333,8 @@ class ProactiveAgent(ToolUsingAgent):
     """Autonomous agent that handles routine tasks based on learned user behavior."""
 
     agent_id = "proactive"
-
+    # Policy-driven (never model-driven) execution of already-approved actions.
+    internal_tool_names = frozenset({"execute_pending_actions"})
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._notification_channel_id: str = kwargs.pop("notification_channel_id", "")
         self._hours_back: int = kwargs.pop("hours_back", 24)
@@ -611,6 +613,9 @@ class ProactiveAgent(ToolUsingAgent):
             if not isinstance(item, dict):
                 continue
             action_type = item.get("action_type", "")
+            if not isinstance(action_type, str):
+                # Model-extracted JSON: one malformed item must not abort the run.
+                continue
             tier = item.get("tier", TIER_MEDIUM)
             mutating_action_types = (
                 "sms_send",
@@ -630,10 +635,22 @@ class ProactiveAgent(ToolUsingAgent):
             permission_key = item.get("permission_key", f"{action_type}:default")
             description = item.get("description", "")
             payload = item.get("payload", {})
+            if not isinstance(payload, dict):
+                payload = {}
+            if looks_like_homeassistant_payload(payload):
+                logger.warning(
+                    "Ignoring model-proposed action containing an HA payload "
+                    "under a non-server action type"
+                )
+                continue
 
             if not action_type or action_type == "no_action":
                 continue
-
+            if action_type.strip().lower().startswith(RESERVED_ACTION_PREFIXES):
+                # Home Assistant approvals are authored only by the server-side
+                # policy; a model-extracted one would carry model-written text.
+                logger.warning("Ignoring model-proposed reserved action type")
+                continue
             # Check remembered permission first
             rule = store.get_permission(
                 permission_key,

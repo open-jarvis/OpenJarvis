@@ -225,6 +225,20 @@ def test_server_api_key_precedence(monkeypatch):
     assert resolve_server_api_key("", config=config) == "config-key"
 
 
+def test_server_api_key_honors_openjarvis_config(tmp_path, monkeypatch):
+    from openjarvis.core.credentials import resolve_server_api_key
+
+    custom = tmp_path / "custom.toml"
+    custom.write_text(
+        '[server.auth]\napi_key = "oj_sk_custom_config"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OPENJARVIS_CONFIG", str(custom))
+    monkeypatch.setenv("OPENJARVIS_API_KEY", "")
+
+    assert resolve_server_api_key("") == "oj_sk_custom_config"
+
+
 def test_explicit_empty_config_does_not_fallback_to_default(monkeypatch):
     from openjarvis.core.credentials import resolve_server_api_key
 
