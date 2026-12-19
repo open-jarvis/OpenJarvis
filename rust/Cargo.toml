@@ -50,3 +50,7 @@ fnmatch-regex = "0.2"
 url = "2.5.9"
 rig-core = "0.31"
 schemars = "1"
+
+[profile.release]
+# Preserve Mach-O layout so macOS can load the Python extension (issue #1291).
+strip = "none"
