@@ -26,7 +26,7 @@ _HOST_MAP: Dict[str, str | None] = {
     "apple_fm": "apple_fm_host",
     "lemonade": "lemonade_host",
     "cloud": None,
-    "litellm": None,
+    "litellm": "litellm_host",
     "gemma_cpp": None,
     # In-process: drives the Apple FM SDK directly, so there is no host.
     "afm": None,
@@ -37,11 +37,21 @@ def _make_engine(key: str, config: JarvisConfig) -> InferenceEngine:
     """Instantiate a registered engine with the appropriate config host."""
     cls = EngineRegistry.get(key)
 
-    # LiteLLM cannot enumerate every model supported by every provider.  Its
-    # list_models() contract therefore advertises the configured default
-    # model, which must be supplied when discovery constructs the engine.
+    # LiteLLM supports both direct cloud SDK routing (default_model fallback)
+    # and self-hosted OpenAI-compatible proxies configured via [engine.litellm].
     if key == "litellm":
-        return cls(default_model=config.intelligence.default_model or None)
+        cfg = getattr(config.engine, "litellm", None)
+        litellm_kwargs: Dict[str, Any] = {
+            "default_model": config.intelligence.default_model or None,
+        }
+        if cfg is not None:
+            if getattr(cfg, "host", ""):
+                litellm_kwargs["host"] = cfg.host
+            if getattr(cfg, "api_base", ""):
+                litellm_kwargs["api_base"] = cfg.api_base
+            if getattr(cfg, "api_key", ""):
+                litellm_kwargs["api_key"] = cfg.api_key
+        return cls(**litellm_kwargs)
 
     # gemma_cpp: pass config fields instead of host
     if key == "gemma_cpp":
