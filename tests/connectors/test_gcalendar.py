@@ -6,7 +6,7 @@ All Calendar API calls are mocked; no network access is required.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List
 from unittest.mock import patch
@@ -133,6 +133,26 @@ def test_sync_yields_events(
     # Verify the API was called correctly
     mock_calendars.assert_called_once()
     mock_events.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "since",
+    [
+        datetime(2024, 3, 14, 20),
+        datetime(2024, 3, 14, 20, tzinfo=timezone.utc),
+        datetime(2024, 3, 15, 1, 30, tzinfo=timezone(timedelta(hours=5, minutes=30))),
+    ],
+)
+@patch("openjarvis.connectors.gcalendar._gcal_api_calendars_list")
+@patch("openjarvis.connectors.gcalendar._gcal_api_events_list")
+def test_sync_sends_utc_cutoff(mock_events, mock_calendars, connector, tmp_path, since):
+    _make_credentials(tmp_path)
+    mock_calendars.return_value = _CALENDARS_RESPONSE
+    mock_events.return_value = {"items": []}
+
+    list(connector.sync(since=since))
+
+    assert mock_events.call_args.kwargs["time_min"] == "2024-03-14T20:00:00Z"
 
 
 def test_parse_event_timestamp_handles_all_day_events() -> None:
