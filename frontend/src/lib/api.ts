@@ -150,10 +150,12 @@ export const apiFetch = async (
   return fetch(url, { ...init, headers });
 };
 
+// Native commands call the local server from Rust, so they need the key too:
+// with OPENJARVIS_API_KEY set, every /v1 route 401s without it (#1396).
 async function tauriInvoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core');
   const apiUrl = getBase();
-  return invoke<T>(command, { apiUrl, ...args });
+  return invoke<T>(command, { apiUrl, apiKey: getApiKey() || null, ...args });
 }
 
 // ---------------------------------------------------------------------------
@@ -405,7 +407,6 @@ export async function transcribeAudio(
         filename,
         hotwords: opts.hotwords ?? null,
         language: opts.language ?? null,
-        apiKey: getApiKey() || null,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
