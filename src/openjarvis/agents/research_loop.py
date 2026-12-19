@@ -139,7 +139,7 @@ You answer questions by calling two tools:
 
 Strategy:
   1. If the user names a person, ALWAYS pass `person=` rather than relying on lexical match. Hybrid search will fuzzy-match name or address fragments.
-  2. When the user mentions ANY time window — "this past week", "recently", "last month", "past few days", "yesterday" — you MUST translate it to a `time_range` parameter. Today is {today}.
+  2. When the user mentions ANY time window — "this past week", "recently", "last month", "past few days", "yesterday" — you MUST translate it to a `time_range` parameter. Today is {today}. `time_range` filters on when an item was written, sent or scheduled — not on the period its content is about: "the Q1 budget" or "next year's plan" names a topic, so put it in `query`, not in `time_range`.
   3. The `time_range` argument is a JSON object: `{{"start": "<ISO 8601>", "end": "<ISO 8601>"}}`. Either bound may be omitted, but pass at least one whenever the user gave you a temporal cue.
   4. When the user names a specific data source — "my Granola notes", "in Slack", "from my email" — you MUST pass `sources=[...]` with the matching connector ID. Only use IDs that appear in the connected-sources list above; do NOT invent or assume sources that are not connected. Common synonyms: "meeting notes"/"meetings"/"transcripts" → granola; "email"/"inbox" → gmail; "DMs"/"channels" → slack. Without this filter the search returns mail/messages ABOUT a tool instead of records FROM that tool.
   4a. Never apologize about sources that aren't in the connected-sources list — if the user asks about "Notion" but Notion isn't connected, just say "Notion isn't connected, but here's what I found in {available_sources}" and answer from what is available.
@@ -426,6 +426,9 @@ class ToolInvocation:
     raw_hits: List[SearchHit] = field(default_factory=list)
     tool_name: str = "search"
     response: str = ""
+    # Filters dropped at runtime because they matched nothing (see
+    # ResearchAgent._execute_search); reported to the planner and the UI.
+    relaxed_filters: List[str] = field(default_factory=list)
 
 
 def _default_clarify_handler(question: str) -> str:
@@ -556,6 +559,22 @@ class ResearchAgent:
             sources=sources,
             limit=limit,
         )
+        relaxed: List[str] = []
+        if not hits and time_range is not None and query.strip():
+            # Timestamps are when a document was written or received, while
+            # planners readily turn the period a document is *about* ("the Q1
+            # 2027 budget") into a time_range, which then excludes the very
+            # document asked for. Retry once without the date filter, and say
+            # so, rather than letting the planner give up on zero results.
+            hits = self._search.search(
+                query,
+                person=person,
+                time_range=None,
+                sources=sources,
+                limit=limit,
+            )
+            if hits:
+                relaxed.append("time_range")
         titles = [h.title or (h.content_snippet[:60] + "…") for h in hits[:5]]
         return ToolInvocation(
             tool_name="search",
@@ -580,6 +599,7 @@ class ResearchAgent:
             num_results=len(hits),
             top_titles=titles,
             raw_hits=hits,
+            relaxed_filters=relaxed,
         )
 
     def _execute_clarify(self, args: Dict[str, Any]) -> ToolInvocation:
@@ -754,15 +774,23 @@ class ResearchAgent:
                             "num_hits": inv.num_results,
                             "top_titles": inv.top_titles,
                             "sources": sources_for_search,
+                            "relaxed_filters": list(inv.relaxed_filters),
                         }
                     )
                     for src in sources_for_search:
                         ref_to_source[int(src["ref"])] = src
                     next_ref += len(sources_for_search)
-                    tool_output = json.dumps(
-                        shape_results_for_model(inv.raw_hits, ref_offset=offset),
-                        ensure_ascii=False,
-                    )
+                    shaped = shape_results_for_model(inv.raw_hits, ref_offset=offset)
+                    if inv.relaxed_filters:
+                        shaped["relaxed_filters"] = list(inv.relaxed_filters)
+                        shaped["note"] = (
+                            "Nothing matched the requested time_range, which "
+                            "filters on when a document was written or "
+                            "received. These results ignore that filter: use "
+                            "each hit's timestamp and content to judge whether "
+                            "it answers the question."
+                        )
+                    tool_output = json.dumps(shaped, ensure_ascii=False)
                 elif name == "clarify":
                     # Enforce the "search first" rule at runtime so we don't
                     # surprise the user with a clarification before showing any
