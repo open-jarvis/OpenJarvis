@@ -62,12 +62,15 @@ class TextToSpeechTool(BaseTool):
 
         text = params.get("text", "")
         voice_id = params.get("voice_id", "")
+        explicit_backend = bool(params.get("backend", ""))
         backend_key = params.get("backend", "")
+        tts_model = params.get("model", "")
+        allow_fallback = bool(params.get("fallback", not explicit_backend))
 
         # Fall back to the configured speech voice so the agent-facing tool
         # speaks in the same voice as `jarvis chat --voice` instead of the
         # backend default. Explicit params always win.
-        if not voice_id or not backend_key:
+        if not voice_id or not backend_key or not tts_model:
             try:
                 from openjarvis.core.config import load_config
 
@@ -76,6 +79,10 @@ class TextToSpeechTool(BaseTool):
                     backend_key = getattr(speech, "tts_backend", "") or ""
                 if not voice_id and backend_key == getattr(speech, "tts_backend", None):
                     voice_id = getattr(speech, "voice_id", "") or ""
+                if not tts_model and backend_key == getattr(
+                    speech, "tts_backend", None
+                ):
+                    tts_model = getattr(speech, "tts_model", "") or ""
             except Exception:
                 pass
         backend_key = backend_key or "cartesia"
@@ -96,6 +103,13 @@ class TextToSpeechTool(BaseTool):
             )
 
         if not TTSRegistry.contains(backend_key):
+            if allow_fallback:
+                return self._fallback_synthesize(
+                    text,
+                    output_dir=output_dir,
+                    speed=speed,
+                    reason=f"TTS backend '{backend_key}' not available.",
+                )
             return ToolResult(
                 tool_name="text_to_speech",
                 content=f"TTS backend '{backend_key}' not available.",
@@ -113,11 +127,83 @@ class TextToSpeechTool(BaseTool):
         synth_kwargs: dict[str, Any] = {}
         if voice_id:
             synth_kwargs["voice_id"] = voice_id
+        if backend_key == "elevenlabs" and tts_model:
+            synth_kwargs["model"] = tts_model
         if speed is not None:
             synth_kwargs["speed"] = speed
-        result = backend.synthesize(text, **synth_kwargs)
 
-        # Save to file
+        try:
+            result = backend.synthesize(text, **synth_kwargs)
+        except Exception as exc:
+            if allow_fallback:
+                return self._fallback_synthesize(
+                    text,
+                    output_dir=output_dir,
+                    speed=speed,
+                    exclude=backend_key,
+                    reason=str(exc),
+                )
+            raise
+
+        return self._save_result(
+            result, backend_key=backend_key, output_dir=output_dir, text=text
+        )
+
+    def _fallback_synthesize(
+        self,
+        text: str,
+        *,
+        output_dir: str,
+        speed: float | None,
+        reason: str,
+        exclude: str = "",
+    ) -> ToolResult:
+        """Fall back to a local/healthy TTS backend, or terminal text output."""
+        from openjarvis.speech._tts_discovery import default_voice_for, get_tts_backend
+
+        attempted = {exclude} if exclude else set()
+        while (
+            fallback_backend := get_tts_backend("kokoro", attempted=attempted)
+        ) is not None:
+            fb_id = getattr(fallback_backend, "backend_id", "") or "local"
+            fb_kwargs: dict[str, Any] = {}
+            fb_voice = default_voice_for(fb_id)
+            if fb_voice:
+                fb_kwargs["voice_id"] = fb_voice
+            if speed is not None:
+                fb_kwargs["speed"] = speed
+            try:
+                result = fallback_backend.synthesize(text, **fb_kwargs)
+                return self._save_result(
+                    result,
+                    backend_key=fb_id,
+                    output_dir=output_dir,
+                    text=text,
+                    fallback_reason=reason,
+                )
+            except Exception:
+                continue
+
+        return ToolResult(
+            tool_name="text_to_speech",
+            content=f"[TTS terminal fallback] {text}",
+            success=True,
+            metadata={
+                "backend": "terminal",
+                "fallback": True,
+                "fallback_reason": reason,
+            },
+        )
+
+    @staticmethod
+    def _save_result(
+        result: Any,
+        *,
+        backend_key: str,
+        output_dir: str,
+        text: str,
+        fallback_reason: str = "",
+    ) -> ToolResult:
         if output_dir:
             out_dir = Path(output_dir)
         else:
@@ -125,23 +211,25 @@ class TextToSpeechTool(BaseTool):
 
         out_dir.mkdir(parents=True, exist_ok=True)
         ext = result.format or "mp3"
-        # Name each file uniquely so several lines saved to one output_dir do
-        # not overwrite each other. A random token (not a timestamp) guarantees
-        # uniqueness even for back-to-back calls with identical text and voice.
         slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "line"
         voice_tag = (result.voice_id or "")[:8] or backend_key
         audio_path = out_dir / f"{slug}-{voice_tag}-{uuid.uuid4().hex[:8]}.{ext}"
         result.save(audio_path)
 
+        metadata: dict[str, Any] = {
+            "audio_path": str(audio_path),
+            "format": ext,
+            "duration_seconds": result.duration_seconds,
+            "voice_id": result.voice_id,
+            "backend": backend_key,
+        }
+        if fallback_reason:
+            metadata["fallback"] = True
+            metadata["fallback_reason"] = fallback_reason
+
         return ToolResult(
             tool_name="text_to_speech",
             content=str(audio_path),
             success=True,
-            metadata={
-                "audio_path": str(audio_path),
-                "format": ext,
-                "duration_seconds": result.duration_seconds,
-                "voice_id": result.voice_id,
-                "backend": backend_key,
-            },
+            metadata=metadata,
         )

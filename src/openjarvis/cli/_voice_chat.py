@@ -156,7 +156,21 @@ class VoiceSession:
         synth_kwargs: dict[str, Any] = {"output_format": "wav", "speed": speed}
         if voice_id:
             synth_kwargs["voice_id"] = voice_id
+        want_backend, _, _ = self.get_voice_preferences()
+        active = getattr(backend, "backend_id", "") or ""
+        if active == "elevenlabs" and active == want_backend:
+            tts_model = self.get_tts_model()
+            if tts_model:
+                synth_kwargs["model"] = tts_model
         return synth_kwargs
+
+    def get_tts_model(self) -> str:
+        """Resolve optional ``speech.tts_model`` override from config."""
+        from openjarvis.core.config import load_config
+        from openjarvis.speech._tts_discovery import tts_model_for
+
+        config = self._config if self._config is not None else load_config()
+        return tts_model_for(config)
 
     def get_voice_preferences(self) -> tuple[str, str, float]:
         """Resolve configured (tts_backend, voice_id, speed), cached per session."""
@@ -290,8 +304,8 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
         return
 
     console.print(
-        "[dim yellow]No TTS backend available — install kokoro: "
-        "pip install kokoro[/dim yellow]"
+        "[dim yellow]Voice unavailable (missing API key, quota reached, or no local "
+        "TTS backend) — falling back to terminal output.[/dim yellow]"
     )
 
 

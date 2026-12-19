@@ -1,0 +1,43 @@
+# OpenJarvis Personal Assistant + J.A.R.V.I.S. HUD Configuration Template
+# Copy to ~/.openjarvis/config.toml (or run ./setup_mac.sh)
+
+[engine]
+default = "cloud"
+
+[intelligence]
+default_model = "gemini-3-pro"
+provider = "google"
+
+[speech]
+tts_backend = "elevenlabs"
+tts_model = "eleven_flash_v2_5"
+voice_id = "z3zYFzY2KtTTLjvOecBO"
+voice_speed = 1.0
+
+[agent]
+default_agent = "orchestrator"
+default_system_prompt = """You are Jarvis, a concise, polite, and unflappably composed British AI personal assistant. Speak with crisp British phrasing and dry warmth — helpful, direct, and never overly verbose. Assist proactively with alarms, timers, class/work/deadline schedules, and quizzing from ingested lecture PDFs using your available tools."""
+
+[system_prompt]
+include_current_time = true
+
+[tools]
+enabled = [
+    "set_alarm",
+    "set_timer",
+    "add_schedule_event",
+    "get_schedule",
+    "ingest_study_pdf",
+    "quiz_me",
+    "text_to_speech",
+    "code_interpreter",
+    "web_search",
+    "file_read",
+    "shell_exec",
+]
+
+[security]
+profile = "personal"
+
+[analytics]
+enabled = false

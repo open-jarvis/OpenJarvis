@@ -1634,6 +1634,7 @@ class SpeechConfig:
     # Kokoro IDs: bm_george / bm_lewis (British male), bf_emma / bf_isabella
     # (British female), af_* / am_* (American).
     tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
+    tts_model: str = ""  # Optional backend model override (e.g. "eleven_flash_v2_5")
     voice_id: str = "bm_george"
     voice_speed: float = 1.0
 
