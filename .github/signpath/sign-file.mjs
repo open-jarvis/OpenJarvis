@@ -41,7 +41,7 @@ export async function signFile(path, {
       stdio: ['inherit', 2, 2],
       env: {
         ...env,
-        'INPUT_CONNECTOR-URL': 'https://pipelineconnector.connectors.signpath.io/GitHub/GitHubCom',
+        'INPUT_CONNECTOR-URL': 'https://pipelineconnector.connectors.signpath.io/GitHubActions/GitHubCom',
         'INPUT_API-TOKEN': env.SIGNPATH_API_TOKEN,
         'INPUT_ORGANIZATION-ID': env.SIGNPATH_ORGANIZATION_ID,
         'INPUT_PROJECT-SLUG': env.SIGNPATH_PROJECT_SLUG,

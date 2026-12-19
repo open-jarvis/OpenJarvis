@@ -37,7 +37,63 @@ permissions:
   contents: write
 
 jobs:
+  check-signpath:
+    if: github.event_name == 'workflow_dispatch' && inputs.signing_test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile the first-party signing probe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path signing-probe | Out-Null
+          & "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" `
+            /nologo /target:exe /out:signing-probe/OpenJarvis-signing-probe.exe .github/signpath/probe.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compile the signing probe' }
+
+      - name: Upload unsigned signing probe
+        id: probe
+        uses: actions/upload-artifact@v7
+        with:
+          name: signpath-connection-probe
+          path: signing-probe/OpenJarvis-signing-probe.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check SignPath connection and origin verification
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: windows-desktop
+          github-artifact-id: ${{ steps.probe.outputs.artifact-id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          wait-for-completion: true
+          output-artifact-directory: signing-probe/signed
+          parameters: |
+            version: "0.0.0"
+
+      - name: Verify the returned signing probe
+        shell: pwsh
+        run: |
+          $certificate = '.github/signpath/test-certificate.cer'
+          if ((Get-FileHash $certificate -Algorithm SHA256).Hash -ne 'D7456CD6B56A23272746C68201A3746F0B73FAC465C0D2663E60C0079D5767BE') {
+            throw 'Unexpected SignPath test certificate'
+          }
+          certutil -f -addstore Root $certificate
+          if ($LASTEXITCODE -ne 0) { throw 'Could not trust the test certificate' }
+          & .github/signpath/verify-signature.ps1 `
+            -Path signing-probe/signed/OpenJarvis-signing-probe.exe `
+            -ExpectedThumbprint 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
+
   test-signpath:
+    needs: [check-signpath]
     if: github.event_name == 'workflow_dispatch' && inputs.signing_test
     permissions:
       actions: read
