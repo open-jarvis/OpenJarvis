@@ -34,6 +34,8 @@ STATUS_APPROVED = "approved"
 STATUS_DENIED = "denied"
 STATUS_EXPIRED = "expired"
 STATUS_EXECUTED = "executed"
+STATUS_STARTED = "started"  # asked of the provider, outcome unknown
+STATUS_FAILED = "failed"
 
 # Tiers govern default ask behavior
 TIER_TRIVIAL = "trivial"  # Execute immediately, no ask
@@ -268,20 +270,53 @@ class ApprovalStore:
         status: str,
         *,
         notification_sent: Optional[bool] = None,
-    ) -> None:
+    ) -> bool:
+        """Set a status; return whether the row changed.
+
+        An action the provider was already asked to perform keeps its status, so
+        a late approval or denial can neither rerun it nor hide its outcome.
+        """
         now = datetime.now(timezone.utc).isoformat()
-        if notification_sent is not None:
-            self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ?, "
-                "notification_sent = ? WHERE id = ?",
-                (status, now, int(notification_sent), action_id),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ? WHERE id = ?",
-                (status, now, action_id),
-            )
+        sent = None if notification_sent is None else int(notification_sent)
+        cur = self._conn.execute(
+            "UPDATE pending_actions SET status = ?, decision_at = ?, "
+            "notification_sent = COALESCE(?, notification_sent) "
+            "WHERE id = ? AND (status NOT IN (?, ?, ?) OR status = ?)",
+            (
+                status,
+                now,
+                sent,
+                action_id,
+                STATUS_STARTED,
+                STATUS_EXECUTED,
+                STATUS_FAILED,
+                status,
+            ),
+        )
         self._conn.commit()
+        return cur.rowcount == 1
+
+    def start_action(self, action_id: str) -> bool:
+        """Claim an approved action for execution. Only one caller succeeds."""
+        return self._transition(action_id, STATUS_APPROVED, STATUS_STARTED)
+
+    def record_outcome(self, action_id: str, *, succeeded: bool) -> bool:
+        """Store the provider-confirmed result of a started action."""
+        status = STATUS_EXECUTED if succeeded else STATUS_FAILED
+        return self._transition(action_id, STATUS_STARTED, status)
+
+    def release_action(self, action_id: str) -> bool:
+        """Return a started action to approved so that it can be retried."""
+        return self._transition(action_id, STATUS_STARTED, STATUS_APPROVED)
+
+    def _transition(self, action_id: str, current: str, new: str) -> bool:
+        cur = self._conn.execute(
+            "UPDATE pending_actions SET status = ?, decision_at = ? "
+            "WHERE id = ? AND status = ?",
+            (new, datetime.now(timezone.utc).isoformat(), action_id, current),
+        )
+        self._conn.commit()
+        return cur.rowcount == 1
 
     def expire_stale(self) -> int:
         """Mark past-TTL pending actions as expired. Returns count."""
@@ -399,6 +434,8 @@ __all__ = [
     "STATUS_DENIED",
     "STATUS_EXPIRED",
     "STATUS_EXECUTED",
+    "STATUS_STARTED",
+    "STATUS_FAILED",
     "TIER_TRIVIAL",
     "TIER_LOW",
     "TIER_MEDIUM",
