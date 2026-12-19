@@ -13,8 +13,11 @@ Tauri then generates updater signatures over the final Authenticode-signed bytes
 The existing SignPath organization is `OpenJarvis [OSS]`, ID
 `f0a8257c-d9c7-47ef-a9d4-bcc1c9f46741`.
 
-1. Sign in to SignPath and accept the organization invitation if still pending.
-2. Confirm the notification address for the existing `CI builds` user.
+1. Sign in to a personal SignPath account using the address that received the
+   invitation, then accept the organization invitation if still pending.
+2. Use the existing `CI builds` technical account for workflow submissions. It
+   does not need an interactive sign-in or manual email confirmation. Dashboard
+   access belongs to the personal account, not this CI account.
 3. Create a project for `https://github.com/open-jarvis/OpenJarvis` and use the
    XML from `artifact-configuration.xml`. Each uploaded ZIP contains one file.
 4. Link the GitHub.com trusted build system to the project and retain the
