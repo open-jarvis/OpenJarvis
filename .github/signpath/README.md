@@ -23,10 +23,11 @@ The existing SignPath organization is `OpenJarvis [OSS]`, ID
 3. Create a project for `https://github.com/open-jarvis/OpenJarvis` and use the
    XML from `artifact-configuration.xml`. Each uploaded ZIP contains one file.
 4. Link the GitHub.com trusted build system to the project and retain the
-   Foundation program's build-origin verification requirements. SignPath's
-   GitHub App is needed for audit-log-based policy verification. Check the
-   project's actual policy before requesting that installation, because the
-   app requests repository and organization administration permissions.
+   Foundation program's build-origin verification requirements. Install the
+   SignPath GitHub App for `open-jarvis/OpenJarvis`. The live connector rejects
+   requests without it: `Failed to retrieve GitHub App token`. The app requests
+   repository and organization administration write access, so an organization
+   owner must approve its installation. Select only the OpenJarvis repository.
 5. Grant the CI user submitter access to the project's signing policy and store
    its API token in the repository secret listed below. Keep the token out of
    source files and logs.
@@ -50,9 +51,12 @@ The production policy retains its required manual approval by Elliot Slusky.
 Approve each request in SignPath while the release build waits for completion.
 
 For onboarding, dispatch **Desktop Build & Release** with `signing_test: true`.
-This builds x64 EXE/MSI and ARM64 EXE installers with the fixed `test-signing`
-policy, verifies their Authenticode signatures and timestamps, and uploads
-test-only workflow artifacts. It does not run the release publishing jobs.
+It first builds and signs the small first-party `probe.cs` executable to check
+credentials, GitHub App access, origin verification, and the artifact rules.
+Only after this succeeds does it build x64 EXE/MSI and ARM64 EXE installers with
+the fixed `test-signing` policy, verify their Authenticode signatures and
+timestamps, and upload test-only workflow artifacts. It does not run the release
+publishing jobs.
 Only the temporary test runners trust the pinned public `test-certificate.cer`;
 production jobs retain their normal Windows certificate trust requirements.
 
@@ -84,8 +88,9 @@ npm test
 
 The hook tests cover successful replacement, signing failure, wrong/untrusted
 certificate rejection, missing signed output, configuration errors, and artifact
-upload failure. The real SignPath submission still requires account access and
-the configured CI token; use the `signing_test` dispatch for end-to-end validation.
+upload failure. The real SignPath submission requires the CI token and an
+approved GitHub App installation; use the `signing_test` dispatch for end-to-end
+validation.
 
 ## Scope
 
