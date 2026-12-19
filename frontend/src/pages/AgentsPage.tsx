@@ -641,6 +641,22 @@ function ToolsPicker({
   );
 }
 
+export function resolveWizardModel(
+  currentModel: string,
+  recommendedModel: string,
+  models: ReadonlyArray<{ id: string }>,
+  selectedModel = '',
+): string {
+  if (currentModel) return currentModel;
+  const hasModels = models.length > 0;
+  const isAvailable = (id: string) =>
+    Boolean(id) && (!hasModels || models.some((m) => m.id === id));
+
+  if (isAvailable(selectedModel)) return selectedModel;
+  if (isAvailable(recommendedModel)) return recommendedModel;
+  return hasModels ? models[0].id : '';
+}
+
 function LaunchWizard({
   templates,
   onClose,
@@ -676,19 +692,42 @@ function LaunchWizard({
   const [launching, setLaunching] = useState(false);
   const [recommendedModel, setRecommendedModel] = useState('');
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
+  const userSelectedModelRef = useRef(false);
   const models = useAppStore((s) => s.models);
+  const selectedModel = useAppStore((s) => s.selectedModel);
 
   useEffect(() => {
+    let cancelled = false;
     fetchRecommendedModel().then((r) => {
+      if (cancelled) return;
       setRecommendedModel(r.model);
-      if (!wizard.model) {
-        setWizard((w) => ({ ...w, model: r.model }));
+      if (!userSelectedModelRef.current) {
+        const { models: currentModels, selectedModel: currentSelected } = useAppStore.getState();
+        setWizard((w) => {
+          const nextModel = resolveWizardModel(w.model, r.model, currentModels, currentSelected);
+          return nextModel === w.model ? w : { ...w, model: nextModel };
+        });
       }
     }).catch(() => {});
     fetchAvailableTools().then((tools) => {
-      setAvailableTools(tools);
+      if (!cancelled) setAvailableTools(tools);
     }).catch(() => {});
+    return () => { cancelled = true; };
   }, []);
+
+  useEffect(() => {
+    if (userSelectedModelRef.current) return;
+    setWizard((w) => {
+      const currentIsAvailable = Boolean(w.model) && (models.length === 0 || models.some((m) => m.id === w.model));
+      const nextModel = resolveWizardModel(
+        currentIsAvailable ? w.model : '',
+        recommendedModel,
+        models,
+        selectedModel,
+      );
+      return nextModel === w.model ? w : { ...w, model: nextModel };
+    });
+  }, [models, selectedModel, recommendedModel]);
 
   function selectTemplate(tpl: AgentTemplate | null) {
     if (tpl) {
@@ -699,7 +738,7 @@ function LaunchWizard({
         templateData: tpl,
         name: '',
         instruction: (tpl as any).instruction || TEMPLATE_INSTRUCTIONS[tpl.id] || '',
-        model: recommendedModel || w.model,
+        model: resolveWizardModel(w.model, recommendedModel, models, selectedModel),
         scheduleType: (tpl as any).schedule_type || 'manual',
         scheduleValue: (tpl as any).schedule_value || '',
         selectedTools: (tpl as any).tools || [],
@@ -718,7 +757,7 @@ function LaunchWizard({
         templateData: null,
         name: '',
         instruction: '',
-        model: recommendedModel || w.model,
+        model: resolveWizardModel(w.model, recommendedModel, models, selectedModel),
         scheduleType: 'manual',
         scheduleValue: '',
         selectedTools: [],
@@ -750,7 +789,8 @@ function LaunchWizard({
       };
       if (wizard.budget) config.budget = parseFloat(wizard.budget);
       if (wizard.instruction.trim()) config.instruction = wizard.instruction.trim();
-      if (wizard.model) config.model = wizard.model;
+      const effectiveModel = resolveWizardModel(wizard.model, recommendedModel, models, selectedModel);
+      if (effectiveModel) config.model = effectiveModel;
       if (wizard.routerPolicy) config.router_policy = wizard.routerPolicy;
 
       await createManagedAgent({
@@ -894,7 +934,10 @@ function LaunchWizard({
               <label className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>Intelligence</label>
               <select
                 value={wizard.model}
-                onChange={(e) => setWizard((w) => ({ ...w, model: e.target.value }))}
+                onChange={(e) => {
+                  userSelectedModelRef.current = true;
+                  setWizard((w) => ({ ...w, model: e.target.value }));
+                }}
                 className="w-full px-3 py-2 rounded-lg text-sm"
                 style={{ background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}
               >
