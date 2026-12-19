@@ -463,28 +463,17 @@ Same as Apple Notes — requires Full Disk Access.
 
 ## Outlook / Microsoft 365
 
-**What it indexes:** Email messages via IMAP.
+**What it indexes:** Inbox email via IMAP. Calendar sync is unavailable.
 
-### Setup
+The Outlook connector uses password-based IMAP at `outlook.office365.com`.
+It does not implement Microsoft OAuth.
+[Outlook.com](https://support.microsoft.com/en-us/outlook/settings-for-imap4-access-to-microsoft-personal-email-accounts)
+and [Exchange Online](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-basic-authentication-exchange-online)
+require OAuth for IMAP, so these accounts cannot connect through this form.
+An app password cannot replace OAuth.
 
-1. **Enable 2-Factor Authentication** on your Microsoft account:
-   [Open Microsoft Security →](https://account.microsoft.com/security)
-
-2. **Generate an App Password:**
-   - Go to Security → Advanced security options → App passwords
-   - Create a new app password
-
-3. **Connect in OpenJarvis:**
-   - Desktop/Browser: Agents → Channels tab → Outlook → enter email + app password
-   - CLI: `uv run jarvis connect outlook`
-
-### Troubleshooting
-
-| Issue | Solution |
-|-------|----------|
-| Login failed | Use the app password, not your regular Microsoft password |
-| "Authentication failed" | Some Microsoft 365 organizations disable IMAP. Check with your IT admin. |
-| Only getting Inbox | Currently only the Inbox folder is synced |
+The fields under **Data Sources → Outlook** are for a mailbox email address
+and app password. Do not enter an Azure application ID or client secret.
 
 ---
 
