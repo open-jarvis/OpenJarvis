@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -58,6 +59,12 @@ class WhatsAppBaileysChannel(BaseChannel):
     assistant_has_own_number:
         If ``True`` the assistant has a dedicated WhatsApp number and will
         not filter out its own messages.
+    allowed_senders:
+        Comma-separated phone numbers (digits, an optional leading ``+`` is
+        ignored) that may talk to the assistant.  When set, only direct chats
+        from listed numbers are dispatched; groups, newsletters, broadcasts and
+        senders that cannot be resolved to a listed number are dropped (fail
+        closed).  Empty (default) keeps the channel open to anyone.
     bus:
         Optional event bus for publishing channel events.
     """
@@ -70,11 +77,13 @@ class WhatsAppBaileysChannel(BaseChannel):
         auth_dir: str = "",
         assistant_name: str = "Jarvis",
         assistant_has_own_number: bool = False,
+        allowed_senders: str = "",
         bus: Optional[EventBus] = None,
     ) -> None:
         self._auth_dir = auth_dir
         self._assistant_name = assistant_name
         self._assistant_has_own_number = assistant_has_own_number
+        self._allowed_senders = allowed_senders
         self._bus = bus
         self._handlers: List[ChannelHandler] = []
         self._status = ChannelStatus.DISCONNECTED
@@ -157,6 +166,12 @@ class WhatsAppBaileysChannel(BaseChannel):
             return
 
         auth = self._auth_dir or str(self._runtime_dir / "auth")
+
+        if not self._allowed_numbers():
+            logger.warning(
+                "WhatsApp Baileys: no allowed_senders configured, anyone who "
+                "knows this number can message the assistant"
+            )
 
         try:
             self._stop_event.clear()
@@ -244,6 +259,64 @@ class WhatsAppBaileysChannel(BaseChannel):
         """Register a callback for incoming messages."""
         self._handlers.append(handler)
 
+    # -- sender allow-list ------------------------------------------------------
+
+    def _allowed_numbers(self) -> set:
+        """Digits of every configured allowed sender (empty set = open)."""
+        out = set()
+        for part in self._allowed_senders.split(","):
+            digits = re.sub(r"\D", "", part)
+            if digits:
+                out.add(digits)
+        return out
+
+    @staticmethod
+    def _split_jid(jid: str) -> tuple:
+        """Return ``(user, server)`` of a JID, without any ``:<device>`` suffix."""
+        user, _, server = (jid or "").partition("@")
+        return user.split(":")[0], server
+
+    def _resolve_phone(self, sender: str, sender_alt: str = "") -> Optional[str]:
+        """Phone number (digits) behind a direct-chat sender id, or ``None``.
+
+        ``@s.whatsapp.net`` ids carry the number.  ``@lid`` ids are resolved
+        first through ``sender_alt`` (the phone id WhatsApp attaches to the
+        message, only trusted when it is an ``@s.whatsapp.net`` id) and then
+        through the mapping file Baileys keeps in the auth directory.
+        """
+        user, server = self._split_jid(sender)
+        if server == "s.whatsapp.net":
+            return user if user.isdigit() else None
+        if server != "lid" or not user.isdigit():
+            return None
+        alt_user, alt_server = self._split_jid(sender_alt)
+        if alt_server == "s.whatsapp.net" and alt_user.isdigit():
+            return alt_user
+        auth = Path(self._auth_dir or str(self._runtime_dir / "auth"))
+        try:
+            value = json.loads((auth / f"lid-mapping-{user}_reverse.json").read_text())
+        except (OSError, ValueError):
+            return None
+        phone = str(value).split(":")[0] if isinstance(value, (str, int)) else ""
+        return phone if phone.isdigit() else None
+
+    def _is_sender_allowed(self, jid: str, sender: str, sender_alt: str = "") -> bool:
+        """Allow-list check for one inbound message (fail closed when set)."""
+        allowed = self._allowed_numbers()
+        if not allowed:
+            return True
+        chat_user, chat_server = self._split_jid(jid)
+        send_user, send_server = self._split_jid(sender)
+        direct = (
+            chat_server in ("s.whatsapp.net", "lid")
+            and send_server in ("s.whatsapp.net", "lid")
+            and bool(chat_user)
+            and chat_user == send_user
+        )
+        if not direct:
+            return False
+        return self._resolve_phone(sender, sender_alt) in allowed
+
     # -- internal helpers -------------------------------------------------------
 
     def _write_command(self, cmd: Dict[str, Any]) -> None:
@@ -298,6 +371,18 @@ class WhatsAppBaileysChannel(BaseChannel):
             logger.info("WhatsApp QR code received -- scan to authenticate")
 
         elif event_type == "message":
+            if not self._is_sender_allowed(
+                event.get("jid", ""),
+                event.get("sender", ""),
+                event.get("sender_alt", ""),
+            ):
+                # Log the sender id only, never the content.
+                logger.warning(
+                    "Ignoring WhatsApp message from unlisted sender %s (chat %s)",
+                    event.get("sender", ""),
+                    event.get("jid", ""),
+                )
+                return
             cm = ChannelMessage(
                 channel="whatsapp_baileys",
                 sender=event.get("sender", ""),

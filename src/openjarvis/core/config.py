@@ -1386,6 +1386,7 @@ class WhatsAppBaileysChannelConfig:
     auth_dir: str = ""  # Defaults to ~/.openjarvis/whatsapp_auth
     assistant_name: str = "Jarvis"
     assistant_has_own_number: bool = False
+    allowed_senders: str = ""  # Comma-separated phone numbers; empty = anyone
 
 
 @dataclass
@@ -2503,6 +2504,7 @@ ssrf_protection = true
 # auth_dir = ""               # Defaults to ~/.openjarvis/whatsapp_auth
 # assistant_name = "Jarvis"
 # assistant_has_own_number = false
+# allowed_senders = ""        # e.g. "15551234567,15557654321"; empty = anyone
 """
     if host:
         result = _set_toml_host(result, engine, host)
