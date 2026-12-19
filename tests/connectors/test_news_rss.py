@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import stat
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -169,6 +169,40 @@ def test_sync_filters_by_since(connector):
     assert len(docs) == 2
     assert docs[0].title == "Article Two"
     assert docs[1].title == "Article Three"
+
+
+@pytest.mark.parametrize("since_tz", [None, timezone.utc])
+@pytest.mark.parametrize(
+    "older_date,newer_date",
+    [
+        ("Wed, 01 Apr 2026 11:00:00 GMT", "Wed, 01 Apr 2026 13:00:00 GMT"),
+        ("Wed, 01 Apr 2026 13:00:00 +0200", "Wed, 01 Apr 2026 15:00:00 +0200"),
+        ("2026-04-01T11:00:00", "2026-04-01T13:00:00"),
+    ],
+    ids=["utc", "offset", "naive"],
+)
+def test_sync_filters_by_since_utc(older_date, newer_date, since_tz):
+    """Compare instants, treating naive cutoffs and publication dates as UTC."""
+    from openjarvis.connectors.news_rss import NewsRSSConnector
+
+    connector = NewsRSSConnector()
+    xml = f"""\
+<rss version="2.0"><channel>
+  <item><title>Older</title><pubDate>{older_date}</pubDate></item>
+  <item><title>Newer</title><pubDate>{newer_date}</pubDate></item>
+</channel></rss>
+"""
+    with (
+        patch.object(
+            connector,
+            "_load_config",
+            return_value=[{"name": "Test Feed", "url": "https://example.com/rss.xml"}],
+        ),
+        patch("openjarvis.connectors.news_rss._fetch_feed", return_value=xml),
+    ):
+        docs = list(connector.sync(since=datetime(2026, 4, 1, 12, tzinfo=since_tz)))
+
+    assert [doc.title for doc in docs] == ["Newer"]
 
 
 def test_disconnect(connector):
