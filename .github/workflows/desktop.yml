@@ -74,7 +74,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: signpath/github-action-submit-signing-request
-          ref: f6d04783b4569d051e0c80105fe66e82819d0092 # v3
+          ref: f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
           path: .signpath-action
           persist-credentials: false
 
@@ -687,7 +687,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: signpath/github-action-submit-signing-request
-          ref: f6d04783b4569d051e0c80105fe66e82819d0092 # v3
+          ref: f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
           path: .signpath-action
           persist-credentials: false
 

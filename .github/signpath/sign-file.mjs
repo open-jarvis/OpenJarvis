@@ -36,10 +36,12 @@ export async function signFile(path, {
     );
     if (!id) throw new Error('GitHub did not return an uploaded artifact ID');
     const result = run(process.execPath, [action], {
-      stdio: 'inherit',
+      // Tauri captures signing-command stdout. Send provider diagnostics to
+      // stderr too so a rejected request remains visible in the build error.
+      stdio: ['inherit', 2, 2],
       env: {
         ...env,
-        'INPUT_CONNECTOR-URL': 'https://pipelineconnector.connectors.signpath.io/GitHubActions/GitHubCom',
+        'INPUT_CONNECTOR-URL': 'https://pipelineconnector.connectors.signpath.io/GitHub/GitHubCom',
         'INPUT_API-TOKEN': env.SIGNPATH_API_TOKEN,
         'INPUT_ORGANIZATION-ID': env.SIGNPATH_ORGANIZATION_ID,
         'INPUT_PROJECT-SLUG': env.SIGNPATH_PROJECT_SLUG,
