@@ -51,12 +51,18 @@ def _parse_patch(patch_text: str) -> tuple[Optional[str], List[_Hunk], bool]:
     hunks: List[_Hunk] = []
     current_hunk: Optional[_Hunk] = None
     is_dev_null_source = False
+    # Lines the current hunk header still announces. While they remain, a line
+    # starting with "--- " or "+++ " is hunk content (a removed "-- comment" or
+    # an added "++ x"), not a file header.
+    old_left = 0
+    new_left = 0
 
     for raw_line in lines:
         line = raw_line.rstrip("\n\r")
+        in_hunk_body = current_hunk is not None and (old_left > 0 or new_left > 0)
 
         # Check source path from --- header
-        if line.startswith("--- "):
+        if line.startswith("--- ") and not in_hunk_body:
             source_part = line[4:].strip().split("\t")[0].strip()
             if source_part.startswith(("a/", "b/")):
                 source_part = source_part[2:]
@@ -65,7 +71,7 @@ def _parse_patch(patch_text: str) -> tuple[Optional[str], List[_Hunk], bool]:
             continue
 
         # Detect target path from +++ header
-        if line.startswith("+++ "):
+        if line.startswith("+++ ") and not in_hunk_body:
             path_part = line[4:].strip().split("\t")[0].strip()
             # Strip leading b/ or a/ prefix (git-style)
             if path_part.startswith(("b/", "a/")):
@@ -85,12 +91,18 @@ def _parse_patch(patch_text: str) -> tuple[Optional[str], List[_Hunk], bool]:
                 new_count=int(m.group(4)) if m.group(4) is not None else 1,
             )
             hunks.append(current_hunk)
+            old_left = current_hunk.old_count
+            new_left = current_hunk.new_count
             continue
 
         # Hunk body lines: context, additions, removals
         if current_hunk is not None:
             if line.startswith((" ", "+", "-")):
                 current_hunk.lines.append(line)
+                if line[0] != "+":
+                    old_left -= 1
+                if line[0] != "-":
+                    new_left -= 1
             elif line == "\\ No newline at end of file":
                 # Informational — skip
                 continue
@@ -98,6 +110,8 @@ def _parse_patch(patch_text: str) -> tuple[Optional[str], List[_Hunk], bool]:
             # but some diffs omit the leading space for empty context lines.
             elif line == "":
                 current_hunk.lines.append(" ")
+                old_left -= 1
+                new_left -= 1
 
     if not hunks:
         raise ValueError("No hunks found in patch")

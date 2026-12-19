@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from openjarvis.tools.apply_patch import ApplyPatchTool
+from openjarvis.tools.apply_patch import ApplyPatchTool, _parse_patch
 
 
 class TestApplyPatchTool:
@@ -412,3 +412,91 @@ class TestApplyPatchTool:
         assert result.success is False
         assert "outside allowed directories" in result.content
         assert outside.read_text(encoding="utf-8") == "before\n"
+
+    def test_removed_line_starting_with_dashes_is_not_a_header(self, tmp_path):
+        # Removing the SQL comment "-- old note" gives the hunk line
+        # "--- old note", which looks like a "--- " file header.
+        f = tmp_path / "query.sql"
+        f.write_text("SELECT 1;\n-- old note\nSELECT 2;\n", encoding="utf-8")
+        patch = (
+            "--- a/query.sql\n"
+            "+++ b/query.sql\n"
+            "@@ -1,3 +1,2 @@\n"
+            " SELECT 1;\n"
+            "--- old note\n"
+            " SELECT 2;\n"
+        )
+        result = ApplyPatchTool().execute(patch=patch, path=str(f), backup=False)
+        assert result.success is True
+        assert f.read_text(encoding="utf-8") == "SELECT 1;\nSELECT 2;\n"
+
+    def test_added_line_starting_with_pluses_is_not_a_header(self, tmp_path):
+        # Adding "++ b" gives the hunk line "+++ b", which looks like a
+        # "+++ " file header and used to be dropped while reporting success.
+        f = tmp_path / "notes.txt"
+        f.write_text("a\nb\n", encoding="utf-8")
+        patch = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,3 @@\n a\n+++ b\n b\n"
+        result = ApplyPatchTool().execute(patch=patch, path=str(f), backup=False)
+        assert result.success is True
+        assert f.read_text(encoding="utf-8") == "a\n++ b\nb\n"
+
+    def test_second_hunk_after_dash_line_still_parsed(self, tmp_path):
+        f = tmp_path / "two.sql"
+        f.write_text("-- one\nx\ny\nz\n-- two\n", encoding="utf-8")
+        patch = (
+            "--- a/two.sql\n"
+            "+++ b/two.sql\n"
+            "@@ -1,2 +1,1 @@\n"
+            "--- one\n"
+            " x\n"
+            "@@ -4,2 +3,2 @@\n"
+            " z\n"
+            "--- two\n"
+            "+-- three\n"
+        )
+        result = ApplyPatchTool().execute(patch=patch, path=str(f), backup=False)
+        assert result.success is True
+        assert result.metadata["hunks_applied"] == 2
+        assert f.read_text(encoding="utf-8") == "x\ny\nz\n-- three\n"
+
+
+class TestParsePatchHeaders:
+    """``_parse_patch`` must tell file headers from hunk lines that merely
+    start with ``--- `` or ``+++ ``."""
+
+    def test_two_file_patch_second_header_is_not_hunk_content(self):
+        patch = (
+            "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
+            "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-p\n+q\n"
+        )
+        target, hunks, _ = _parse_patch(patch)
+        assert target == "y"
+        assert [h.lines for h in hunks] == [[" a", "-b", "+c"], ["-p", "+q"]]
+
+    def test_blank_context_line_is_counted(self):
+        patch = (
+            "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n--- a/y\n+++ b/y\n"
+            "@@ -1 +1 @@\n-p\n+q\n"
+        )
+        target, hunks, _ = _parse_patch(patch)
+        assert target == "y"
+        assert [h.lines for h in hunks] == [[" a", " ", "-b", "+c"], ["-p", "+q"]]
+
+    def test_pure_deletion_keeps_dash_line(self):
+        patch = (
+            "--- a/x\n+++ b/x\n@@ -1,2 +0,0 @@\n-a\n--- b\n"
+            "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-p\n+q\n"
+        )
+        target, hunks, _ = _parse_patch(patch)
+        assert target == "y"
+        assert [h.lines for h in hunks] == [["-a", "--- b"], ["-p", "+q"]]
+
+    def test_pure_addition_keeps_plus_line(self):
+        patch = (
+            "--- /dev/null\n+++ b/x\n@@ -0,0 +1,2 @@\n+a\n+++ b\n"
+            "--- a/y\n+++ b/y\n@@ -1 +1 @@\n-p\n+q\n"
+        )
+        target, hunks, is_creation = _parse_patch(patch)
+        assert target == "y"
+        assert is_creation is True
+        assert [h.lines for h in hunks] == [["+a", "+++ b"], ["-p", "+q"]]
