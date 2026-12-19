@@ -51,8 +51,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path signing-probe | Out-Null
+          $source = (Resolve-Path '.github/signpath/probe.cs').Path
+          $output = Join-Path (Get-Location) 'signing-probe\OpenJarvis-signing-probe.exe'
           & "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" `
-            /nologo /target:exe /out:signing-probe/OpenJarvis-signing-probe.exe .github/signpath/probe.cs
+            /nologo /target:exe "/out:$output" $source
           if ($LASTEXITCODE -ne 0) { throw 'Could not compile the signing probe' }
 
       - name: Upload unsigned signing probe
