@@ -28,10 +28,24 @@ _OPENAI_PREFIXES = ("gpt-", "o1-", "o3-", "o4-", "chatgpt-")
 _ANTHROPIC_PREFIXES = ("claude-",)
 _GOOGLE_PREFIXES = ("gemini-",)
 _MINIMAX_PREFIXES = ("MiniMax-",)
-# Atlas Cloud IDs are already "vendor/model", so they must be recognised by
-# their routing prefix before the generic '"/" means OpenRouter' fallback
-# below — otherwise "atlascloud/openai/gpt-4.1-mini" is sent to OpenRouter.
+# Atlas Cloud and Runcrate IDs are already "vendor/model", so they must be
+# recognised by their routing prefixes before the generic '"/" means OpenRouter'
+# fallback below — otherwise they are routed to OpenRouter.
 _ATLASCLOUD_PREFIX = "atlascloud/"
+_RUNCRATE_PREFIX = "runcrate/"
+
+_AGGREGATOR_PROVIDERS: dict[str, tuple[str, str, str]] = {
+    "atlascloud": (
+        _ATLASCLOUD_PREFIX,
+        "ATLASCLOUD_API_KEY",
+        "https://api.atlascloud.ai/v1",
+    ),
+    "runcrate": (
+        _RUNCRATE_PREFIX,
+        "RUNCRATE_API_KEY",
+        "https://api.runcrate.ai/v1",
+    ),
+}
 
 # HuggingFace orgs that host local-only quantised models — never route to cloud.
 _LOCAL_HF_ORGS = (
@@ -67,6 +81,7 @@ def _load_keys() -> dict[str, str]:
         "OPENROUTER_API_KEY",
         "MINIMAX_API_KEY",
         "ATLASCLOUD_API_KEY",
+        "RUNCRATE_API_KEY",
     ):
         val = os.environ.get(name)
         if val:
@@ -90,6 +105,8 @@ def get_provider(model: str) -> str | None:
         return "minimax"
     if model.startswith(_ATLASCLOUD_PREFIX):
         return "atlascloud"
+    if model.startswith(_RUNCRATE_PREFIX):
+        return "runcrate"
     if any(model.startswith(org) for org in _LOCAL_HF_ORGS):
         return None  # local model, never route to cloud
     if "/" in model:  # openrouter format: "meta-llama/llama-3-8b"
@@ -409,20 +426,21 @@ async def stream_cloud(
         ):
             yield token
 
-    elif provider == "atlascloud":
+    elif provider in _AGGREGATOR_PROVIDERS:
+        prefix, api_key_name, base_url = _AGGREGATOR_PROVIDERS[provider]
         keys = _load_keys()
-        api_key = keys.get("ATLASCLOUD_API_KEY", "")
+        api_key = keys.get(api_key_name, "")
         if not api_key:
             raise ValueError(
-                "ATLASCLOUD_API_KEY not set — add it in the Cloud Models tab"
+                f"{api_key_name} not set — add it in the Cloud Models tab"
             )
         async for token in _stream_openai(
-            model.removeprefix(_ATLASCLOUD_PREFIX),
+            model.removeprefix(prefix),
             messages,
             temperature,
             max_tokens,
-            base_url="https://api.atlascloud.ai/v1",
-            api_key_name="ATLASCLOUD_API_KEY",
+            base_url=base_url,
+            api_key_name=api_key_name,
         ):
             yield token
 
