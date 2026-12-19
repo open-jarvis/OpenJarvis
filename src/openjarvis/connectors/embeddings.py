@@ -13,10 +13,15 @@ so ingestion never fails because a sidecar service is down.
 from __future__ import annotations
 
 import logging
-import os
 from typing import TYPE_CHECKING, List, Optional
 
 import requests
+
+from openjarvis.core.ollama_host import (
+    DEFAULT_OLLAMA_HOST,
+    normalize_ollama_host,
+    ollama_host_from_env,
+)
 
 # numpy is imported lazily inside the functions that use it (not at module
 # load). The CLI imports this module eagerly via the deep-research command
@@ -28,7 +33,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_EMBED_MODEL = "nomic-embed-text"
 
 
@@ -55,9 +59,7 @@ class OllamaEmbedder:
         timeout: float = 30.0,
     ) -> None:
         self._model = model
-        if host is None:
-            host = os.environ.get("OLLAMA_HOST") or DEFAULT_OLLAMA_HOST
-        self._host = host.rstrip("/")
+        self._host = normalize_ollama_host(host or "") or ollama_host_from_env()
         self._timeout = timeout
         self._dim: Optional[int] = None
 

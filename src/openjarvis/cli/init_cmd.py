@@ -14,6 +14,7 @@ from rich.panel import Panel
 from openjarvis.cli._analytics_consent import apply_analytics_choice
 from openjarvis.cli._banner import print_banner
 from openjarvis.cli._bootstrap import detect_cloud_keys
+from openjarvis.cli._presets import preset_search_paths, resolve_preset
 from openjarvis.cli.model import find_model_spec, hf_download, ollama_pull
 from openjarvis.cli.scan_cmd import PrivacyScanner
 from openjarvis.core.config import (
@@ -27,6 +28,7 @@ from openjarvis.core.config import (
     recommend_engine,
     recommend_model,
 )
+from openjarvis.core.ollama_host import ollama_host_from_env
 
 # Engines supported by ``jarvis init --engine``.
 _SUPPORTED_ENGINES = [
@@ -88,11 +90,11 @@ def _next_steps_text(engine: str, model: str = "") -> str:
         "vllm": (
             "Next steps:\n"
             "\n"
-            "  1. Install and start vLLM:\n"
+            "  1. In a separate virtual environment, install and start vLLM:\n"
             "     pip install vllm\n"
             "     vllm serve Qwen/Qwen3-4B\n"
             "\n"
-            "  2. Try it out:\n"
+            "  2. In your OpenJarvis environment, try it out:\n"
             '     jarvis ask "Hello"\n'
             "\n"
             "  Run `jarvis doctor` to verify your setup."
@@ -196,11 +198,8 @@ def _quick_privacy_check(console: Console) -> None:
 
 def _do_download(engine: str, model: str, spec, console: Console) -> None:
     """Dispatch model download based on engine type."""
-    import os
-
     if engine == "ollama":
-        host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-        ollama_pull(host, model, console)
+        ollama_pull(ollama_host_from_env(), model, console)
     elif engine == "llamacpp":
         repo = spec.metadata.get("hf_repo", "")
         gguf = spec.metadata.get("gguf_file", "")
@@ -340,21 +339,12 @@ def init(
 
     # Handle --preset: copy a starter config and return early
     if preset:
-        examples_dir = (
-            Path(__file__).resolve().parents[2] / "configs" / "openjarvis" / "examples"
-        )
-        # Also check installed package location
-        if not examples_dir.exists():
-            examples_dir = (
-                Path(__file__).resolve().parents[3]
-                / "configs"
-                / "openjarvis"
-                / "examples"
-            )
-        preset_path = examples_dir / f"{preset}.toml"
-        if not preset_path.exists():
+        preset_path = resolve_preset(preset)
+        if preset_path is None:
             console.print(f"[red]Preset '{preset}' not found.[/red]")
-            console.print(f"  Looked in: {examples_dir}")
+            console.print("  Looked in:")
+            for directory in preset_search_paths():
+                console.print(f"    {directory}")
             raise SystemExit(1)
         DEFAULT_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         DEFAULT_CONFIG_PATH.write_text(

@@ -323,8 +323,8 @@ The `OpenHandsAgent` wraps the real `openhands-sdk` package for AI-driven softwa
 
 **When to use:** For software development tasks (debugging, code editing, test fixing) where the OpenHands SDK provides a full development agent runtime.
 
-!!! warning "Optional dependency"
-    Requires `openhands-sdk` (`uv sync --extra openhands`) and Python 3.12+.
+!!! warning "SDK installation suspended"
+    The `openhands` extra is temporarily unavailable due to security advisories affecting `orjson`. Use the built-in `native_openhands` agent for local CodeAct tasks.
 
 ---
 
@@ -559,6 +559,27 @@ result = agent.run("Generate today's report")
 # Via CLI
 jarvis ask --agent operative "Check system status"
 ```
+
+### Managed-agent budgets
+
+For agents created through `AgentManager`, budget settings belong in the
+individual agent's `config` dictionary:
+
+| Setting | Meaning |
+|---------|---------|
+| `max_tokens` | Generation limit for one response |
+| `max_total_tokens` | Cumulative token budget across ticks; `0` or omitted means unlimited |
+| `max_cost` | Cumulative cost budget; `0` or omitted means unlimited |
+
+For example, `config={"max_tokens": 4096, "max_total_tokens": 100000}` keeps the
+response limit separate from the agent's lifetime budget. Budgets are checked
+after each tick. Once cumulative usage exceeds either budget, the agent enters
+`budget_exceeded` and the scheduler stops running it.
+
+Earlier versions also interpreted `max_tokens` as a lifetime budget, which
+could stop agents created from bundled templates after their first few ticks.
+If you intentionally used that setting as a lifetime cap, move the cap to
+`max_total_tokens`; `max_tokens` now controls generation only.
 
 ---
 

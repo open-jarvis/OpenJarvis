@@ -48,6 +48,23 @@ def _reg(key: str, eid: str) -> None:
     EngineRegistry.register_value(key, cls)
 
 
+def test_ollama_discovery_normalizes_env_and_explicit_hosts(monkeypatch):
+    from openjarvis.engine.ollama import OllamaEngine
+
+    EngineRegistry.register_value("ollama", OllamaEngine)
+    monkeypatch.setenv("OLLAMA_HOST", "127.0.0.1:21434")
+    config = JarvisConfig()
+    from_env = _make_engine("ollama", config)
+    config.engine.ollama.host = "127.0.0.1:31434/"
+    explicit = _make_engine("ollama", config)
+    try:
+        assert from_env._host == "http://127.0.0.1:21434"
+        assert explicit._host == "http://127.0.0.1:31434"
+    finally:
+        explicit.close()
+        from_env.close()
+
+
 class TestDiscoverEngines:
     def test_only_healthy_returned(self) -> None:
         _reg("healthy", "healthy")
@@ -416,3 +433,28 @@ class TestMiningSidecarEngineHandoff:
             discover_engines(cfg)
 
         assert not EngineRegistry.contains("vllm-pearl-mining")
+
+
+def test_local_fallback_prefers_ollama_over_hosted_nim(monkeypatch):
+    from openjarvis.engine.nim import NIMEngine
+
+    monkeypatch.delenv("NIM_HOST", raising=False)
+    _reg("broken", "broken")
+    config = JarvisConfig()
+    config.engine.default = "broken"
+    nim = NIMEngine()
+    local = _FakeEngine()
+    try:
+        with (
+            mock.patch(
+                "openjarvis.engine._discovery._make_engine",
+                return_value=_FakeEngine(healthy=False),
+            ),
+            mock.patch(
+                "openjarvis.engine._discovery.discover_engines",
+                return_value=[("nim", nim), ("ollama", local)],
+            ),
+        ):
+            assert get_engine(config) == ("ollama", local)
+    finally:
+        nim.close()

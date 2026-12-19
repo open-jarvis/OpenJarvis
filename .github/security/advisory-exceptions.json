@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "exceptions": [
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "zvariant",
+      "version": "5.12.0",
+      "advisories": [
+        "RUSTSEC-2026-0370"
+      ],
+      "reason": "Tauri’s Linux notification and single-instance plugins require zbus 5, which still uses the standalone zvariant crate. This is a maintenance notice. Remove the exception when both plugins support zbus 6.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0370.html",
+      "expires": "2027-01-15"
+    },
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "zbus_names",
+      "version": "4.3.2",
+      "advisories": [
+        "RUSTSEC-2026-0371"
+      ],
+      "reason": "Tauri’s Linux notification and single-instance plugins require zbus 5, which still uses the standalone zbus_names crate. This is a maintenance notice. Remove the exception when both plugins support zbus 6.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0371.html",
+      "expires": "2027-01-15"
+    },
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "zvariant_derive",
+      "version": "5.12.0",
+      "advisories": [
+        "RUSTSEC-2026-0372"
+      ],
+      "reason": "Tauri’s Linux notification and single-instance plugins require zbus 5, which still uses the standalone zvariant_derive crate. This is a maintenance notice. Remove the exception when both plugins support zbus 6.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0372.html",
+      "expires": "2027-01-15"
+    }
+  ]
+}

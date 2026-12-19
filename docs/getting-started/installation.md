@@ -26,7 +26,7 @@ cd OpenJarvis
 
 The script handles everything:
 
-1. Checks for Python 3.10+ and Node.js 18+
+1. Checks for Python 3.11–3.13 and compatible Node/npm versions
 2. Installs Ollama if not present and pulls a starter model
 3. Installs Python and frontend dependencies
 4. Starts the backend API server and frontend dev server
@@ -48,7 +48,7 @@ If you prefer to run each step yourself:
 
     !!! note "Prerequisites"
         Requires [Rust](https://rustup.rs/) (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`).
-        On Python 3.14+, set `PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1` before the `maturin` command.
+        Use a supported Python 3.11–3.13 interpreter for the native extension.
 
 === "Step 2: Start Ollama"
 
@@ -140,7 +140,7 @@ uv sync
 uv run maturin develop -m rust/crates/openjarvis-python/Cargo.toml
 ```
 
-Requires [Rust](https://rustup.rs/). On Python 3.14+, set `PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1` before the `maturin` command.
+Requires [Rust](https://rustup.rs/). Use a supported Python 3.11–3.13 interpreter for the native extension.
 
 ### Verify
 
@@ -184,7 +184,7 @@ uv sync
 uv run maturin develop -m rust/crates/openjarvis-python/Cargo.toml
 ```
 
-Requires [Rust](https://rustup.rs/). On Python 3.14+, set `PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1` before the `maturin` command.
+Requires [Rust](https://rustup.rs/). Use a supported Python 3.11–3.13 interpreter for the native extension.
 
 ### Quick example
 
@@ -340,12 +340,12 @@ environment and whichever inference engine you install.
 
 | Requirement | Version | Install | Notes |
 |-------------|---------|---------|-------|
-| Python | 3.10–3.13 | [python.org](https://www.python.org/downloads/) | Required. 3.14+ not yet supported (a core dependency lacks 3.14 wheels). |
+| Python | 3.11–3.13 | [python.org](https://www.python.org/downloads/) | Required. 3.14+ not yet supported (a core dependency lacks 3.14 wheels). |
 | uv | latest | `curl -LsSf https://astral.sh/uv/install.sh \| sh` or `brew install uv` (macOS) | Python package & project manager |
 | Git | any | [git-scm.com](https://git-scm.com/) or `brew install git` (macOS) | Required |
 | Rust | stable | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` | Required for the Rust extension |
 | Inference backend | any | See [below](#setting-up-an-inference-backend) | At least one of Ollama, vLLM, llama.cpp, SGLang, or a cloud API |
-| Node.js | 18+ | [nodejs.org](https://nodejs.org/) or `brew install node` (macOS) | Required for the browser UI; 22+ for the WhatsApp Baileys channel bridge |
+| Node.js | 22.22+ supported LTS | [nodejs.org](https://nodejs.org/) or `brew install node` (macOS) | Required for the browser UI; 22+ for the WhatsApp Baileys channel bridge |
 
 !!! tip "macOS users"
     See the [macOS Installation Guide](macos.md) for a complete step-by-step walkthrough
@@ -354,6 +354,10 @@ environment and whichever inference engine you install.
 ## Optional Extras
 
 OpenJarvis uses optional extras to keep the base installation lightweight.
+
+!!! warning "Two installation extras are temporarily unavailable"
+    The `openhands` and `learning-dspy` extras depend on versions of `orjson` with unresolved security advisories.
+    Remove these extras from your install command. The built-in `native_openhands` agent is available without the SDK.
 
 ### Inference Backends
 
@@ -415,7 +419,9 @@ The easiest way to get started. Handles model downloading and serving automatica
 
 High-throughput serving optimized for datacenter GPUs.
 
-1. Install following the [official guide](https://docs.vllm.ai)
+The `inference-vllm` install extra is temporarily suspended because vLLM requires an older Setuptools on Python 3.12 and later. Remove that extra from your OpenJarvis install command. If you already run a vLLM server, keep using its HTTP endpoint.
+
+1. Install vLLM in a separate virtual environment or container following the [official guide](https://docs.vllm.ai).
 2. Start: `vllm serve Qwen/Qwen2.5-7B-Instruct`
 3. Auto-detected at `http://localhost:8000`
 

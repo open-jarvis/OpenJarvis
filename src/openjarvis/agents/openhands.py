@@ -1,6 +1,7 @@
 """OpenHandsAgent -- wraps the real openhands-sdk for AI-driven development.
 
-Requires the ``openhands-sdk`` package (``uv sync --extra openhands``).
+Requires the optional ``openhands-sdk`` package. Its install extra is suspended
+pending security fixes in the SDK's dependencies.
 For the native CodeAct-style agent, see :mod:`openjarvis.agents.native_openhands`.
 """
 
@@ -73,8 +74,9 @@ class OpenHandsAgent(BaseAgent):
             )
         except ImportError:
             raise ImportError(
-                "OpenHandsAgent requires the openhands-sdk package. "
-                "Install it with: uv sync --extra openhands"
+                "OpenHandsAgent requires openhands-sdk. The openhands extra is "
+                "temporarily unavailable due to orjson advisories. "
+                "Use the built-in native_openhands agent instead."
             ) from None
 
         self._emit_turn_start(input)

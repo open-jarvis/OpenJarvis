@@ -14,6 +14,7 @@ from typing import Any, Sequence
 
 import httpx
 
+from openjarvis.core.ollama_host import ollama_host_from_env
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message
 
@@ -46,11 +47,17 @@ def _load_keys() -> dict[str, str]:
     keys: dict[str, str] = {}
     # File first, then fall back to process environment
     if _CLOUD_ENV_FILE.exists():
-        for raw in _CLOUD_ENV_FILE.read_text().splitlines():
+        for raw in _CLOUD_ENV_FILE.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                keys[k.strip()] = v.strip()
+                val = v.strip()
+                if (val.startswith('"') and val.endswith('"')) or (
+                    val.startswith("'") and val.endswith("'")
+                ):
+                    if len(val) >= 2:
+                        val = val[1:-1]
+                keys[k.strip()] = val
     # Process env can override (e.g. during testing)
     for name in (
         "OPENAI_API_KEY",
@@ -306,7 +313,7 @@ async def _stream_google(
 
 
 def _ollama_host() -> str:
-    return os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+    return ollama_host_from_env()
 
 
 async def stream_local(

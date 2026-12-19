@@ -31,7 +31,18 @@ class CalendarUpcomingTool(BaseTool):
 
         days_ahead = max(0, int(params.get("days_ahead", 7)))
         connector = AppleCalendarConnector(days_ahead=days_ahead, days_behind=0)
-        documents = list(connector.sync())
+        try:
+            documents = list(connector.sync())
+        except (sqlite3.Error, OSError):
+            documents = None
+        # On this fresh connector, only a completed read sets last_sync.
+        # A missing database also yields no events, but is not an empty calendar.
+        if documents is None or connector.sync_status().last_sync is None:
+            return ToolResult(
+                tool_name=self.tool_id,
+                content="Apple Calendar database is unavailable.",
+                success=False,
+            )
         return ToolResult(
             tool_name=self.tool_id,
             content="\n\n".join(document.content for document in documents)

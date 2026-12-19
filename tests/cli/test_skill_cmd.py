@@ -210,6 +210,53 @@ class TestSkillSyncCommand:
         result = CliRunner().invoke(cli, ["skill", "sync", "--help"])
         assert result.exit_code == 0
 
+    def test_sync_reports_blocking_and_nonblocking_scan_results(self, tmp_path):
+        from openjarvis.skills.importer import ImportResult, SkillImporter
+        from openjarvis.skills.sources.base import ResolvedSkill
+
+        class FakeResolver:
+            def sync(self):
+                return None
+
+            def list_skills(self):
+                return [
+                    ResolvedSkill(
+                        name=name,
+                        source="hermes",
+                        path=tmp_path,
+                        category="testing",
+                        description="Test skill",
+                        commit="fixture",
+                    )
+                    for name in ("blocked", "installed")
+                ]
+
+        results = [
+            ImportResult(
+                success=False,
+                requires_confirmation=True,
+                injection_findings=["high:fixture"],
+                warnings=["Refused after the skill scan."],
+            ),
+            ImportResult(
+                success=True,
+                injection_findings=["medium:fixture"],
+                warnings=["Review the skill scan warning."],
+            ),
+        ]
+        with (
+            patch(
+                "openjarvis.cli.skill_cmd._get_resolver", return_value=FakeResolver()
+            ),
+            patch.object(SkillImporter, "import_skill", side_effect=results),
+        ):
+            result = CliRunner().invoke(cli, ["skill", "sync", "hermes"])
+
+        assert result.exit_code == 0, result.output
+        assert "blocked: Refused after the skill scan." in result.output
+        assert "installed: Review the skill scan warning." in result.output
+        assert "Imported 1/2 skills" in result.output
+
 
 class TestSkillSourcesCommand:
     def test_sources_help(self) -> None:

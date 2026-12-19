@@ -10,8 +10,8 @@ readme = "README.md"
 # Upper bound: numpy 2.2.x (pinned transitively via datasets/pandas) ships no
 # cp314 Windows wheel, so under Python 3.14 uv would compile numpy from source
 # (Meson) and fail on Windows boxes without a C toolchain (#350). Cap to the
-# range that has prebuilt wheels; matches the classifiers (3.10–3.13).
-requires-python = ">=3.10,<3.14"
+# range that has prebuilt wheels; matches the classifiers (3.11–3.13).
+requires-python = ">=3.11,<3.14"
 license = {text = "Apache-2.0"}
 authors = [
     {name = "Open Jarvis Contributors"},
@@ -21,18 +21,25 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
+    # Security floors for dependencies already used by the core integrations.
+    "aiohttp>=3.14.4",
     "click>=8",
     "croniter>=2.0",
-    "datasets>=4.5.0",
+    "datasets>=5.0.1",
+    # PyArrow 26.0.1 fixes the bundled Brotli vulnerability (CVE-2026-111497).
+    "pyarrow>=26.0.1",
     "ddgs>=9.11.4",
     "httpx>=0.27",
+    "filelock>=4.3.3",
+    "fsspec>=2026.6.0",
+    "lxml>=6.2.1",
+    "multidict>=6.9.1",
     "openai>=1.30",
     "nvidia-ml-py>=12.560.30",
     "posthog>=3.0",
@@ -40,12 +47,18 @@ dependencies = [
     "psutil>=5.9",
     "python-telegram-bot>=22.8",
     "rich>=13",
-    "tomli>=2.0; python_version < '3.11'",
+    "pygments>=2.20.0",
+    "requests>=2.33.0",
+    "urllib3>=2.8.0",
     "tomlkit>=0.12",
+    # IANA time-zone fallback for Windows and minimal container images.
+    "tzdata>=2025.3",
     "websockets>=15.0.1",
 ]
 
 [project.optional-dependencies]
+# Set a security floor in wheel metadata for extras that already depend on
+# Setuptools transitively, including speech and desktop.
 dev = [
     "maturin>=1.12.6",
     "pytest>=8",
@@ -57,8 +70,8 @@ dev = [
     "pre-commit>=3.0",
 ]
 inference-mlx = ["mlx-lm>=0.31.1; sys_platform == 'darwin'"]
-# Keep dependency refreshes from downgrading the validated inference stack.
-inference-vllm = ["vllm>=0.30.0"]
+# vLLM runs as a separate HTTP server. Suspend inference-vllm while the
+# server package requires setuptools<81 on Python 3.12 and later.
 inference-cloud = [
     "openai>=1.30",
     "anthropic>=0.30",
@@ -68,18 +81,20 @@ inference-google = [
 ]
 # Exact security pin covering the LiteLLM command-injection advisories.
 # Avoid 1.82.7/1.82.8, which were affected by the March supply-chain incident.
-inference-litellm = ["litellm==1.106.6"]
+inference-litellm = ["litellm==1.109.1"]
 inference-gemma = ["pygemma>=0.1.3"]
 tools-search = [
     "tavily-python>=0.3",
     "ddgs>=9.11.4",
 ]
 memory-faiss = [
+    "setuptools>=84.1.0",
     "faiss-cpu>=1.7",
     "sentence-transformers>=2.2",
     "numpy>=1.24",
 ]
 memory-colbert = [
+    "setuptools>=84.1.0",
     "colbert-ai>=0.2",
     "torch>=2.0",
 ]
@@ -90,17 +105,21 @@ server = [
     "uvicorn>=0.30",
     "pydantic>=2.0",
     "python-multipart>=0.0.9",
+    # Document parsing for the upload endpoint (.pdf, .docx).
+    "pdfplumber>=0.10",
+    "python-docx>=1.1",
 ]
 desktop = [
+    "setuptools>=84.1.0",
     "fastapi>=0.110",
     "uvicorn>=0.30",
     "pydantic>=2.0",
     "python-multipart>=0.0.9",
+    "pdfplumber>=0.10",
+    "python-docx>=1.1",
     "faster-whisper>=1.0",
     # faster-whisper 1.2.1 passes metadata_errors to av.open(), which PyAV 19 removed (#1077).
     "av>=11,<19",
-    # 1.24.x declares Python 3.10 support but publishes no cp310 wheels (#917).
-    "onnxruntime<1.24; python_version < '3.11'",
     # 1.24+ dropped macOS x86_64 wheels (arm64-only from 1.24.0 on), leaving
     # Intel Macs with no installable wheel; 1.23.2 is the last universal one.
     "onnxruntime<1.24; sys_platform == 'darwin' and platform_machine == 'x86_64'",
@@ -111,12 +130,12 @@ desktop = [
 # Local neural TTS. Kokoro pulls spacy/misaki for G2P; espeak-ng must also be
 # present on PATH (brew install espeak-ng) for out-of-dictionary words.
 voice = [
+    "setuptools>=84.1.0",
     "kokoro>=0.9",
     "soundfile>=0.12",
     "sounddevice>=0.5",  # play_wav / record_until_silence in speech/voice_io.py
     "numpy>=1.24",
 ]
-openhands = ["openhands-sdk>=1.0; python_version >= '3.12'"]
 # Apple Foundation Models (on-device AFM 3). Needs an Apple Silicon Mac on
 # macOS 26+ with Apple Intelligence enabled. The SDK compiles Swift bindings
 # at install time, so a full Xcode is required -- Command Line Tools alone
@@ -125,7 +144,10 @@ openhands = ["openhands-sdk>=1.0; python_version >= '3.12'"]
 #       uv pip install -e '.[afm]'
 # 0.2.1 is the floor: it added SystemLanguageModel.context_size and
 # token_count, which the engine uses for token accounting.
-afm = ["apple-fm-sdk>=0.2.1; sys_platform == 'darwin'"]
+afm = [
+    "apple-fm-sdk>=0.2.1; sys_platform == 'darwin'",
+    "setuptools>=84.1.0; sys_platform == 'darwin'",
+]
 gpu-metrics = ["pynvml>=12.0"]
 energy-amd = ["amdsmi>=6.1"]
 # `zeus-ml[apple]` was the previous spelling and never worked: zeus-ml has no
@@ -138,8 +160,7 @@ energy-all = [
     "amdsmi>=6.1",
     "zeus-apple-silicon>=1.1.0; sys_platform == 'darwin'",
 ]
-orchestrator-training = ["torch>=2.0", "transformers>=4.40"]
-learning-dspy = ["dspy>=2.6"]
+orchestrator-training = ["torch>=2.0", "transformers>=4.40", "setuptools>=84.1.0"]
 learning-gepa = ["gepa>=0.1"]
 channel-telegram = ["python-telegram-bot>=21.0"]
 channel-discord = ["discord.py>=2.3"]
@@ -173,11 +194,10 @@ sandbox-wasm = ["wasmtime>=25"]
 sandbox-docker = ["docker>=7.0"]
 dashboard = ["textual>=0.80"]
 speech = [
+    "setuptools>=84.1.0",
     "faster-whisper>=1.0",
     # faster-whisper 1.2.1 passes metadata_errors to av.open(), which PyAV 19 removed (#1077).
     "av>=11,<19",
-    # Keep the pip-visible speech extra installable on supported Python 3.10.
-    "onnxruntime<1.24; python_version < '3.11'",
     # Same Intel Mac floor as the desktop extra above.
     "onnxruntime<1.24; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "numpy>=1.24",
@@ -267,6 +287,9 @@ exclude = [
 "src/openjarvis/channels/whatsapp_baileys_bridge" = "_node_modules/whatsapp_baileys_bridge"
 "scripts/install" = "_install_scripts"
 "deploy/windows" = "_deploy/windows"
+# Starter presets for `jarvis init --preset` live outside the package in the
+# source tree; bundle a copy so installed wheels can find them.
+"configs/openjarvis/examples" = "openjarvis/presets"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

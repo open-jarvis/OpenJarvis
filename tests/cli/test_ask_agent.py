@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Event
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -89,8 +92,9 @@ class _ConfirmingAgent(ToolUsingAgent):
     agent_id = "confirming_agent"
 
     def run(self, input, context: AgentContext | None = None, **kwargs):
+        tool_name = "skill_confirmation_probe" if input == "Use skill" else "dangerous"
         result = self._executor.execute(
-            ToolCall(id="confirm", name="dangerous", arguments="{}")
+            ToolCall(id="confirm", name=tool_name, arguments="{}")
         )
         return AgentResult(
             content=result.content,
@@ -283,7 +287,7 @@ class TestAskAgentOption:
 
         result = runner.invoke(
             cli,
-            ["ask", "--agent", "confirming_agent", "Hello"],
+            ["ask", "--agent", "confirming_agent", "--yes", "Hello"],
         )
 
         assert result.exit_code == 0
@@ -538,3 +542,189 @@ class TestPersonaFilesReachModel:
         assert result.exit_code == 0, result.output
         messages = engine.generate.call_args.args[0]
         assert "ORCH_PERSONA_SENTINEL" in messages[0].content
+
+
+class _StopAfterMcpLoad(Exception):
+    pass
+
+
+def test_ask_resolves_mcp_servers_file_against_config_dir(tmp_path, monkeypatch):
+    """A file-based ``servers`` value is resolved next to the loaded config."""
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.core.events import EventBus
+    from openjarvis.core.registry import AgentRegistry
+
+    ask_module = importlib.import_module("openjarvis.cli.ask")
+    AgentRegistry.register_value("mcp_config_dir_agent", _ConfirmingAgent)
+    seen = {}
+
+    def fake_loader(mcp_cfg, **kwargs):
+        seen.update(kwargs)
+        raise _StopAfterMcpLoad
+
+    monkeypatch.setattr("openjarvis.mcp.loader.load_mcp_tools_from_config", fake_loader)
+    config = JarvisConfig()
+    config._config_dir = tmp_path
+
+    with pytest.raises(_StopAfterMcpLoad):
+        ask_module._run_agent(
+            "mcp_config_dir_agent",
+            "hi",
+            MagicMock(),
+            "m",
+            [],
+            config,
+            EventBus(),
+            0.1,
+            32,
+        )
+
+    assert seen["config_dir"] == tmp_path
+
+
+@pytest.mark.parametrize("use_skill", [False, True], ids=["agent-tool", "skill-step"])
+@pytest.mark.parametrize(
+    ("ttys", "flags", "answer", "approved", "prompted"),
+    [
+        pytest.param(set(), [], "yes\n", False, False, id="piped-input"),
+        pytest.param({"<stdin>"}, [], "yes\n", False, False, id="hidden-prompt"),
+        pytest.param(set(), ["--yes"], "", True, False, id="explicit-yes"),
+        pytest.param({"<stdin>", "<stderr>"}, [], "y\n", True, True, id="terminal-yes"),
+        pytest.param(
+            {"<stdin>", "<stderr>"}, [], "\n", False, True, id="terminal-default-no"
+        ),
+    ],
+)
+def test_ask_confirms_before_running_tool(
+    runner,
+    agent_setup,
+    tmp_path,
+    monkeypatch,
+    use_skill,
+    ttys,
+    flags,
+    answer,
+    approved,
+    prompted,
+):
+    # The only dispatched tool is the harmless _DangerousTool test double.
+    config = agent_setup.config
+    config.skills.enabled = use_skill
+    config.skills.skills_dir = str(tmp_path)
+    if use_skill:
+        (tmp_path / "confirmation_probe.toml").write_text(
+            '[skill]\nname = "confirmation_probe"\n'
+            '[[skill.steps]]\ntool_name = "dangerous"\n',
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(
+        "click.testing._NamedTextIOWrapper.isatty", lambda stream: stream.name in ttys
+    )
+    args = ["ask", "--json", "--agent", "confirming_agent", "--tools", "dangerous"]
+    question = "Use skill" if use_skill else "Use tool"
+
+    result = runner.invoke(cli, [*args, *flags, question], input=answer)
+
+    assert result.exit_code == 0, result.output
+    [tool_result] = json.loads(result.stdout)["tool_results"]
+    assert tool_result["success"] is approved
+    assert ("executed!" in tool_result["content"]) is approved
+    assert ("Allow execution of tool 'dangerous'" in result.stderr) is prompted
+
+
+def test_parallel_confirmation_prompts_wait_for_previous_answer(monkeypatch):
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stderr.isatty", lambda: True)
+    first_prompt, first_answer, second_call, second_prompt = (Event() for _ in range(4))
+
+    def fake_confirm(prompt, **kwargs):
+        if prompt == "first":
+            first_prompt.set()
+            assert first_answer.wait(5)
+            return True
+        second_prompt.set()
+        return False
+
+    monkeypatch.setattr(_ask_mod.click, "confirm", fake_confirm)
+    callback = _ask_mod._make_confirm_callback(False)
+    assert callback is not None
+
+    def confirm_second():
+        second_call.set()
+        return callback("second")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(callback, "first")
+        try:
+            assert first_prompt.wait(5)
+            second = pool.submit(confirm_second)
+            assert second_call.wait(5)
+            assert not second_prompt.wait(0.1)
+        finally:
+            first_answer.set()
+        assert first.result(5) is True
+        assert second.result(5) is False
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expect_context"),
+    [
+        pytest.param([], True, id="recall"),
+        pytest.param(["--no-context"], False, id="skip"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("agent_args", "uses_persona"),
+    [
+        pytest.param([], True, id="default-agent"),
+        pytest.param(["--agent", "simple"], True, id="explicit-agent"),
+        pytest.param(["--agent", ""], False, id="direct"),
+    ],
+)
+def test_ask_respects_no_context(
+    tmp_path, extra_args, expect_context, agent_args, uses_persona
+):
+    """Check automatic recall and persona context in the actual model prompt."""
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.memory.store import Fact
+    from openjarvis.tools.storage._stubs import RetrievalResult
+
+    cfg = JarvisConfig()
+    cfg.traces.enabled = False
+    cfg.agent.default_agent = "simple"
+    cfg.agent.context_from_memory = True
+    cfg.memory_files.soul_path = str(tmp_path / "SOUL.md")
+    cfg.memory_files.memory_path = str(tmp_path / "MEMORY.md")
+    cfg.memory_files.user_path = str(tmp_path / "USER.md")
+    (tmp_path / "MEMORY.md").write_text("PERSONA_SENTINEL", encoding="utf-8")
+
+    backend = MagicMock()
+    backend.retrieve.return_value = [
+        RetrievalResult(content="INDEXED_DOCUMENT_SENTINEL", score=1.0)
+    ]
+    facts = [Fact(text="SAVED_FACT_SENTINEL", trust="trusted")]
+
+    engine = _mock_engine()
+    _register_agents()
+    _register_tools()
+    with (
+        patch.object(_ask_mod, "load_config", return_value=cfg),
+        patch.object(_ask_mod, "get_engine", return_value=("mock", engine)),
+        patch.object(_ask_mod, "discover_engines", return_value=[("mock", engine)]),
+        patch.object(
+            _ask_mod, "discover_models", return_value={"mock": ["test-model"]}
+        ),
+        patch.object(_ask_mod, "register_builtin_models"),
+        patch.object(_ask_mod, "merge_discovered_models"),
+        patch.object(_ask_mod, "_get_memory_backend", return_value=backend),
+        patch.object(_ask_mod, "_get_memory_facts", return_value=facts),
+    ):
+        result = CliRunner().invoke(cli, ["ask", *agent_args, *extra_args, "Hello"])
+
+    assert result.exit_code == 0, result.output
+    messages = engine.generate.call_args.args[0]
+    sent = "\n".join(str(m.content) for m in messages)
+    assert ("INDEXED_DOCUMENT_SENTINEL" in sent) is expect_context
+    assert ("SAVED_FACT_SENTINEL" in sent) is expect_context
+    assert ("PERSONA_SENTINEL" in sent) is uses_persona
+    assert backend.retrieve.called is expect_context

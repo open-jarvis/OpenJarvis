@@ -10,10 +10,23 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  security:
+    uses: ./.github/workflows/security-sast.yml
+
   lint:
+    needs: security
+    if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: Require a complete successful security audit
+        env:
+          SECURITY_RESULT: ${{ needs.security.result }}
+        run: test "$SECURITY_RESULT" = success
+
       - uses: actions/checkout@v7
 
       - name: Set up Python
@@ -36,14 +49,19 @@ jobs:
         run: uv run ruff format --check src/ tests/
 
   test:
+    name: ${{ matrix.python == '3.12' && 'test' || 'test (Python 3.11)' }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v7
 
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -74,7 +92,7 @@ jobs:
         # which is dramatically cheaper than the default C trace function.
         # -n auto fans the suite out across all runner cores via pytest-xdist.
         env:
-          COVERAGE_CORE: sysmon
+          COVERAGE_CORE: ${{ matrix.python == '3.12' && 'sysmon' || 'ctrace' }}
         run: |
           uv run pytest tests/ -n auto -q --tb=short -m "not live and not cloud and not hub" \
             --cov=openjarvis \
@@ -88,7 +106,7 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@v7
         with:
-          name: coverage-xml
+          name: coverage-xml-${{ matrix.python }}
           path: coverage.xml
           if-no-files-found: warn
 
@@ -149,11 +167,36 @@ jobs:
         run: |
           uv run maturin develop --manifest-path rust/crates/openjarvis-python/Cargo.toml
           uv run python -c "import openjarvis_rust; print('openjarvis_rust imports on Windows OK')"
+          uv run pytest tests/agents/test_rust_agent_ctors.py -q
+
+      - name: Verify file aliases and network address policy
+        shell: bash
+        run: uv run pytest tests/security/test_file_policy.py tests/security/test_ssrf.py -q
+
+      - name: Verify filesystem tool allowlists
+        shell: bash
+        run: uv run pytest tests/tools/test_apply_patch.py tests/tools/test_browser.py tests/tools/test_allowed_dirs_config.py -q
+
+      - name: Verify capability and rate-limit backend parity
+        shell: bash
+        run: uv run pytest tests/security/test_capabilities.py tests/security/test_rate_limiter.py tests/security/test_optional_native_security.py -q
+
+      - name: Verify shell subprocess policies
+        shell: bash
+        run: uv run pytest tests/tools/test_shell_exec.py -q
 
       - name: Smoke-test CLI
         shell: bash
         run: |
           uv run jarvis --version
+
+      - name: Verify time zones and managed-worker context
+        shell: bash
+        run: uv run pytest tests/prompt/test_time_context.py tests/server/test_timezone_middleware.py -q
+
+      - name: Verify digest audio playback
+        shell: bash
+        run: uv run pytest tests/cli/test_digest_cmd.py tests/speech/test_voice_io.py -q
 
   rust:
     runs-on: ubuntu-latest

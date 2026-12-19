@@ -19,6 +19,7 @@ class A2AAgentTool(BaseTool):
     """
 
     tool_id: str
+    is_local = False
 
     def __init__(self, client: A2AClient, *, name: str = "") -> None:
         self._client = client
