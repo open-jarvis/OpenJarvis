@@ -473,6 +473,20 @@ class LemonadeEngineConfig:
     host: str = "http://localhost:13305"
 
 
+@dataclass(slots=True)
+class GatewayEngineConfig:
+    """Per-engine config for the generic OpenAI-compatible cloud gateway.
+
+    ``host`` is the base URL of an endpoint that speaks the OpenAI
+    ``/v1/chat/completions`` API but is not covered by a dedicated engine
+    (an API aggregator, a corporate proxy, a self-hosted router). The
+    bearer token is never stored here: it is read from the
+    ``GATEWAY_API_KEY`` (or ``OPENAI_API_KEY``) environment variable.
+    """
+
+    host: str = ""
+
+
 @dataclass
 class EngineConfig:
     """Inference engine settings with nested per-engine configs."""
@@ -491,6 +505,7 @@ class EngineConfig:
     afm: AfmEngineConfig = field(default_factory=AfmEngineConfig)
     gemma_cpp: GemmaCppEngineConfig = field(default_factory=GemmaCppEngineConfig)
     lemonade: LemonadeEngineConfig = field(default_factory=LemonadeEngineConfig)
+    gateway: GatewayEngineConfig = field(default_factory=GatewayEngineConfig)
 
     # Backward-compat properties for old flat attribute names
     @property
@@ -600,6 +615,15 @@ class EngineConfig:
     @lemonade_host.setter
     def lemonade_host(self, value: str) -> None:
         self.lemonade.host = value
+
+    @property
+    def gateway_host(self) -> str:
+        """Base URL of the generic OpenAI-compatible cloud gateway."""
+        return self.gateway.host
+
+    @gateway_host.setter
+    def gateway_host(self, value: str) -> None:
+        self.gateway.host = value
 
 
 @dataclass(slots=True)
@@ -1223,8 +1247,15 @@ class AnalyticsConfig:
 
     enabled: bool = False
     choice_recorded: bool = False
-    host: str = "https://34.231.106.201.sslip.io"
-    key: str = "phc_ysKu72QaxzYNmDpHFcesD2ZZAe68zkdWJEKoYYkc5e3n"
+    # No endpoint and no write key are baked into the source tree. A fork or
+    # a downstream packager must never ship usage reports to somebody
+    # else's analytics project, so the destination has to be configured
+    # explicitly: ``[analytics] host`` / ``[analytics] key`` in config.toml
+    # or the ``OPENJARVIS_ANALYTICS_HOST`` / ``OPENJARVIS_ANALYTICS_KEY``
+    # environment variables. With no destination configured, analytics stays
+    # disabled even when ``enabled`` is true.
+    host: str = ""
+    key: str = ""
     anon_id_path: str = field(default_factory=lambda: str(get_config_dir() / "anon_id"))
     flush_interval_seconds: int = 30
     flush_at_size: int = 100
