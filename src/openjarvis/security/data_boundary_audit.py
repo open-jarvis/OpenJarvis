@@ -1160,7 +1160,15 @@ def _web_search_destination() -> str:
     source of truth; ``test_data_boundary_audit`` asserts the two agree.
     """
     engine = (os.environ.get("OPENJARVIS_WEB_SEARCH_ENGINE") or "auto").strip().lower()
-    if engine not in {"auto", "youcom", "tavily", "duckduckgo", "serply", "firecrawl"}:
+    if engine not in {
+        "auto",
+        "youcom",
+        "tavily",
+        "duckduckgo",
+        "serply",
+        "firecrawl",
+        "webrouter",
+    }:
         engine = "auto"
     if engine == "auto":
         if os.environ.get("TAVILY_API_KEY"):
@@ -1195,6 +1203,8 @@ def _web_search_destination() -> str:
                 "on to its configured search backend)"
             )
         return "Firecrawl search API"
+    if engine == "webrouter":
+        return "WebRouter (Exa and Parallel keyless search endpoints)"
     tier = "keyed" if os.environ.get("YOUDOTCOM_API_KEY") else "keyless free tier"
     return f"You.com web search API ({tier})"
 
