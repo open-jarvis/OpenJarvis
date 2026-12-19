@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import builtins
+import csv
+import io
 import json
 import time
 from pathlib import Path
@@ -125,6 +128,73 @@ class TestTelemetryExport:
         assert out_file.exists()
         data = json.loads(out_file.read_text())
         assert len(data) == 3
+
+
+class TestTelemetryExportFile:
+    """``export -o`` must write UTF-8 and leave CSV line endings alone.
+
+    ``open()`` without ``encoding=`` uses the locale codec (cp1252 on a default
+    Windows install) and, in text mode, turns ``\n`` into ``\r\n``; the csv
+    module already ends rows with ``\r\n``, so each row was followed by an empty
+    line. The fixture emulates both so the test fails on any OS without the fix.
+    """
+
+    @staticmethod
+    def _windows_open(monkeypatch) -> None:
+        real_open = builtins.open
+
+        def fake_open(
+            file, mode="r", buffering=-1, encoding=None, errors=None, newline=None
+        ):
+            if "b" not in mode:
+                encoding = encoding or "cp1252"
+                if newline is None and "w" in mode:
+                    newline = "\r\n"
+            return real_open(file, mode, buffering, encoding, errors, newline)
+
+        monkeypatch.setattr(
+            "openjarvis.cli.telemetry_cmd.open", fake_open, raising=False
+        )
+
+    def _export(self, tmp_path: Path, fmt: str, model_id: str) -> Path:
+        patch, db_path = _patch_config(tmp_path)
+        store = TelemetryStore(db_path)
+        for i in range(2):
+            store.record(
+                TelemetryRecord(
+                    timestamp=time.time() - i,
+                    model_id=model_id if i == 0 else "plain-model",
+                    engine="ollama",
+                    prompt_tokens=1,
+                    completion_tokens=1,
+                    total_tokens=2,
+                    latency_seconds=0.1,
+                )
+            )
+        store.close()
+        out_file = tmp_path / f"export.{fmt}"
+        with patch:
+            result = CliRunner().invoke(
+                cli, ["telemetry", "export", "-f", fmt, "-o", str(out_file)]
+            )
+        assert result.exit_code == 0, result.output
+        return out_file
+
+    def test_csv_file_has_no_blank_lines(self, tmp_path: Path, monkeypatch) -> None:
+        self._windows_open(monkeypatch)
+        out_file = self._export(tmp_path, "csv", "model-a")
+        raw = out_file.read_bytes()
+        assert b"\r\r\n" not in raw
+        rows = list(csv.DictReader(io.StringIO(raw.decode("utf-8"), newline="")))
+        assert len(rows) == 2
+
+    def test_csv_file_is_utf8(self, tmp_path: Path, monkeypatch) -> None:
+        self._windows_open(monkeypatch)
+        name = "modèle-日本"
+        out_file = self._export(tmp_path, "csv", name)
+        text = out_file.read_bytes().decode("utf-8")
+        rows = list(csv.DictReader(io.StringIO(text, newline="")))
+        assert {r["model_id"] for r in rows} == {name, "plain-model"}
 
 
 class TestTelemetryClear:
