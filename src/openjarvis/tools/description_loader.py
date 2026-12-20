@@ -16,6 +16,7 @@ The TOML file format (written by the applier) is::
 from __future__ import annotations
 
 import logging
+import tomllib
 from typing import Dict, Optional
 
 from openjarvis.core.paths import get_config_dir
@@ -32,8 +33,9 @@ def _load_overrides() -> Dict[str, str]:
     if not desc_path.exists():
         return {}
     try:
-        content = desc_path.read_text(encoding="utf-8")
-    except Exception:
+        with desc_path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
         logger.warning(
             "Failed to read tool description overrides at %s",
             desc_path,
@@ -42,17 +44,12 @@ def _load_overrides() -> Dict[str, str]:
         return {}
 
     overrides: Dict[str, str] = {}
-    current_tool: Optional[str] = None
-    for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            current_tool = stripped[1:-1]
-        elif current_tool and stripped.startswith("description"):
-            # Parse: description = "..."
-            _, _, value = stripped.partition("=")
-            value = value.strip().strip('"').strip("'")
-            if value:
-                overrides[current_tool] = value
+    for tool_name, table in data.items():
+        if not isinstance(table, dict):
+            continue
+        value = table.get("description")
+        if isinstance(value, str) and value.strip():
+            overrides[tool_name] = value
     if overrides:
         logger.info(
             "Loaded %d tool description overrides from %s",
