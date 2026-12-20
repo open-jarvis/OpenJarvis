@@ -1,0 +1,20 @@
+{
+  "expo": {
+    "name": "OpenJarvis",
+    "slug": "openjarvis-android",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "android": {
+      "package": "com.openjarvis.android",
+      "versionCode": 1,
+      "permissions": [
+        "android.permission.INTERNET",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS"
+      ]
+    },
+    "plugins": [["expo-secure-store", {"configureAndroidBackup": true}]]
+  }
+}
