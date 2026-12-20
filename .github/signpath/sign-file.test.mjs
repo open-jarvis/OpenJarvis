@@ -5,11 +5,15 @@ import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { signFile } from './sign-file.mjs';
 
-function fixture(t) {
+function fixture(t, filename = 'OpenJarvis setup.exe') {
   const folder = mkdtempSync(join(tmpdir(), 'signpath-hook-test-'));
   t.after(() => rmSync(folder, { recursive: true, force: true }));
-  const source = join(folder, 'OpenJarvis setup.exe');
-  writeFileSync(source, 'original unsigned bytes');
+  const source = join(folder, filename);
+  const uninstaller = filename.endsWith('.tmp');
+  const original = uninstaller ? 'MZ original uninstaller bytes' : 'original unsigned bytes';
+  const signedName = uninstaller ? 'OpenJarvis-uninstaller.exe' : basename(source);
+  mkdirSync(dirname(source), { recursive: true });
+  writeFileSync(source, original);
   writeFileSync(join(folder, 'index.js'), '// signer fixture');
   const env = {
     SIGNPATH_API_TOKEN: 'test-token',
@@ -27,8 +31,14 @@ function fixture(t) {
   const artifactClient = {
     async uploadArtifact(name, paths, root, options) {
       assert.match(name, /^windows-signing-/);
-      assert.deepEqual(paths, [source]);
-      assert.equal(root, folder);
+      if (uninstaller) {
+        assert.equal(basename(paths[0]), signedName);
+        assert.equal(readFileSync(paths[0], 'utf8'), original);
+        assert.notEqual(paths[0], source);
+      } else {
+        assert.deepEqual(paths, [source]);
+      }
+      assert.equal(root, dirname(paths[0]));
       assert.equal(options.compressionLevel, 0);
       uploads++;
       return { id: 42 };
@@ -40,16 +50,16 @@ function fixture(t) {
       assert.equal(options.env['INPUT_GITHUB-ARTIFACT-ID'], '42');
       assert.equal(options.env['INPUT_PROJECT-SLUG'], env.SIGNPATH_PROJECT_SLUG);
       assert.equal(options.env.INPUT_PARAMETERS, 'version: "1.2.3"');
-      writeFileSync(join(options.env['INPUT_OUTPUT-ARTIFACT-DIRECTORY'], basename(source)), 'signed bytes');
+      writeFileSync(join(options.env['INPUT_OUTPUT-ARTIFACT-DIRECTORY'], signedName), 'signed bytes');
     } else {
       assert.equal(command, 'pwsh');
       assert.equal(args.at(-1), env.SIGNPATH_CERTIFICATE_THUMBPRINT);
-      assert.equal(readFileSync(source, 'utf8'), 'original unsigned bytes');
+      assert.equal(readFileSync(source, 'utf8'), original);
       verifications++;
     }
     return { status: 0 };
   };
-  return { folder, source, env, artifactClient, run, counts: () => ({ uploads, verifications }) };
+  return { folder, source, original, env, artifactClient, run, counts: () => ({ uploads, verifications }) };
 }
 
 test('uploads the original and replaces it only after signature verification', async (t) => {
@@ -125,4 +135,37 @@ test('rejects other DLLs and plugin names outside the upstream staging directory
     assert.equal(readFileSync(dll, 'utf8'), 'unchanged DLL bytes');
   }
   assert.deepEqual(f.counts(), { uploads: 0, verifications: 0 });
+});
+
+test('signs the NSIS temporary PE as an EXE before replacing the temporary file', async (t) => {
+  const f = fixture(t, 'nst54EC.tmp');
+  await signFile(f.source, f);
+  assert.equal(readFileSync(f.source, 'utf8'), 'signed bytes');
+  assert.deepEqual(f.counts(), { uploads: 1, verifications: 1 });
+});
+
+test('rejects temporary files that are not NSIS PE executables', async (t) => {
+  const f = fixture(t, 'nst54EC.tmp');
+  writeFileSync(f.source, 'not a PE');
+  await assert.rejects(signFile(f.source, f), /Expected a PE executable/);
+  assert.deepEqual(f.counts(), { uploads: 0, verifications: 0 });
+});
+
+test('requires a verified uninstaller and clears that proof after a failed retry', async (t) => {
+  const uninstaller = fixture(t, 'nst54EC.tmp');
+  const installer = fixture(t,
+    'frontend/src-tauri/target/release/bundle/nsis/OpenJarvis_1.2.3_x64-setup.exe');
+  installer.env.RUNNER_TEMP = uninstaller.folder;
+  await assert.rejects(signFile(installer.source, installer), /uninstaller has not been verified/);
+  assert.equal(installer.counts().uploads, 0);
+  await signFile(uninstaller.source, uninstaller);
+  await signFile(installer.source, installer);
+  assert.equal(installer.counts().uploads, 1);
+
+  writeFileSync(uninstaller.source, uninstaller.original);
+  await assert.rejects(signFile(uninstaller.source, {
+    ...uninstaller, run: () => ({ status: 1 }),
+  }), /SignPath signing failed/);
+  await assert.rejects(signFile(installer.source, installer), /uninstaller has not been verified/);
+  assert.equal(installer.counts().uploads, 1);
 });

@@ -9,6 +9,11 @@ Windows verifies its certificate, timestamp, and expected certificate thumbprint
 Tauri then generates updater signatures over the final Authenticode-signed bytes.
 The artifact configuration also requires the `OpenJarvis` product name and the
 build's Tauri product version for PE files, and a versioned OpenJarvis MSI name.
+NSIS supplies its generated uninstaller as `nstXXXX.tmp`; the hook uploads an
+EXE-named copy and replaces the temporary file only after signature verification.
+The final setup EXE requires a verification record for that uninstaller from the
+same build, so an ignored NSIS finalizer failure cannot publish a partially
+signed installer.
 
 ## Account setup
 
@@ -98,7 +103,8 @@ The signing hook covers first-party desktop binaries and the EXE/MSI installers.
 It preserves third-party files distributed with Ollama and the five known
 NSIS/Tauri plugin DLLs copied into Tauri's release staging directories. Those
 plugins are included in the signed installer without being re-signed using our
-project's certificate. Other DLLs or unexpected paths fail the hook. Shipping a prebuilt,
+project's certificate. Other DLLs, including plugin names outside those staging
+directories, fail the hook. Shipping a prebuilt,
 signed Python/Rust backend is separate work because current installations still
 build that backend from source.
 
