@@ -37,6 +37,28 @@ permissions:
   contents: write
 
 jobs:
+  check-production-signing:
+    if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - name: Require Windows production signing before release cleanup
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
+        run: |
+          foreach ($name in @('SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID',
+              'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG',
+              'SIGNPATH_CERTIFICATE_THUMBPRINT')) {
+            if (-not [Environment]::GetEnvironmentVariable($name)) {
+              throw "Configure $name before preparing a desktop release."
+            }
+          }
+
   check-signpath:
     if: github.event_name == 'workflow_dispatch' && inputs.signing_test
     runs-on: windows-latest
@@ -393,7 +415,7 @@ jobs:
   # only the current build's files are available for download. (The stable
   # `desktop-latest` channel the installed app polls is never cleaned here.)
   clean-release:
-    needs: [validate]
+    needs: [validate, check-production-signing]
     if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     outputs:
