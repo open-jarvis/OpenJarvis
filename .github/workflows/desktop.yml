@@ -251,6 +251,17 @@ jobs:
             & .github/signpath/verify-signature.ps1 `
               -Path $installer -ExpectedThumbprint 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
           }
+          $setup = @($installers | Where-Object { $_.EndsWith('.exe') })
+          if ($setup.Count -ne 1) { throw 'Expected one NSIS setup executable' }
+          $installDirectory = Join-Path $env:RUNNER_TEMP 'signpath-install-test'
+          $process = Start-Process -FilePath $setup[0] `
+            -ArgumentList "/S /D=$installDirectory" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Test installation failed: $($process.ExitCode)" }
+          foreach ($binary in @('openjarvis-desktop.exe', 'uninstall.exe')) {
+            & .github/signpath/verify-signature.ps1 `
+              -Path (Join-Path $installDirectory $binary) `
+              -ExpectedThumbprint 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
+          }
 
       - name: Upload test-only installers for review
         uses: actions/upload-artifact@v7
