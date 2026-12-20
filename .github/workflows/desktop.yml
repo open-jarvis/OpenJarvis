@@ -37,6 +37,28 @@ permissions:
   contents: write
 
 jobs:
+  check-production-signing:
+    if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - name: Require Windows production signing before release cleanup
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
+        run: |
+          foreach ($name in @('SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID',
+              'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG',
+              'SIGNPATH_CERTIFICATE_THUMBPRINT')) {
+            if (-not [Environment]::GetEnvironmentVariable($name)) {
+              throw "Configure $name before preparing a desktop release."
+            }
+          }
+
   check-signpath:
     if: github.event_name == 'workflow_dispatch' && inputs.signing_test
     runs-on: windows-latest
@@ -213,22 +235,16 @@ jobs:
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.signing-test.conf.json
 
       - name: Verify test-signed application and installers
+        timeout-minutes: 10
         shell: pwsh
         env:
-          OLLAMA_TARGET: ${{ matrix.target }}
           ARTIFACT_PATHS: ${{ steps.test-build.outputs.artifactPaths }}
+          EXPECTED_THUMBPRINT: 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
+          WINDOWS_TARGET: ${{ matrix.target }}
         run: |
-          & .github/signpath/verify-signature.ps1 `
-            -Path "frontend/src-tauri/target/$env:OLLAMA_TARGET/release/openjarvis-desktop.exe" `
-            -ExpectedThumbprint 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
-          $installers = @($env:ARTIFACT_PATHS | ConvertFrom-Json | Where-Object {
-            $_.EndsWith('.exe') -or $_.EndsWith('.msi')
-          })
-          if (-not $installers.Count) { throw 'No test installers were produced' }
-          foreach ($installer in $installers) {
-            & .github/signpath/verify-signature.ps1 `
-              -Path $installer -ExpectedThumbprint 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
-          }
+          & .github/signpath/verify-installers.ps1 `
+            -ArtifactPaths $env:ARTIFACT_PATHS -ExpectedThumbprint $env:EXPECTED_THUMBPRINT `
+            -Target $env:WINDOWS_TARGET
 
       - name: Upload test-only installers for review
         uses: actions/upload-artifact@v7
@@ -393,7 +409,7 @@ jobs:
   # only the current build's files are available for download. (The stable
   # `desktop-latest` channel the installed app polls is never cleaned here.)
   clean-release:
-    needs: [validate]
+    needs: [validate, check-production-signing]
     if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     outputs:
@@ -720,25 +736,9 @@ jobs:
           fi
           echo "tauri_version=${TAURI_VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare Windows SignPath signing
+      - name: Install Windows signing dependencies
         if: runner.os == 'Windows'
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          SIGNPATH_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
-        shell: pwsh
-        run: |
-          foreach ($name in @('SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID',
-              'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG',
-              'SIGNPATH_CERTIFICATE_THUMBPRINT')) {
-            if (-not [Environment]::GetEnvironmentVariable($name)) {
-              throw "Configure $name before building signed Windows releases."
-            }
-          }
-          npm ci --ignore-scripts --prefix .github/signpath
-          if ($LASTEXITCODE -ne 0) { throw 'Could not install the locked signing helper' }
+        run: npm ci --ignore-scripts --prefix .github/signpath
 
       - name: Get the reviewed SignPath action
         if: runner.os == 'Windows'
@@ -852,27 +852,16 @@ jobs:
 
       - name: Verify Windows app and installer signatures
         if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
         env:
           ARTIFACT_PATHS: ${{ steps.tauri-build.outputs.artifactPaths }}
           EXPECTED_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
-          OLLAMA_TARGET: ${{ matrix.target }}
-        shell: pwsh
+          WINDOWS_TARGET: ${{ matrix.target }}
         run: |
-          $releaseDir = 'frontend/src-tauri/target/release'
-          if ($env:OLLAMA_TARGET -eq 'aarch64-pc-windows-msvc') {
-            $releaseDir = "frontend/src-tauri/target/$env:OLLAMA_TARGET/release"
-          }
-          & .github/signpath/verify-signature.ps1 `
-            -Path "$releaseDir/openjarvis-desktop.exe" `
-            -ExpectedThumbprint $env:EXPECTED_THUMBPRINT
-          $installers = @($env:ARTIFACT_PATHS | ConvertFrom-Json | Where-Object {
-            $_.EndsWith('.exe') -or $_.EndsWith('.msi')
-          })
-          if (-not $installers.Count) { throw 'No Windows installer artifacts were produced' }
-          foreach ($installer in $installers) {
-            & .github/signpath/verify-signature.ps1 `
-              -Path $installer -ExpectedThumbprint $env:EXPECTED_THUMBPRINT
-          }
+          & .github/signpath/verify-installers.ps1 `
+            -ArtifactPaths $env:ARTIFACT_PATHS -ExpectedThumbprint $env:EXPECTED_THUMBPRINT `
+            -Target $env:WINDOWS_TARGET
 
       - name: Verify release metadata and updater signature
         shell: bash

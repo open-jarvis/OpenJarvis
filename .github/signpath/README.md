@@ -9,6 +9,11 @@ Windows verifies its certificate, timestamp, and expected certificate thumbprint
 Tauri then generates updater signatures over the final Authenticode-signed bytes.
 The artifact configuration also requires the `OpenJarvis` product name and the
 build's Tauri product version for PE files, and a versioned OpenJarvis MSI name.
+NSIS supplies its generated uninstaller as `nstXXXX.tmp`; the hook uploads an
+EXE-named copy and replaces the temporary file only after signature verification.
+The final setup EXE requires a verification record for that uninstaller from the
+same build, so an ignored NSIS finalizer failure cannot publish a partially
+signed installer.
 
 ## Account setup
 
@@ -39,12 +44,12 @@ The existing SignPath organization is `OpenJarvis [OSS]`, ID
    desktop release workflow and inspect the SignPath requests and Windows
    signature verification results before publishing a stable release.
 
-The organization invitation is accepted. The existing project slug is
-`OpenJarvis`, its GitHub.com trusted build system is linked, and the CI account
-already has submitter access to `test-signing` and `release-signing`. The ZIP
-configuration in this directory is installed as `windows-desktop`. The release
-certificate is still `CSR pending`; the production policy cannot sign until
-SignPath completes certificate issuance.
+The existing project slug is `OpenJarvis`. The GitHub App is installed, the
+GitHub.com trusted build system is linked, and the CI account has submitter
+access to `test-signing` and `release-signing`. The ZIP configuration in this
+directory is installed as `windows-desktop`. While the release certificate
+shows `CSR pending`, leave the production thumbprint unset. The workflow checks
+for production credentials before modifying any release.
 Both signing policies require the linked GitHub trusted build system, verify the
 repository origin, and restrict build definitions to `.github/workflows/desktop.yml`.
 The production policy retains its required manual approval by Elliot Slusky.
@@ -53,12 +58,16 @@ Approve each request in SignPath while the release build waits for completion.
 For onboarding, dispatch **Desktop Build & Release** with `signing_test: true`.
 It first builds and signs the small first-party `probe.cs` executable to check
 credentials, GitHub App access, origin verification, and the artifact rules.
-Only after this succeeds does it build x64 EXE/MSI and ARM64 EXE installers with
-the fixed `test-signing` policy, verify their Authenticode signatures and
-timestamps, and upload test-only workflow artifacts. It does not run the release
-publishing jobs.
-Only the temporary test runners trust the pinned public `test-certificate.cer`;
-production jobs retain their normal Windows certificate trust requirements.
+It then builds x64 EXE/MSI and ARM64 EXE installers with the fixed
+`test-signing` policy and uploads test-only workflow artifacts after verification.
+Only the temporary test runners trust the pinned public `test-certificate.cer`.
+Production jobs retain their normal Windows certificate trust requirements.
+
+Both workflows verify each installer before installing the NSIS package and
+extracting the MSI on the runner. They check the app from each package and the
+NSIS uninstaller against the expected certificate and require timestamps.
+Tauri restores the unsigned build output after packaging, so checking that
+loose executable would give a misleading result.
 
 ## GitHub configuration
 
@@ -95,9 +104,10 @@ validation.
 ## Scope
 
 The signing hook covers first-party desktop binaries and the EXE/MSI installers.
-It preserves third-party files distributed with Ollama. Shipping a prebuilt,
-signed Python/Rust backend is separate work because current installations still
-build that backend from source.
+It preserves Ollama's upstream signatures and leaves five NSIS/Tauri plugins
+and the WiX UI and Util extensions unchanged in their staging directories.
+Other DLLs, including plugin names outside those directories, fail the hook.
+Current installations still build the Python/Rust backend from source.
 
 References
 
