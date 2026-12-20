@@ -251,6 +251,7 @@ git_describe_command = [
 fallback_version = "0.0.0+unknown"
 
 [tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
 openjarvis-rust = { path = "rust/crates/openjarvis-python" }
 
 [tool.hatch.build.targets.sdist]
@@ -319,6 +320,8 @@ select = ["E", "F", "I", "W"]
 
 [dependency-groups]
 dev = [
+    # Keep Kokoro's English model across plain syncs. launchd cannot install it on demand.
+    "en-core-web-sm==3.8.0; sys_platform == 'darwin'",
     "maturin>=1.12.6",
 ]
 # openjarvis_rust is the native PyO3 extension, built from the local Rust

@@ -2,11 +2,21 @@
 
 > Read this at the start of every session. Update it before ending every session.
 
-**Last updated:** 2026-12-06T12:09:43Z
+**Last updated:** 2026-12-20T10:17:15Z
 
 ---
 
-## Latest session (2026-12-06): F-034 recursive harness in progress
+## Latest session (2026-12-20)
+
+Harness² status check on Dec 20 confirmed a scheduled catch-up skipped for lack of a digest within seven days. The new digest qualifies for Dec 21 at 02:00 IST. No night run triggered or active tree changed during this check.
+
+F-035 (D-050) approved and implemented on fix/pin-digest-spacy-model. Plain and full macOS syncs installed en-core-web-sm 3.8.0. Verified offline bm_george speech, lock hash and wheel metadata. Plain sync can still remove Kokoro. Use the full voice, dev, framework-comparison and server extras for the scheduler.
+
+Installed cached en_core_web_sm 3.8.0 in the repo venv and restarted launchd after the scheduler stalled. Verified the Dec 20 manual digest and 41.5 seconds of non-silent Kokoro audio. Next digest due Dec 21 at 07:00 IST.
+
+Confirmed Claude Code marketplace configuration and Codex CLI automatic review option. F-034 remains unchanged.
+
+## Previous session (2026-12-06): F-034 recursive harness in progress
 
 - **F-034 is `implemented`.** AC-004 pass (67 harness2 tests). AC-001/002/003/005 pending live evidence before `verified`. Design agreed (D-049). Spec and plan are local (gitignored): `docs/superpowers/specs/2026-12-06-recursive-harness-morning-digest-design.md`, `docs/superpowers/plans/2026-12-06-recursive-harness-morning-digest.md`.
 - Branch: `feature/recursive-harness-morning-digest` (from detached `24fe89a5`).
@@ -173,3 +183,7 @@ None this session.
 ## Next session — start here
 
 F-025 is blocked on security.sh (gitleaks fixture on main) and architecture-review.sh (tools→agents WhatsApp import, dual section path, missing button_texts). Fix those, rerun the two gates, and only then mark F-025 verified. F-026 and "text me the digest" are still later.
+
+GitHub MCP check (2026-12-20) — OAuth registration failed and the configured header returned HTTP 401. Credentials unchanged.
+
+2026-12-20 — Unstaged local agent files and verified both ignore rules.

@@ -340,3 +340,37 @@ None.
 - Branch: feature/recursive-harness-morning-digest
 
 **Next**: Final branch review; optional hard gates; live `jarvis harness2 run --dry-night` for remaining ACs.
+
+## 2026-12-20 — Claude Code marketplace lookup
+
+`claude plugin marketplace list` confirmed both Anthropic sources. No plugin changes.
+
+## 2026-12-20 — Morning digest recovery
+
+Installed cached en_core_web_sm 3.8.0 in the repo venv and restarted launchd after the scheduler stalled. Verified the Dec 20 manual digest and 41.5 seconds of non-silent Kokoro audio. Next digest due Dec 21 at 07:00 IST. An exact uv sync may remove the unpinned model. Scheduler status returned running and the overdue slot was recorded as missed. Ran jarvis digest --fresh --text-only and verified the new database record and WAV with soundfile.
+
+## 2026-12-20 — Digest model dependency review
+
+Model pin design pending explicit agreement. Proposed a Darwin-only default dev dependency for en-core-web-sm 3.8.0 with an official uv source. Verified that Explosion publishes checksum_whl in the model metadata. No dependency files changed yet.
+
+## 2026-12-20 — Codex terminal lookup
+
+Confirmed --approve-for-me in Codex CLI 0.179.0. No configuration changes.
+
+## 2026-12-20 — Digest model pin
+
+F-035 (D-050) approved and implemented on fix/pin-digest-spacy-model. Plain and full macOS syncs installed en-core-web-sm 3.8.0. Verified offline bm_george speech, lock hash and wheel metadata. Plain sync can still remove Kokoro. Use the full voice, dev, framework-comparison and server extras for the scheduler.
+
+Integration passed after the Rust build. Smoke, architecture review and harness validation passed. All five unit failures reproduced after removing the model from the isolated environment. Security flagged setuptools and one history finding. Lint reported 80 errors. Headless review could not fetch metadata, which we independently verified. F-035 remains blocked on repository gates.
+
+## 2026-12-20 — Harness² scheduler check
+
+Harness² status check on Dec 20 confirmed a scheduled catch-up skipped for lack of a digest within seven days. The new digest qualifies for Dec 21 at 02:00 IST. No night run triggered or active tree changed during this check.
+
+## 2026-12-20 — GitHub MCP login
+
+GitHub declined dynamic client registration. The existing header returned HTTP 401 during initialization. No configuration changes.
+
+## 2026-12-20 — Local agent files
+
+Updated .gitignore and unstaged nine additions. Git reports both directories as ignored.

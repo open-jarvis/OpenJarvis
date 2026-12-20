@@ -2030,6 +2030,79 @@
       },
       "blocker": null,
       "note": "Spec: docs/superpowers/specs/2026-12-06-recursive-harness-morning-digest-design.md; Plan: docs/superpowers/plans/2026-12-06-recursive-harness-morning-digest.md | Tasks 1-14 implemented on feature/recursive-harness-morning-digest; AC-004 evidenced 2026-12-06T12:07:11Z. Remaining ACs need live/manual checks before verified."
+    },
+    {
+      "id": "F-035",
+      "title": "Retain the English digest model on macOS",
+      "description": "Keep the model available to Kokoro after uv sync.",
+      "priority": "required",
+      "dependencies": [],
+      "status": "blocked",
+      "design": {
+        "status": "agreed",
+        "risk": "escalated",
+        "summary": "Pin en-core-web-sm 3.8.0 in the Darwin default dev group with the official wheel and verified lock hash.",
+        "open_questions": [],
+        "decision_refs": [
+          "D-050"
+        ]
+      },
+      "acceptance_criteria": [
+        {
+          "id": "AC-001",
+          "statement": "Plain macOS uv sync retains model 3.8.0.",
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "uv sync --locked && \"$UV_PROJECT_ENVIRONMENT/bin/python\" -c 'import importlib.metadata as m; assert m.version(\"en-core-web-sm\")==\"3.8.0\"; print(\"plain sync installed model 3.8.0\")'",
+              "exit_code": 0,
+              "timestamp": "2026-12-20T10:09:42Z",
+              "output_ref": "Isolated macOS UV_PROJECT_ENVIRONMENT, model 3.8.0 installed."
+            }
+          ]
+        },
+        {
+          "id": "AC-002",
+          "statement": "Full voice sync loads the model and synthesizes offline with bm_george.",
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "uv sync --locked --extra voice --extra dev --extra framework-comparison --extra server && HF_HUB_OFFLINE=1 \"$UV_PROJECT_ENVIRONMENT/bin/python\" - <<'PY'\nimport spacy, tomllib,io,soundfile,numpy\nfrom openjarvis.speech.kokoro_tts import KokoroTTSBackend\nmodel=next(p for p in tomllib.load(open('uv.lock','rb'))['package'] if p['name']=='en-core-web-sm')\nassert model['wheels'][0]['hash']=='sha256:1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85'\nassert spacy.load('en_core_web_sm').meta['version']=='3.8.0'\na=KokoroTTSBackend(device='cpu').synthesize('Good morning.',voice_id='bm_george')\nsamples,rate=soundfile.read(io.BytesIO(a.audio))\nassert numpy.max(numpy.abs(samples))>0.001\nprint('full sync hash, model OK, speech seconds',len(samples)/rate)\nPY",
+              "exit_code": 0,
+              "timestamp": "2026-12-20T10:09:42Z",
+              "output_ref": "Isolated macOS environment loaded en_core_web_sm and produced 1.725 seconds of non-silent audio."
+            }
+          ]
+        },
+        {
+          "id": "AC-003",
+          "statement": "Locked wheel matches the official checksum and published metadata excludes the model.",
+          "status": "pass",
+          "evidence": [
+            {
+              "type": "command",
+              "command": "uv lock --check && uv build --wheel --out-dir \"$d/dist\" && \"$UV_PROJECT_ENVIRONMENT/bin/python\" - \"$d\" <<'PY'\nimport zipfile,sys,pathlib\nwith zipfile.ZipFile(next((pathlib.Path(sys.argv[1])/'dist').glob('*.whl'))) as z:\n meta=z.read(next(n for n in z.namelist() if n.endswith('.dist-info/METADATA'))).lower().replace(b'_',b'-')\n assert b'en-core-web-sm' not in meta\n print('wheel metadata OK')\nPY",
+              "exit_code": 0,
+              "timestamp": "2026-12-20T10:09:04Z",
+              "output_ref": "Darwin dev-only pin 3.8.0. No project or extra dependency. SHA-256 1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85 matches Explosion checksum_whl. Built wheel METADATA excludes en-core-web-sm."
+            }
+          ]
+        }
+      ],
+      "verification": {
+        "commands": [
+          "uv lock --check",
+          "uv sync --locked",
+          "uv sync --locked --extra voice --extra dev --extra framework-comparison --extra server",
+          "uv build --wheel --out-dir \"$d/dist\""
+        ],
+        "manual_checks": [],
+        "last_verified_at": null
+      },
+      "blocker": "Unit gate failed 5 tests covering CLI UTF-8 and NumPy imports, device selection and two PEARL cases. Security failed on setuptools advisories and historical gitleaks findings. Resolve these failures and rerun test and security gates.",
+      "note": "All three pin acceptance checks passed on macOS. For reproduction set d to a temporary directory and UV_PROJECT_ENVIRONMENT to its venv subdirectory. Unit tests had 10662 passes and 88 skips. Integration passed after building the Rust extension (50 passed, 7 skipped). Smoke, architecture review and harness validation passed. Lint reported 80 findings. Headless review fetch was blocked. Static code and security reviewers found no pin defects. The model uses an official release outside PyPI."
     }
   ]
 }

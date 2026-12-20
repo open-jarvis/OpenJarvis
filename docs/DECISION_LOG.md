@@ -469,3 +469,12 @@ Entry format:
 - **Supersedes:** none
 - **Recorded in:** feature_list.json F-034; docs/superpowers/specs/2026-12-06-recursive-harness-morning-digest-design.md
 
+
+## D-050 — Keep the English digest model through macOS syncs
+
+- **Date:** 2026-12-20
+- **Scope:** feature F-035
+- **Premise:** The scheduler stalled when Kokoro tried to download a missing English model under launchd. A voice-only pin would disappear on plain uv sync. The developer accepted the extra download for Mac developers to keep the model installed without changing published dependencies.
+- **Decision:** Pin en-core-web-sm 3.8.0 in the default macOS dev group and lock the official Explosion wheel against its published checksum.
+- **Supersedes:** none
+- **Recorded in:** F-035
