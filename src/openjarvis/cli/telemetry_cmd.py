@@ -200,7 +200,7 @@ def export(fmt: str, output_path: str | None) -> None:
             text = buf.getvalue()
 
         if output_path:
-            with open(output_path, "w") as fh:
+            with open(output_path, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
             click.echo(f"Exported {len(records)} records to {output_path}")
         else:
