@@ -1,0 +1,8 @@
+# Apple's newer linker can emit a misaligned symbol string pool for cdylibs
+# using the classic dyld-info format. Chained fixups avoid the malformed layout
+# seen when importing the OpenJarvis Rust extension on macOS.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-fixup_chains"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-arg=-Wl,-fixup_chains"]
