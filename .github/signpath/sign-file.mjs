@@ -16,11 +16,13 @@ function stagedPath(source, env) {
     .replaceAll('\\', '/');
 }
 
-function isUpstreamNsisPlugin(source, env) {
-  if (!env.GITHUB_WORKSPACE || !upstreamNsisPlugins.has(basename(source).toLowerCase())) {
-    return false;
+function isUpstreamInstallerPlugin(source, env) {
+  const staged = stagedPath(source, env);
+  if (/^(?:x86_64-pc-windows-msvc\/)?release\/wix\/x64\/wix\/Wix(?:UI|Util)Extension\.dll$/i.test(staged)) {
+    return true;
   }
-  return /^(?:(?:x86_64|aarch64)-pc-windows-msvc\/)?release\/nsis\/(?:x64|arm64)\/Plugins\/x86-unicode\/[^/]+$/i.test(stagedPath(source, env));
+  return upstreamNsisPlugins.has(basename(source).toLowerCase()) &&
+    /^(?:(?:x86_64|aarch64)-pc-windows-msvc\/)?release\/nsis\/(?:x64|arm64)\/Plugins\/x86-unicode\/[^/]+$/i.test(staged);
 }
 
 // Tauri calls this hook for the app, the NSIS uninstaller, and the installers.
@@ -39,10 +41,10 @@ export async function signFile(path, {
   if (!statSync(source).isFile()) {
     throw new Error(`Expected a Windows executable or MSI: ${source}`);
   }
-  // Tauri also invokes this hook for copied upstream NSIS/Tauri plugins.
+  // Tauri also invokes this hook for copied upstream NSIS and WiX plugins.
   // Foundation certificates may sign our own binaries, so retain those DLLs
   // byte-for-byte. Other DLLs and unexpected staging paths remain errors.
-  if (isUpstreamNsisPlugin(source, env)) return;
+  if (isUpstreamInstallerPlugin(source, env)) return;
   if (uninstaller && readFileSync(source).subarray(0, 2).toString() !== 'MZ') {
     throw new Error('Expected a PE executable for the temporary NSIS uninstaller');
   }

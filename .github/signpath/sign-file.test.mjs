@@ -104,12 +104,14 @@ test('a failed GitHub artifact upload prevents a signing request', async (t) => 
   assert.equal(f.counts().verifications, 0);
 });
 
-test('retains upstream NSIS plugins without submitting or modifying them', async (t) => {
+test('retains upstream NSIS and WiX plugins without submitting or modifying them', async (t) => {
   const f = fixture(t);
   for (const staged of [
     'release/nsis/x64/Plugins/x86-unicode/NSISdl.dll',
     'x86_64-pc-windows-msvc/release/nsis/x64/Plugins/x86-unicode/nsis_tauri_utils.dll',
     'aarch64-pc-windows-msvc/release/nsis/arm64/Plugins/x86-unicode/System.dll',
+    'release/wix/x64/wix/WixUtilExtension.dll',
+    'x86_64-pc-windows-msvc/release/wix/x64/wix/WixUIExtension.dll',
   ]) {
     const plugin = join(f.folder, 'frontend/src-tauri/target', staged);
     mkdirSync(dirname(plugin), { recursive: true });
@@ -126,6 +128,10 @@ test('rejects other DLLs and plugin names outside the upstream staging directory
     'System.dll',
     'frontend/src-tauri/target/release/openjarvis.dll',
     'frontend/src-tauri/target/release/nsis/x64/Plugins/x86-unicode/openjarvis.dll',
+    'frontend/src-tauri/target/release/nsis/x64/Plugins/x86-unicode/WixUIExtension.dll',
+    'frontend/src-tauri/target/release/wix/x64/wix/System.dll',
+    'frontend/src-tauri/target/release/wix/x64/wix/UnrecognizedExtension.dll',
+    'frontend/src-tauri/target/release/WixUtilExtension.dll',
     'other-project/target/release/nsis/x64/Plugins/x86-unicode/NSISdl.dll',
   ]) {
     const dll = join(f.folder, staged);

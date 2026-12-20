@@ -100,8 +100,8 @@ validation.
 ## Scope
 
 The signing hook covers first-party desktop binaries and the EXE/MSI installers.
-It preserves third-party files distributed with Ollama and the five known
-NSIS/Tauri plugin DLLs copied into Tauri's release staging directories. Those
+It preserves third-party files distributed with Ollama, the five known NSIS/Tauri
+plugins, and the WiX UI and Util extensions in their release staging directories. Those
 plugins are included in the signed installer without being re-signed using our
 project's certificate. Other DLLs, including plugin names outside those staging
 directories, fail the hook. Shipping a prebuilt,
