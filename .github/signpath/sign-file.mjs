@@ -1,11 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
-import { basename, dirname, extname, join, resolve } from 'node:path';
+import { basename, dirname, extname, join, relative, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DefaultArtifactClient } from '@actions/artifact';
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
+const upstreamNsisPlugins = new Set([
+  'nsisdl.dll', 'startmenu.dll', 'system.dll', 'nsdialogs.dll', 'nsis_tauri_utils.dll',
+]);
+
+function isUpstreamNsisPlugin(source, env) {
+  if (!env.GITHUB_WORKSPACE || !upstreamNsisPlugins.has(basename(source).toLowerCase())) {
+    return false;
+  }
+  const targetDirectory = resolve(env.GITHUB_WORKSPACE, 'frontend/src-tauri/target');
+  const stagedPath = relative(targetDirectory, source).replaceAll('\\', '/');
+  return /^(?:(?:x86_64|aarch64)-pc-windows-msvc\/)?release\/nsis\/(?:x64|arm64)\/Plugins\/x86-unicode\/[^/]+$/i.test(stagedPath);
+}
 
 // Tauri calls this hook for the app, the NSIS uninstaller, and the installers.
 // Each request uses a GitHub-hosted artifact so SignPath can verify its origin.
@@ -15,7 +27,14 @@ export async function signFile(path, {
   run = spawnSync,
 } = {}) {
   const source = resolve(path);
-  if (!['.exe', '.msi'].includes(extname(source).toLowerCase()) || !statSync(source).isFile()) {
+  if (!statSync(source).isFile()) {
+    throw new Error(`Expected a Windows executable or MSI: ${source}`);
+  }
+  // Tauri also invokes this hook for copied upstream NSIS/Tauri plugins.
+  // Foundation certificates may sign our own binaries, so retain those DLLs
+  // byte-for-byte. Other DLLs and unexpected staging paths remain errors.
+  if (isUpstreamNsisPlugin(source, env)) return;
+  if (!['.exe', '.msi'].includes(extname(source).toLowerCase())) {
     throw new Error(`Expected a Windows executable or MSI: ${source}`);
   }
   for (const name of [

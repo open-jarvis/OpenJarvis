@@ -95,7 +95,10 @@ validation.
 ## Scope
 
 The signing hook covers first-party desktop binaries and the EXE/MSI installers.
-It preserves third-party files distributed with Ollama. Shipping a prebuilt,
+It preserves third-party files distributed with Ollama and the five known
+NSIS/Tauri plugin DLLs copied into Tauri's release staging directories. Those
+plugins are included in the signed installer without being re-signed using our
+project's certificate. Other DLLs or unexpected paths fail the hook. Shipping a prebuilt,
 signed Python/Rust backend is separate work because current installations still
 build that backend from source.
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { signFile } from './sign-file.mjs';
 
@@ -20,6 +20,7 @@ function fixture(t) {
     SIGNPATH_PRODUCT_VERSION: '1.2.3',
     SIGNPATH_ACTION_DIRECTORY: folder,
     GITHUB_TOKEN: 'test-github-token',
+    GITHUB_WORKSPACE: folder,
     RUNNER_TEMP: folder,
   };
   let uploads = 0;
@@ -91,4 +92,37 @@ test('a failed GitHub artifact upload prevents a signing request', async (t) => 
   const artifactClient = { async uploadArtifact() { return {}; } };
   await assert.rejects(signFile(f.source, { ...f, artifactClient }), /artifact ID/);
   assert.equal(f.counts().verifications, 0);
+});
+
+test('retains upstream NSIS plugins without submitting or modifying them', async (t) => {
+  const f = fixture(t);
+  for (const staged of [
+    'release/nsis/x64/Plugins/x86-unicode/NSISdl.dll',
+    'x86_64-pc-windows-msvc/release/nsis/x64/Plugins/x86-unicode/nsis_tauri_utils.dll',
+    'aarch64-pc-windows-msvc/release/nsis/arm64/Plugins/x86-unicode/System.dll',
+  ]) {
+    const plugin = join(f.folder, 'frontend/src-tauri/target', staged);
+    mkdirSync(dirname(plugin), { recursive: true });
+    writeFileSync(plugin, 'upstream plugin bytes');
+    await signFile(plugin, f);
+    assert.equal(readFileSync(plugin, 'utf8'), 'upstream plugin bytes');
+  }
+  assert.deepEqual(f.counts(), { uploads: 0, verifications: 0 });
+});
+
+test('rejects other DLLs and plugin names outside the upstream staging directory', async (t) => {
+  const f = fixture(t);
+  for (const staged of [
+    'System.dll',
+    'frontend/src-tauri/target/release/openjarvis.dll',
+    'frontend/src-tauri/target/release/nsis/x64/Plugins/x86-unicode/openjarvis.dll',
+    'other-project/target/release/nsis/x64/Plugins/x86-unicode/NSISdl.dll',
+  ]) {
+    const dll = join(f.folder, staged);
+    mkdirSync(dirname(dll), { recursive: true });
+    writeFileSync(dll, 'unchanged DLL bytes');
+    await assert.rejects(signFile(dll, f), /Expected a Windows executable or MSI/);
+    assert.equal(readFileSync(dll, 'utf8'), 'unchanged DLL bytes');
+  }
+  assert.deepEqual(f.counts(), { uploads: 0, verifications: 0 });
 });

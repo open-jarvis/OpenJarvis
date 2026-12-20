@@ -31,8 +31,9 @@ in SignPath's hardware security module and are not available to CI runners.
 
 The build verifies the returned Windows signature, certificate thumbprint, and
 timestamp before using a signed file. Tauri updater signatures are generated
-after Authenticode signing. Third-party binaries, including Ollama, retain their
-upstream signatures; OpenJarvis does not sign them with its project certificate.
+after Authenticode signing. Third-party binaries, including Ollama and NSIS/Tauri
+plugins, retain their upstream bytes and any existing signatures; OpenJarvis does
+not sign them with its project certificate.
 
 ## Privacy
 
