@@ -1,7 +1,13 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { Alert, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import * as FileSystem from 'expo-file-system/legacy';
+import { createAudioPlayer, type AudioPlayer } from 'expo-audio';
+import { encode } from 'base64-arraybuffer';
 import { StatusBar } from 'expo-status-bar';
+
+const ELEVENLABS_VOICE_ID = '7b9mYhmnp0y2qSH1FnBL';
+const ELEVENLABS_MODEL_ID = 'eleven_multilingual_v2';
 
 type Message = { id: string; role: 'assistant' | 'user'; text: string };
 
@@ -13,6 +19,44 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [openAiKey, setOpenAiKey] = useState('');
   const [geminiKey, setGeminiKey] = useState('');
+  const [elevenLabsKey, setElevenLabsKey] = useState('');
+  const [speaking, setSpeaking] = useState(false);
+  const playerRef = useRef<AudioPlayer | null>(null);
+
+  const speakWithJarvisVoice = async (text: string) => {
+    const apiKey = await SecureStore.getItemAsync('elevenlabs_api_key');
+    if (!apiKey) {
+      Alert.alert('ElevenLabs key required', 'Open Settings and save your ElevenLabs API key to test Jarvis voice.');
+      return;
+    }
+    try {
+      setSpeaking(true);
+      const response = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE_ID}?output_format=mp3_44100_128`,
+        {
+          method: 'POST',
+          headers: { 'xi-api-key': apiKey, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, model_id: ELEVENLABS_MODEL_ID })
+        }
+      );
+      if (!response.ok) {
+        const detail = await response.text();
+        throw new Error(`ElevenLabs error (${response.status}): ${detail.slice(0, 220)}`);
+      }
+      const audioBuffer = await response.arrayBuffer();
+      const base64Audio = encode(audioBuffer);
+      const fileUri = `${FileSystem.cacheDirectory}jarvis-voice-${Date.now()}.mp3`;
+      await FileSystem.writeAsStringAsync(fileUri, base64Audio, { encoding: FileSystem.EncodingType.Base64 });
+      playerRef.current?.remove();
+      playerRef.current?.release();
+      playerRef.current = createAudioPlayer({ uri: fileUri });
+      playerRef.current.play();
+    } catch (error) {
+      Alert.alert('Voice playback failed', error instanceof Error ? error.message : 'Could not generate speech.');
+    } finally {
+      setSpeaking(false);
+    }
+  };
 
   const sendMessage = () => {
     const text = draft.trim();
@@ -29,10 +73,12 @@ export default function App() {
     try {
       if (openAiKey.trim()) await SecureStore.setItemAsync('openai_api_key', openAiKey.trim());
       if (geminiKey.trim()) await SecureStore.setItemAsync('gemini_api_key', geminiKey.trim());
+      if (elevenLabsKey.trim()) await SecureStore.setItemAsync('elevenlabs_api_key', elevenLabsKey.trim());
       setOpenAiKey('');
       setGeminiKey('');
+      setElevenLabsKey('');
       setSettingsOpen(false);
-      Alert.alert('Saved', 'Keys stored securely on this device.');
+      Alert.alert('Saved', 'Provider keys stored securely on this device.');
     } catch {
       Alert.alert('Error', 'Secure storage was unavailable. Try again on your Android device.');
     }
@@ -48,15 +94,20 @@ export default function App() {
         </View>
         {settingsOpen ? (
           <View style={s.panel}>
-            <Text style={s.panelTitle}>AI provider keys</Text>
-            <Text style={s.muted}>Stored with Android secure storage. Never commit API keys to GitHub.</Text>
+            <Text style={s.panelTitle}>AI & voice provider keys</Text>
+            <Text style={s.muted}>Keys are stored in Android secure storage. Never commit API keys to GitHub.</Text>
             <TextInput style={s.input} placeholder="OpenAI API key" placeholderTextColor="#8290a5" value={openAiKey} onChangeText={setOpenAiKey} secureTextEntry autoCapitalize="none" />
             <TextInput style={s.input} placeholder="Gemini API key" placeholderTextColor="#8290a5" value={geminiKey} onChangeText={setGeminiKey} secureTextEntry autoCapitalize="none" />
-            <Pressable accessibilityRole="button" style={s.send} onPress={saveKeys}><Text style={s.sendText}>Save securely</Text></Pressable>
+            <TextInput style={s.input} placeholder="ElevenLabs API key" placeholderTextColor="#8290a5" value={elevenLabsKey} onChangeText={setElevenLabsKey} secureTextEntry autoCapitalize="none" />
+            <Text style={s.muted}>Selected ElevenLabs voice: {ELEVENLABS_VOICE_ID}</Text>
+            <View style={s.actions}>
+              <Pressable accessibilityRole="button" style={s.outline} onPress={() => speakWithJarvisVoice('Hello! I am Jarvis. Namaskar, mi tumcha AI assistant aahe.')}><Text style={s.light}>{speaking ? 'Generating...' : 'Test Jarvis voice'}</Text></Pressable>
+              <Pressable accessibilityRole="button" style={s.send} onPress={saveKeys}><Text style={s.sendText}>Save securely</Text></Pressable>
+            </View>
           </View>
         ) : (
           <>
-            <View style={s.status}><View style={s.dot}/><View style={{flex:1}}><Text style={s.light}>App scaffold ready</Text><Text style={s.muted}>AI connection pending</Text></View><Text style={s.tag}>SETUP</Text></View>
+            <View style={s.status}><View style={s.dot}/><View style={{flex:1}}><Text style={s.light}>App scaffold ready</Text><Text style={s.muted}>ElevenLabs voice configured · API key pending</Text></View><Text style={s.tag}>SETUP</Text></View>
             <ScrollView style={s.chat} contentContainerStyle={{gap:12,paddingVertical:8}}>
               {messages.map((m) => <View key={m.id} style={[s.bubble, m.role === 'user' ? s.user : s.assistant]}>
                 <Text style={s.role}>{m.role === 'user' ? 'YOU' : 'JARVIS'}</Text><Text style={s.message}>{m.text}</Text>
@@ -66,7 +117,7 @@ export default function App() {
               <TextInput style={s.textbox} placeholder="Message Jarvis..." placeholderTextColor="#8290a5" value={draft} onChangeText={setDraft} multiline maxLength={4000} />
               <Pressable accessibilityRole="button" style={s.send} onPress={sendMessage}><Text style={s.sendText}>Send</Text></Pressable>
             </View>
-            <Text style={s.foot}>Wake word, voice, Qwen offline mode and phone controls are not enabled yet.</Text>
+            <Text style={s.foot}>ElevenLabs voice test is wired. AI replies, live speech input, wake word, Qwen offline mode and phone controls are still pending.</Text>
           </>
         )}
       </View>
@@ -88,5 +139,6 @@ const s = StyleSheet.create({
   textbox:{flex:1,color:'#f4f7ff',fontSize:14,maxHeight:110,minHeight:42,paddingHorizontal:8,paddingVertical:10},
   send:{minHeight:44,borderRadius:12,backgroundColor:'#3978df',paddingHorizontal:16,alignItems:'center',justifyContent:'center'},sendText:{color:'#fff',fontWeight:'700'},
   foot:{color:'#77869c',fontSize:10,textAlign:'center',marginTop:10,lineHeight:15},panel:{backgroundColor:'#111c2d',borderWidth:1,borderColor:'#2a3b56',borderRadius:18,padding:16,gap:12},
-  panelTitle:{color:'#f4f7ff',fontSize:18,fontWeight:'700'},input:{minHeight:48,borderRadius:12,borderWidth:1,borderColor:'#344761',backgroundColor:'#0b1422',color:'#fff',paddingHorizontal:13}
+  panelTitle:{color:'#f4f7ff',fontSize:18,fontWeight:'700'},input:{minHeight:48,borderRadius:12,borderWidth:1,borderColor:'#344761',backgroundColor:'#0b1422',color:'#fff',paddingHorizontal:13},
+  actions:{flexDirection:'row',justifyContent:'space-between',alignItems:'center',gap:8}
 });
