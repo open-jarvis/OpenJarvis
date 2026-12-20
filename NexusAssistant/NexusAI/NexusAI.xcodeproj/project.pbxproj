@@ -1,0 +1,564 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 110;
+	objects = {
+
+/* Begin PBXContainerItemProxy section */
+		AC3F3D1D30BBE8890089B311 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AC3F3D0530BBE8870089B311 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AC3F3D0C30BBE8870089B311;
+			remoteInfo = NexusAI;
+		};
+		AC3F3D2730BBE8890089B311 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = AC3F3D0530BBE8870089B311 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = AC3F3D0C30BBE8870089B311;
+			remoteInfo = NexusAI;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		AC3F3D0D30BBE8870089B311 /* NexusAI.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = NexusAI.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		AC3F3D1C30BBE8890089B311 /* NexusAITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NexusAITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		AC3F3D2630BBE8890089B311 /* NexusAIUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = NexusAIUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		AC3F3D0F30BBE8870089B311 /* NexusAI */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = NexusAI;
+			sourceTree = "<group>";
+		};
+		AC3F3D1F30BBE8890089B311 /* NexusAITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = NexusAITests;
+			sourceTree = "<group>";
+		};
+		AC3F3D2930BBE8890089B311 /* NexusAIUITests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = NexusAIUITests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		AC3F3D0A30BBE8870089B311 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
+		AC3F3D1930BBE8890089B311 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
+		AC3F3D2330BBE8890089B311 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		AC3F3D0430BBE8870089B311 = {
+			isa = PBXGroup;
+			children = (
+				AC3F3D0F30BBE8870089B311 /* NexusAI */,
+				AC3F3D1F30BBE8890089B311 /* NexusAITests */,
+				AC3F3D2930BBE8890089B311 /* NexusAIUITests */,
+				AC3F3D0E30BBE8870089B311 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AC3F3D0E30BBE8870089B311 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				AC3F3D0D30BBE8870089B311 /* NexusAI.app */,
+				AC3F3D1C30BBE8890089B311 /* NexusAITests.xctest */,
+				AC3F3D2630BBE8890089B311 /* NexusAIUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		AC3F3D0C30BBE8870089B311 /* NexusAI */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AC3F3D2E30BBE8890089B311 /* Build configuration list for PBXNativeTarget "NexusAI" */;
+			buildPhases = (
+				AC3F3D0930BBE8870089B311 /* Sources */,
+				AC3F3D0A30BBE8870089B311 /* Frameworks */,
+				AC3F3D0B30BBE8870089B311 /* Resources */,
+			);
+			buildRules = (
+			);
+			fileSystemSynchronizedGroups = (
+				AC3F3D0F30BBE8870089B311 /* NexusAI */,
+			);
+			name = NexusAI;
+			productName = NexusAI;
+			productReference = AC3F3D0D30BBE8870089B311 /* NexusAI.app */;
+			productType = "com.apple.product-type.application";
+		};
+		AC3F3D1B30BBE8890089B311 /* NexusAITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AC3F3D3130BBE8890089B311 /* Build configuration list for PBXNativeTarget "NexusAITests" */;
+			buildPhases = (
+				AC3F3D1830BBE8890089B311 /* Sources */,
+				AC3F3D1930BBE8890089B311 /* Frameworks */,
+				AC3F3D1A30BBE8890089B311 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AC3F3D1E30BBE8890089B311 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				AC3F3D1F30BBE8890089B311 /* NexusAITests */,
+			);
+			name = NexusAITests;
+			productName = NexusAITests;
+			productReference = AC3F3D1C30BBE8890089B311 /* NexusAITests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		AC3F3D2530BBE8890089B311 /* NexusAIUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AC3F3D3430BBE8890089B311 /* Build configuration list for PBXNativeTarget "NexusAIUITests" */;
+			buildPhases = (
+				AC3F3D2230BBE8890089B311 /* Sources */,
+				AC3F3D2330BBE8890089B311 /* Frameworks */,
+				AC3F3D2430BBE8890089B311 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				AC3F3D2830BBE8890089B311 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				AC3F3D2930BBE8890089B311 /* NexusAIUITests */,
+			);
+			name = NexusAIUITests;
+			productName = NexusAIUITests;
+			productReference = AC3F3D2630BBE8890089B311 /* NexusAIUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		AC3F3D0530BBE8870089B311 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2700;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					AC3F3D0C30BBE8870089B311 = {
+						CreatedOnToolsVersion = 27.0;
+					};
+					AC3F3D1B30BBE8890089B311 = {
+						CreatedOnToolsVersion = 27.0;
+						TestTargetID = AC3F3D0C30BBE8870089B311;
+					};
+					AC3F3D2530BBE8890089B311 = {
+						CreatedOnToolsVersion = 27.0;
+						TestTargetID = AC3F3D0C30BBE8870089B311;
+					};
+				};
+			};
+			buildConfigurationList = AC3F3D0830BBE8870089B311 /* Build configuration list for PBXProject "NexusAI" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AC3F3D0430BBE8870089B311;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AC3F3D0E30BBE8870089B311 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				AC3F3D0C30BBE8870089B311 /* NexusAI */,
+				AC3F3D1B30BBE8890089B311 /* NexusAITests */,
+				AC3F3D2530BBE8890089B311 /* NexusAIUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		AC3F3D0B30BBE8870089B311 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+		AC3F3D1A30BBE8890089B311 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+		AC3F3D2430BBE8890089B311 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AC3F3D0930BBE8870089B311 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
+		AC3F3D1830BBE8890089B311 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
+		AC3F3D2230BBE8890089B311 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		AC3F3D1E30BBE8890089B311 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AC3F3D0C30BBE8870089B311 /* NexusAI */;
+			targetProxy = AC3F3D1D30BBE8890089B311 /* PBXContainerItemProxy */;
+		};
+		AC3F3D2830BBE8890089B311 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = AC3F3D0C30BBE8870089B311 /* NexusAI */;
+			targetProxy = AC3F3D2730BBE8890089B311 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		AC3F3D2C30BBE8890089B311 /* Debug configuration for PBXProject "NexusAI" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		AC3F3D2D30BBE8890089B311 /* Release configuration for PBXProject "NexusAI" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		AC3F3D2F30BBE8890089B311 /* Debug configuration for PBXNativeTarget "NexusAI" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Config/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Nexus;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Nexus connects to your Ollama server on your private network or Tailscale tailnet.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Attach photos to send to vision-capable models.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UIUserInterfaceStyle = Dark;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "nexus-assistant.NexusAI";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		AC3F3D3030BBE8890089B311 /* Release configuration for PBXNativeTarget "NexusAI" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Config/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = Nexus;
+				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Nexus connects to your Ollama server on your private network or Tailscale tailnet.";
+				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "Attach photos to send to vision-capable models.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UIUserInterfaceStyle = Dark;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "nexus-assistant.NexusAI";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		AC3F3D3230BBE8890089B311 /* Debug configuration for PBXNativeTarget "NexusAITests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "nexus-assistant.NexusAITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NexusAI.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/NexusAI";
+			};
+			name = Debug;
+		};
+		AC3F3D3330BBE8890089B311 /* Release configuration for PBXNativeTarget "NexusAITests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "nexus-assistant.NexusAITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/NexusAI.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/NexusAI";
+			};
+			name = Release;
+		};
+		AC3F3D3530BBE8890089B311 /* Debug configuration for PBXNativeTarget "NexusAIUITests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "nexus-assistant.NexusAIUITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = NexusAI;
+			};
+			name = Debug;
+		};
+		AC3F3D3630BBE8890089B311 /* Release configuration for PBXNativeTarget "NexusAIUITests" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 4;
+				DEVELOPMENT_TEAM = 3WJPF22UZ2;
+				GENERATE_INFOPLIST_FILE = YES;
+				MARKETING_VERSION = 1.3;
+				PRODUCT_BUNDLE_IDENTIFIER = "nexus-assistant.NexusAIUITests";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				STRING_CATALOG_GENERATE_SYMBOLS = NO;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = NexusAI;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		AC3F3D0830BBE8870089B311 /* Build configuration list for PBXProject "NexusAI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC3F3D2C30BBE8890089B311 /* Debug configuration for PBXProject "NexusAI" */,
+				AC3F3D2D30BBE8890089B311 /* Release configuration for PBXProject "NexusAI" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		AC3F3D2E30BBE8890089B311 /* Build configuration list for PBXNativeTarget "NexusAI" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC3F3D2F30BBE8890089B311 /* Debug configuration for PBXNativeTarget "NexusAI" */,
+				AC3F3D3030BBE8890089B311 /* Release configuration for PBXNativeTarget "NexusAI" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		AC3F3D3130BBE8890089B311 /* Build configuration list for PBXNativeTarget "NexusAITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC3F3D3230BBE8890089B311 /* Debug configuration for PBXNativeTarget "NexusAITests" */,
+				AC3F3D3330BBE8890089B311 /* Release configuration for PBXNativeTarget "NexusAITests" */,
+			);
+			defaultConfigurationName = Release;
+		};
+		AC3F3D3430BBE8890089B311 /* Build configuration list for PBXNativeTarget "NexusAIUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				AC3F3D3530BBE8890089B311 /* Debug configuration for PBXNativeTarget "NexusAIUITests" */,
+				AC3F3D3630BBE8890089B311 /* Release configuration for PBXNativeTarget "NexusAIUITests" */,
+			);
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = AC3F3D0530BBE8870089B311 /* Project object */;
+	validationLevel = 1;
+}

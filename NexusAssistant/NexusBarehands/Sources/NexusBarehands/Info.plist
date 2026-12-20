@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSCameraUsageDescription</key>
+    <string>barehands needs camera access to track your hands.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>barehands may use microphone for audio input.</string>
+</dict>
+</plist>

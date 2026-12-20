@@ -1,0 +1,14 @@
+# /etc/systemd/system/ollama-warm.service
+# Loads the Nexus chat model right after Ollama starts so the first request is not a cold load.
+[Unit]
+Description=Warm and pin the Nexus chat model in Ollama
+After=ollama.service
+# Follow ollama.service through stop/restart so every Ollama restart re-warms the model.
+PartOf=ollama.service
+
+[Service]
+Type=oneshot
+User=ollama
+Environment=NEXUS_WARM_MODEL=qwen3.5:9b
+ExecStart=/usr/local/bin/ollama-warm.sh
+TimeoutStartSec=420

@@ -1,0 +1,24 @@
+# Kokoro TTS for the Nexus iPhone app (OpenAI-compatible /v1/audio/speech).
+# Deploy on ai-nuc:  docker compose up -d
+# Test:             curl http://localhost:8880/v1/audio/voices
+# In Nexus:         Settings → Voice → Neural voice (server), URL http://100.73.71.29:8880, voice bm_george
+services:
+  kokoro:
+    # CPU build: Kokoro is small and fast on CPU, and this leaves all GPU memory to Ollama.
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    # NVIDIA GPU build (lower latency). Needs the NVIDIA Container Toolkit; swap the image and
+    # uncomment the deploy block below.
+    # image: ghcr.io/remsky/kokoro-fastapi-gpu:latest
+    container_name: kokoro-tts
+    restart: unless-stopped
+    ports:
+      - "8880:8880"
+    environment:
+      - PYTHONUNBUFFERED=1
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
