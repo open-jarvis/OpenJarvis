@@ -59,6 +59,11 @@ def poll_new_messages(
         conn.close()
 
 
+def _escape_applescript(value: str) -> str:
+    """Escape ``value`` for use inside a double-quoted AppleScript literal."""
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def send_imessage(chat_identifier: str, message: str) -> bool:
     """Send an iMessage via AppleScript.
 
@@ -72,12 +77,13 @@ def send_imessage(chat_identifier: str, message: str) -> bool:
     and silently failed on raw phone numbers, returning success while
     no message was actually sent.
     """
-    escaped = message.replace("\\", "\\\\").replace('"', '\\"')
+    recipient = _escape_applescript(chat_identifier)
+    body = _escape_applescript(message)
     script = (
         'tell application "Messages"\n'
         "  set targetService to 1st account whose service type = iMessage\n"
-        f'  set targetBuddy to participant "{chat_identifier}" of targetService\n'
-        f'  send "{escaped}" to targetBuddy\n'
+        f'  set targetBuddy to participant "{recipient}" of targetService\n'
+        f'  send "{body}" to targetBuddy\n'
         "end tell"
     )
     try:

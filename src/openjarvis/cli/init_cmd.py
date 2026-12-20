@@ -90,11 +90,11 @@ def _next_steps_text(engine: str, model: str = "") -> str:
         "vllm": (
             "Next steps:\n"
             "\n"
-            "  1. Install and start vLLM:\n"
+            "  1. In a separate virtual environment, install and start vLLM:\n"
             "     pip install vllm\n"
             "     vllm serve Qwen/Qwen3-4B\n"
             "\n"
-            "  2. Try it out:\n"
+            "  2. In your OpenJarvis environment, try it out:\n"
             '     jarvis ask "Hello"\n'
             "\n"
             "  Run `jarvis doctor` to verify your setup."

@@ -59,6 +59,12 @@ teardown() {
     [ ! -d "$OPENJARVIS_HOME/src/.venv" ]
 }
 
+@test "builds from a shell with an active conda env" {
+    CONDA_PREFIX=/opt/conda CONDA_DEFAULT_ENV=base UV_STUB_EXIT=0 run bash "$SCRIPT"
+    [ "$status" -eq 0 ]
+    grep -Fx "CONDA_PREFIX=" "$UV_STUB_LOG"
+}
+
 @test "reports a failed runtime import and preserves its exit code" {
     touch "$OPENJARVIS_HOME/.state/extension-built"
     PYTHON_STUB_EXIT=7 run bash "$SCRIPT"
