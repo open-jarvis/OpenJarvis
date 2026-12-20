@@ -68,7 +68,7 @@ OpenJarvis is that stack. It is a framework for local-first personal AI, built a
 
     [Download for macOS](https://github.com/open-jarvis/OpenJarvis/releases/latest/download/OpenJarvis_universal.dmg){ .md-button .md-button--primary }
 
-    Also available for [Windows](https://github.com/open-jarvis/OpenJarvis/releases/latest/download/OpenJarvis_x64-setup.exe), [Linux (DEB)](https://github.com/open-jarvis/OpenJarvis/releases/latest/download/OpenJarvis_amd64.deb), and [Linux (RPM)](https://github.com/open-jarvis/OpenJarvis/releases/latest/download/OpenJarvis_x86_64.rpm). See the [Downloads](downloads.md) page for details.
+    Also available for [Windows](https://github.com/open-jarvis/OpenJarvis/releases/latest/download/OpenJarvis_x64-setup.exe), [Linux (DEB)](https://github.com/open-jarvis/OpenJarvis/releases/latest/download/OpenJarvis_amd64.deb), and [Linux (RPM)](https://github.com/open-jarvis/OpenJarvis/releases/latest/download/OpenJarvis_x86_64.rpm). See the [Downloads](downloads.md) page and [Code signing policy](code-signing.md) for details.
 
     The app connects to `http://localhost:8000` automatically.
 

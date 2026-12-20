@@ -88,3 +88,35 @@ def test_sync_updated_min_is_valid_rfc3339_utc(connector, since):
         list(connector.sync(since=since))
 
     assert get.call_args.kwargs["params"]["updatedMin"] == "2026-10-05T01:54:24.261272Z"
+
+
+def test_sync_follows_list_and_task_pages_without_leaking_tokens(connector):
+    responses = [
+        {**_TASK_LISTS_RESPONSE, "nextPageToken": "more-lists"},
+        {"items": [{"id": "a"}], "nextPageToken": "more-tasks"},
+        {"items": [{"id": "b"}]},
+        {"items": [{"id": "list2", "title": "Work"}]},
+        {"items": [{"id": "c"}]},
+    ]
+    with patch(
+        "openjarvis.connectors.google_tasks._tasks_api_get", side_effect=responses
+    ) as get:
+        docs = list(connector.sync(since=datetime(2026, 3, 31)))
+
+    assert [(doc.doc_id, doc.metadata["task_list"]) for doc in docs] == [
+        ("gtasks-a", "My Tasks"),
+        ("gtasks-b", "My Tasks"),
+        ("gtasks-c", "Work"),
+    ]
+    filters = {
+        "showCompleted": "true",
+        "showHidden": "false",
+        "updatedMin": "2026-03-31T00:00:00Z",
+    }
+    assert [(c.args[1], c.kwargs.get("params")) for c in get.call_args_list] == [
+        ("users/@me/lists", {}),
+        ("lists/list1/tasks", filters),
+        ("lists/list1/tasks", {**filters, "pageToken": "more-tasks"}),
+        ("users/@me/lists", {"pageToken": "more-lists"}),
+        ("lists/list2/tasks", filters),
+    ]

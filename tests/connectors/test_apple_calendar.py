@@ -56,6 +56,54 @@ def test_missing_database_is_an_empty_sync(tmp_path):
     assert list(connector.sync()) == []
 
 
+def test_unreadable_calendar_preserves_sync_checkpoint(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    import openjarvis.connectors.apple_calendar as calendar_module
+    from openjarvis.connectors.sync_engine import SyncEngine
+
+    db = tmp_path / "calendar.sqlite"
+    _make_calendar_db(db).close()
+    connector = AppleCalendarConnector(db_path=str(db))
+    with SyncEngine(Mock(), state_db=":memory:") as engine:
+        assert engine.sync(connector) == 0
+        before = engine.get_checkpoint(connector.connector_id)
+        assert before is not None and before["last_sync"] is not None
+
+        monkeypatch.setattr(calendar_module, "_open_db", lambda path: None)
+        with pytest.raises(sqlite3.OperationalError, match="Apple Calendar"):
+            engine.sync(connector)
+
+        after = engine.get_checkpoint(connector.connector_id)
+        assert after is not None
+        assert after["last_sync"] == before["last_sync"]
+        assert after["error"]
+
+
+def test_upcoming_distinguishes_unavailable_from_empty(tmp_path, monkeypatch):
+    import openjarvis.connectors.apple_calendar as calendar_module
+    from openjarvis.tools.apple_calendar import CalendarUpcomingTool
+
+    db = tmp_path / "calendar.sqlite"
+    monkeypatch.setattr(calendar_module, "_CAL_DB", db)
+    tool = CalendarUpcomingTool()
+    assert not tool.execute().success
+
+    _make_calendar_db(db).close()
+    empty = tool.execute()
+    assert empty.success and empty.metadata["count"] == 0
+
+    db.write_bytes(b"not a SQLite database")
+    assert not tool.execute().success
+
+    monkeypatch.setattr(calendar_module, "_open_db", lambda path: None)
+    unavailable = tool.execute()
+    assert not unavailable.success
+    assert "unavailable" in unavailable.content
+
+
 def test_timezone_is_converted_before_display(tmp_path):
     db = tmp_path / "calendar.sqlite"
     conn = _make_calendar_db(db)
