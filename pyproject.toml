@@ -57,6 +57,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Set a security floor in wheel metadata for extras that already depend on
+# Setuptools transitively, including speech and desktop.
 dev = [
     "maturin>=1.12.6",
     "pytest>=8",
@@ -68,8 +70,8 @@ dev = [
     "pre-commit>=3.0",
 ]
 inference-mlx = ["mlx-lm>=0.31.1; sys_platform == 'darwin'"]
-# 0.32 fixes the 0.31 security advisories while retaining the PyTorch 2.13 stack.
-inference-vllm = ["vllm>=0.32.0"]
+# vLLM runs as a separate HTTP server. Suspend inference-vllm while the
+# server package requires setuptools<81 on Python 3.12 and later.
 inference-cloud = [
     "openai>=1.30",
     "anthropic>=0.30",
@@ -86,11 +88,13 @@ tools-search = [
     "ddgs>=9.11.4",
 ]
 memory-faiss = [
+    "setuptools>=84.1.0",
     "faiss-cpu>=1.7",
     "sentence-transformers>=2.2",
     "numpy>=1.24",
 ]
 memory-colbert = [
+    "setuptools>=84.1.0",
     "colbert-ai>=0.2",
     "torch>=2.0",
 ]
@@ -106,6 +110,7 @@ server = [
     "python-docx>=1.1",
 ]
 desktop = [
+    "setuptools>=84.1.0",
     "fastapi>=0.110",
     "uvicorn>=0.30",
     "pydantic>=2.0",
@@ -125,6 +130,7 @@ desktop = [
 # Local neural TTS. Kokoro pulls spacy/misaki for G2P; espeak-ng must also be
 # present on PATH (brew install espeak-ng) for out-of-dictionary words.
 voice = [
+    "setuptools>=84.1.0",
     "kokoro>=0.9",
     "soundfile>=0.12",
     "sounddevice>=0.5",  # play_wav / record_until_silence in speech/voice_io.py
@@ -138,7 +144,10 @@ voice = [
 #       uv pip install -e '.[afm]'
 # 0.2.1 is the floor: it added SystemLanguageModel.context_size and
 # token_count, which the engine uses for token accounting.
-afm = ["apple-fm-sdk>=0.2.1; sys_platform == 'darwin'"]
+afm = [
+    "apple-fm-sdk>=0.2.1; sys_platform == 'darwin'",
+    "setuptools>=84.1.0; sys_platform == 'darwin'",
+]
 gpu-metrics = ["pynvml>=12.0"]
 energy-amd = ["amdsmi>=6.1"]
 # `zeus-ml[apple]` was the previous spelling and never worked: zeus-ml has no
@@ -151,7 +160,7 @@ energy-all = [
     "amdsmi>=6.1",
     "zeus-apple-silicon>=1.1.0; sys_platform == 'darwin'",
 ]
-orchestrator-training = ["torch>=2.0", "transformers>=4.40"]
+orchestrator-training = ["torch>=2.0", "transformers>=4.40", "setuptools>=84.1.0"]
 learning-gepa = ["gepa>=0.1"]
 channel-telegram = ["python-telegram-bot>=21.0"]
 channel-discord = ["discord.py>=2.3"]
@@ -185,6 +194,7 @@ sandbox-wasm = ["wasmtime>=25"]
 sandbox-docker = ["docker>=7.0"]
 dashboard = ["textual>=0.80"]
 speech = [
+    "setuptools>=84.1.0",
     "faster-whisper>=1.0",
     # faster-whisper 1.2.1 passes metadata_errors to av.open(), which PyAV 19 removed (#1077).
     "av>=11,<19",

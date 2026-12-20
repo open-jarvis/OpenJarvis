@@ -12,6 +12,7 @@ on:
       - 'rust/**'
       - 'pyproject.toml'
       - 'uv.lock'
+      - '.github/signpath/**'
       - '.github/workflows/desktop.yml'
   workflow_dispatch:
     inputs:
@@ -19,17 +20,265 @@ on:
         description: 'Tag to build (e.g. v1.0.2.dev500). If set, autotag dispatches use this. github.ref still controls the checkout.'
         required: false
         type: string
+      signing_test:
+        description: 'Build test-certificate Windows installers for SignPath onboarding; publishes no release.'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   # All rolling builds publish to the same desktop-edge release. Serialize
   # them even when their v* tags (or dispatch inputs) differ.
-  group: desktop-${{ (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/desktop-v')) && github.ref || 'edge' }}
+  group: desktop-${{ inputs.signing_test && format('signing-test-{0}', github.ref) || ((github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/desktop-v')) && github.ref || 'edge') }}
   cancel-in-progress: true
 
 permissions:
+  actions: read
   contents: write
 
 jobs:
+  check-production-signing:
+    if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      windows: ${{ steps.plan.outputs.windows }}
+    steps:
+      - name: Select release platforms before cleanup
+        id: plan
+        shell: bash
+        env:
+          HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
+        run: |
+          node <<'NODE'
+          const { appendFileSync } = require('node:fs');
+          const { env } = process;
+          const include = [
+            { platform: 'ubuntu-22.04', args: '' },
+            { platform: 'macos-15', args: '--target universal-apple-darwin' },
+          ];
+          const stable = env.GITHUB_REF.toLowerCase().startsWith('refs/tags/desktop-v');
+          const windows = stable || !!env.SIGNPATH_CERTIFICATE_THUMBPRINT;
+          if (windows) {
+            for (const name of ['SIGNPATH_CERTIFICATE_THUMBPRINT', 'SIGNPATH_ORGANIZATION_ID',
+                    'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG']) {
+              if (!env[name]?.trim()) throw new Error('Configure ' + name + ' before release cleanup');
+            }
+            if (env.HAS_SIGNPATH_TOKEN !== 'true') throw new Error('Configure SIGNPATH_API_TOKEN before release cleanup');
+            include.push(
+              { platform: 'windows-latest', args: '', target: 'x86_64-pc-windows-msvc',
+                'updater-platform': 'windows-x86_64' },
+              { platform: 'windows-11-arm', args: '--target aarch64-pc-windows-msvc --bundles nsis',
+                target: 'aarch64-pc-windows-msvc', 'updater-platform': 'windows-aarch64' },
+            );
+          } else {
+            console.log('::notice::Windows edge builds are paused until SIGNPATH_CERTIFICATE_THUMBPRINT is set.');
+          }
+          appendFileSync(env.GITHUB_OUTPUT, 'matrix=' + JSON.stringify({ include }) + '\nwindows=' + windows + '\n');
+          NODE
+
+  check-signpath:
+    if: github.event_name == 'workflow_dispatch' && inputs.signing_test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Compile the first-party signing probe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path signing-probe | Out-Null
+          $source = (Resolve-Path '.github/signpath/probe.cs').Path
+          $output = Join-Path (Get-Location) 'signing-probe\OpenJarvis-signing-probe.exe'
+          & "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" `
+            /nologo /target:exe "/out:$output" $source
+          if ($LASTEXITCODE -ne 0) { throw 'Could not compile the signing probe' }
+
+      - name: Upload unsigned signing probe
+        id: probe
+        uses: actions/upload-artifact@v7
+        with:
+          name: signpath-connection-probe
+          path: signing-probe/OpenJarvis-signing-probe.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Check SignPath connection and origin verification
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: windows-desktop
+          github-artifact-id: ${{ steps.probe.outputs.artifact-id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          wait-for-completion: true
+          output-artifact-directory: signing-probe/signed
+          parameters: |
+            version: "0.0.0"
+
+      - name: Verify the returned signing probe
+        shell: pwsh
+        run: |
+          $certificate = '.github/signpath/test-certificate.cer'
+          if ((Get-FileHash $certificate -Algorithm SHA256).Hash -ne 'D7456CD6B56A23272746C68201A3746F0B73FAC465C0D2663E60C0079D5767BE') {
+            throw 'Unexpected SignPath test certificate'
+          }
+          certutil -f -addstore Root $certificate
+          if ($LASTEXITCODE -ne 0) { throw 'Could not trust the test certificate' }
+          & .github/signpath/verify-signature.ps1 `
+            -Path signing-probe/signed/OpenJarvis-signing-probe.exe `
+            -ExpectedThumbprint 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
+
+  test-signpath:
+    needs: [check-signpath]
+    if: github.event_name == 'workflow_dispatch' && inputs.signing_test
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Use the reviewed npm toolchain
+        run: npm install --global npm@11.19.0
+
+      - name: Install frontend and signing dependencies
+        shell: bash
+        run: |
+          npm ci --prefix frontend
+          npm ci --ignore-scripts --prefix .github/signpath
+
+      - name: Get the reviewed SignPath action
+        uses: actions/checkout@v7
+        with:
+          repository: signpath/github-action-submit-signing-request
+          ref: f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+          path: .signpath-action
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'frontend/src-tauri -> target'
+
+      - name: Download Ollama sidecar
+        shell: bash
+        env:
+          OLLAMA_TARGET: ${{ matrix.target }}
+        run: frontend/src-tauri/scripts/download-ollama.sh "$OLLAMA_TARGET"
+
+      # Only this isolated test job trusts the public self-signed certificate.
+      # Release jobs still require a publicly trusted production certificate.
+      - name: Trust the pinned test certificate on this runner
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $certificate = '.github/signpath/test-certificate.cer'
+          if ((Get-FileHash $certificate -Algorithm SHA256).Hash -ne 'D7456CD6B56A23272746C68201A3746F0B73FAC465C0D2663E60C0079D5767BE') {
+            throw 'Unexpected SignPath test certificate'
+          }
+          # The machine store avoids the interactive user-root trust dialog.
+          certutil -f -addstore Root $certificate
+          if ($LASTEXITCODE -ne 0) { throw 'Could not trust the test certificate' }
+          certutil -f -addstore TrustedPublisher $certificate
+          if ($LASTEXITCODE -ne 0) { throw 'Could not register the test publisher' }
+
+      - name: Write test-only Tauri config
+        shell: bash
+        env:
+          OLLAMA_TARGET: ${{ matrix.target }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { writeFileSync } from 'node:fs';
+          import { resolve } from 'node:path';
+          const config = {
+            version: '0.0.0',
+            bundle: {
+              createUpdaterArtifacts: false,
+              externalBin: ['binaries/ollama'],
+              windows: { signCommand: {
+                cmd: 'node', args: [resolve('.github/signpath/sign-file.mjs'), '%1'],
+              } },
+            },
+          };
+          if (process.env.OLLAMA_TARGET === 'aarch64-pc-windows-msvc') {
+            config.bundle.resources = { 'binaries/ollama-runtime-aarch64-pc-windows-msvc/': './' };
+          }
+          writeFileSync('frontend/src-tauri/tauri.signing-test.conf.json', JSON.stringify(config));
+          NODE
+
+      - name: Build test-signed installers without publishing
+        id: test-build
+        timeout-minutes: 120
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: test-signing
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: windows-desktop
+          SIGNPATH_CERTIFICATE_THUMBPRINT: 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
+          SIGNPATH_PRODUCT_VERSION: '0.0.0'
+          SIGNPATH_ACTION_DIRECTORY: ${{ github.workspace }}/.signpath-action
+          VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
+        with:
+          projectPath: frontend
+          tauriScript: npx tauri
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config src-tauri/tauri.signing-test.conf.json
+
+      - name: Verify test-signed application and installers
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          ARTIFACT_PATHS: ${{ steps.test-build.outputs.artifactPaths }}
+          EXPECTED_THUMBPRINT: 5E682B604B89D2F1AA2DFF9CF5A9C7F293FA4F13
+          WINDOWS_TARGET: ${{ matrix.target }}
+        run: |
+          & .github/signpath/verify-installers.ps1 `
+            -ArtifactPaths $env:ARTIFACT_PATHS -ExpectedThumbprint $env:EXPECTED_THUMBPRINT `
+            -Target $env:WINDOWS_TARGET
+
+      - name: Upload test-only installers for review
+        uses: actions/upload-artifact@v7
+        with:
+          name: signpath-test-only-${{ matrix.target }}
+          path: |
+            frontend/src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            frontend/src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 14
+
   # Build an unsigned test installer on PRs; this job never publishes releases
   # or uses signing credentials. Exercise the existing x64 backend on ARM too.
   test-windows-arm64:
@@ -120,6 +369,7 @@ jobs:
           if-no-files-found: error
 
   validate:
+    if: ${{ !inputs.signing_test }}
     runs-on: ubuntu-22.04
 
     steps:
@@ -153,6 +403,13 @@ jobs:
         working-directory: frontend
         run: npx tsc --noEmit
 
+      - name: Test Windows signing hook
+        working-directory: .github/signpath
+        run: |
+          npm ci --ignore-scripts
+          npm audit
+          npm test
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
@@ -175,8 +432,8 @@ jobs:
   # only the current build's files are available for download. (The stable
   # `desktop-latest` channel the installed app polls is never cleaned here.)
   clean-release:
-    needs: [validate]
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [validate, check-production-signing]
+    if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     outputs:
       stable_release_id: ${{ steps.stable-draft.outputs.id }}
@@ -202,6 +459,7 @@ jobs:
         if: "!startsWith(github.ref, 'refs/tags/desktop-v')"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINDOWS_ENABLED: ${{ needs.check-production-signing.outputs.windows }}
         run: |
           set -euo pipefail
           response="$RUNNER_TEMP/desktop-edge-release.json"
@@ -225,34 +483,25 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
             --paginate --slurp > "$assets"
           jq -e 'type == "array" and all(.[]; type == "array")' "$assets" > /dev/null
+          if [[ "$WINDOWS_ENABLED" != true ]] && jq -e 'any(.[][]; .name | test("[.](exe|msi)$"; "i"))' "$assets" >/dev/null; then
+            echo "::error::Refusing to remove existing Windows edge downloads without a signed replacement build."
+            exit 1
+          fi
           for id in $(jq -r '.[].[] | .id' "$assets"); do
             echo "Deleting asset $id"
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
           done
 
   build-and-release:
-    needs: [validate, clean-release]
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    needs: [validate, check-production-signing, clean-release]
+    if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     outputs:
       tag: ${{ steps.release-info.outputs.tag }}
       tauri_version: ${{ steps.release-info.outputs.tauri_version }}
 
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-22.04
-            args: ''
-          - platform: macos-15
-            args: '--target universal-apple-darwin'
-          - platform: windows-latest
-            args: ''
-            target: x86_64-pc-windows-msvc
-            updater-platform: windows-x86_64
-          - platform: windows-11-arm
-            args: '--target aarch64-pc-windows-msvc --bundles nsis'
-            target: aarch64-pc-windows-msvc
-            updater-platform: windows-aarch64
+      matrix: ${{ fromJSON(needs.check-production-signing.outputs.matrix) }}
 
     runs-on: ${{ matrix.platform }}
 
@@ -502,11 +751,25 @@ jobs:
           fi
           echo "tauri_version=${TAURI_VERSION}" >> "$GITHUB_OUTPUT"
 
+      - name: Install Windows signing dependencies
+        if: runner.os == 'Windows'
+        run: npm ci --ignore-scripts --prefix .github/signpath
+
+      - name: Get the reviewed SignPath action
+        if: runner.os == 'Windows'
+        uses: actions/checkout@v7
+        with:
+          repository: signpath/github-action-submit-signing-request
+          ref: f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+          path: .signpath-action
+          persist-credentials: false
+
       - name: Write Tauri release config
         shell: bash
         env:
           TAURI_VERSION: ${{ steps.release-info.outputs.tauri_version }}
           OLLAMA_TARGET: ${{ matrix.target }}
+          SIGNPATH_NODE: ${{ runner.os == 'Windows' && 'node' || '' }}
         run: |
           # The CLI and tauri-action both read --config. An environment-only
           # TAURI_CONFIG override leaves the action's version at tauri.conf.json.
@@ -525,6 +788,15 @@ jobs:
           };
           if (process.env.OLLAMA_TARGET === 'aarch64-pc-windows-msvc') {
             config.bundle.resources = { 'binaries/ollama-runtime-aarch64-pc-windows-msvc/': './' };
+          }
+          if (process.env.SIGNPATH_NODE) {
+            const { resolve } = require('node:path');
+            config.bundle.windows = {
+              signCommand: {
+                cmd: process.env.SIGNPATH_NODE,
+                args: [resolve('.github/signpath/sign-file.mjs'), '%1'],
+              },
+            };
           }
           writeFileSync('frontend/src-tauri/tauri.release.conf.json', JSON.stringify(config));
           NODE
@@ -564,6 +836,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          SIGNPATH_API_TOKEN: ${{ runner.os == 'Windows' && secrets.SIGNPATH_API_TOKEN || '' }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          SIGNPATH_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
+          SIGNPATH_ACTION_DIRECTORY: ${{ github.workspace }}/.signpath-action
+          SIGNPATH_PRODUCT_VERSION: ${{ steps.release-info.outputs.tauri_version }}
           # tauri-action runs beforeBuildCommand (npm run build:tauri -> vite
           # build), which requires this at build time (#587). Strict for
           # releases: a missing/empty secret fails the build by design.
@@ -574,13 +854,29 @@ jobs:
           releaseId: ${{ needs.clean-release.outputs.stable_release_id }}
           tagName: ${{ steps.release-info.outputs.tag }}
           releaseName: ${{ steps.release-info.outputs.name }}
-          releaseBody: 'Desktop application built from ${{ github.sha }}'
+          releaseBody: |
+            Desktop application built from ${{ github.sha }}
+
+            [Code signing policy](https://github.com/open-jarvis/OpenJarvis/blob/${{ github.sha }}/docs/code-signing.md)
           # Publish stable builds only after every platform and updater
           # manifest has passed verification.
           releaseDraft: ${{ startsWith(github.ref, 'refs/tags/desktop-v') }}
           prerelease: ${{ steps.release-info.outputs.prerelease }}
           uploadUpdaterJson: true
           args: ${{ matrix.args }} --config src-tauri/tauri.release.conf.json
+
+      - name: Verify Windows app and installer signatures
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: pwsh
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri-build.outputs.artifactPaths }}
+          EXPECTED_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
+          WINDOWS_TARGET: ${{ matrix.target }}
+        run: |
+          & .github/signpath/verify-installers.ps1 `
+            -ArtifactPaths $env:ARTIFACT_PATHS -ExpectedThumbprint $env:EXPECTED_THUMBPRINT `
+            -Target $env:WINDOWS_TARGET
 
       - name: Verify release metadata and updater signature
         shell: bash
@@ -624,7 +920,7 @@ jobs:
             frontend/src-tauri/binaries/ollama-runtime-aarch64-pc-windows-msvc/lib/ollama/llama-server.exe
 
   verify-release:
-    needs: [build-and-release]
+    needs: [check-production-signing, build-and-release]
     runs-on: ubuntu-latest
     steps:
       - name: Verify release updater manifest
@@ -632,6 +928,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
           EXPECTED_VERSION: ${{ needs.build-and-release.outputs.tauri_version }}
+          WINDOWS_ENABLED: ${{ needs.check-production-signing.outputs.windows }}
         run: |
           mkdir -p "$RUNNER_TEMP/desktop-release-check"
           for attempt in 1 2 3 4 5; do
@@ -661,7 +958,14 @@ jobs:
           const assetsByUrl = new Map(assets.map(asset => [asset.url, asset]));
           const assetsByName = new Map(assets.map(asset => [asset.name, asset]));
           assert.equal(latest.version, process.env.EXPECTED_VERSION);
-          for (const platform of ['darwin-aarch64', 'darwin-x86_64', 'linux-x86_64', 'windows-x86_64', 'windows-aarch64']) {
+          const platforms = ['darwin-aarch64', 'darwin-x86_64', 'linux-x86_64'];
+          if (process.env.RELEASE_TAG === 'desktop-edge' && process.env.WINDOWS_ENABLED === 'false') {
+            assert.ok(!Object.keys(latest.platforms).some(key => key.startsWith('windows-')),
+              'Unexpected Windows updater while Windows edge builds are paused');
+          } else {
+            platforms.push('windows-x86_64', 'windows-aarch64');
+          }
+          for (const platform of platforms) {
             const entry = latest.platforms?.[platform];
             assert.ok(entry?.signature?.trim() && entry?.url, `Missing signed updater for ${platform}`);
             const asset = assetsByUrl.get(entry.url);

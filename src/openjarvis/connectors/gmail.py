@@ -75,27 +75,125 @@ def _is_rate_limited(response: httpx.Response) -> bool:
     )
 
 
+def _gmail_error_payload(response: httpx.Response) -> Dict[str, Any]:
+    """Return the Google error object from a Gmail API error response."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    error = payload.get("error")
+    if isinstance(error, dict):
+        return error
+    if "message" in payload or "errors" in payload or "status" in payload:
+        return payload
+    return {}
+
+
+def _gmail_error_detail(response: httpx.Response) -> str:
+    """Extract a human-readable reason from a Gmail API error body."""
+    error = _gmail_error_payload(response)
+    if not error:
+        return ""
+    message = str(error.get("message") or "").strip()
+    reason = ""
+    details = error.get("errors")
+    if isinstance(details, list):
+        for item in details:
+            if isinstance(item, dict) and item.get("reason"):
+                reason = str(item["reason"])
+                if not message:
+                    message = str(item.get("message") or "").strip()
+                break
+    status = str(error.get("status") or "").strip()
+    if not reason and status:
+        reason = status
+    if message and reason and reason.lower() not in message.lower():
+        return f"{message} ({reason})"
+    return message or reason
+
+
+def _is_transient_precondition(response: httpx.Response) -> bool:
+    """Detect Google's intermittent 400 ``failedPrecondition`` API glitch.
+
+    Gmail occasionally rejects valid read requests with HTTP 400
+    ``failedPrecondition`` / ``"Precondition check failed."``; retrying clears
+    it. Permanent precondition failures (such as a Workspace account with
+    Gmail disabled) are not retried.
+    """
+    if response.status_code != 400:
+        return False
+    error = _gmail_error_payload(response)
+    if not error:
+        return False
+    status = str(error.get("status") or "").upper()
+    details = error.get("errors")
+    reasons = {
+        str(item.get("reason"))
+        for item in (details if isinstance(details, list) else [])
+        if isinstance(item, dict) and item.get("reason")
+    }
+    if status != "FAILED_PRECONDITION" and "failedPrecondition" not in reasons:
+        return False
+    message = str(error.get("message") or "").strip().lower()
+    return not message or "precondition" in message
+
+
+def _raise_for_gmail_status(response: httpx.Response) -> None:
+    """Raise an ``HTTPStatusError`` that preserves Gmail's error detail."""
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        detail = _gmail_error_detail(response)
+        if not detail:
+            raise
+        raise httpx.HTTPStatusError(
+            f"{exc} - Gmail API: {detail}",
+            request=getattr(response, "request", None),
+            response=response,
+        ) from exc
+
+
 def _gmail_get(url: str, token: str, params: Dict[str, str]) -> httpx.Response:
-    """Retry idempotent Gmail reads with a bounded exponential quota backoff."""
-    for attempt in range(6):
+    """Retry idempotent Gmail reads with bounded backoff on transient failures."""
+    rate_limit_attempts = 0
+    precondition_attempts = 0
+    while True:
         response = httpx.get(
             url,
             headers={"Authorization": f"Bearer {token}"},
             params=params,
             timeout=30.0,
         )
-        if not _is_rate_limited(response):
-            return response
-        if attempt == 5:
-            raise httpx.HTTPStatusError(
-                f"Gmail rate limited after 6 attempts (HTTP {response.status_code})",
-                request=response.request,
-                response=response,
+        if _is_rate_limited(response):
+            rate_limit_attempts += 1
+            if rate_limit_attempts >= 6:
+                raise httpx.HTTPStatusError(
+                    "Gmail rate limited after 6 attempts "
+                    f"(HTTP {response.status_code})",
+                    request=response.request,
+                    response=response,
+                )
+            delay = min(60.0, 2.0**rate_limit_attempts + random.random())
+            logger.info("Gmail rate limited; retrying in %.1fs", delay)
+            time.sleep(delay)
+            continue
+        if _is_transient_precondition(response):
+            precondition_attempts += 1
+            if precondition_attempts >= 3:
+                return response
+            delay = min(
+                10.0,
+                0.5 * (2 ** (precondition_attempts - 1)) + random.random(),
             )
-        delay = min(60.0, 2.0 ** (attempt + 1) + random.random())
-        logger.info("Gmail rate limited; retrying in %.1fs", delay)
-        time.sleep(delay)
-    raise AssertionError("unreachable retry loop")
+            logger.info(
+                "Gmail returned a transient precondition failure; retrying in %.1fs",
+                delay,
+            )
+            time.sleep(delay)
+            continue
+        return response
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +231,7 @@ def _gmail_api_list_messages(
         params["q"] = query
 
     resp = _gmail_get(f"{_GMAIL_API_BASE}/messages", token, params)
-    resp.raise_for_status()
+    _raise_for_gmail_status(resp)
     return resp.json()
 
 
@@ -185,7 +283,7 @@ def _gmail_api_get_message(token: str, msg_id: str) -> Dict[str, Any]:
         Raw API response for the message resource.
     """
     resp = _gmail_get(f"{_GMAIL_API_BASE}/messages/{msg_id}", token, {"format": "full"})
-    resp.raise_for_status()
+    _raise_for_gmail_status(resp)
     return resp.json()
 
 
@@ -213,7 +311,9 @@ class _HTMLTextExtractor(HTMLParser):
     becomes one giant unsplittable chunk.
     """
 
-    _SKIP_TAGS = {"script", "style", "head", "title", "meta", "link"}
+    # Only paired tags can increase skip depth. Void elements such as
+    # <meta> and <link> have no end tag to resume text extraction.
+    _SKIP_TAGS = {"script", "style", "head", "title"}
     _BLOCK_TAGS = {
         "p",
         "div",

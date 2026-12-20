@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from openjarvis.channels.imessage_daemon import send_imessage
 
 
 def _create_fake_chat_db(db_path: Path) -> None:
@@ -106,3 +112,31 @@ def test_poll_skips_own_messages(tmp_path: Path) -> None:
         chat_identifier="+15551234567",
     )
     assert len(messages) == 0
+
+
+_STRING_LITERAL = re.compile(r'"(?:\\.|[^"\\])*"', re.DOTALL)
+
+
+def _sent_script(recipient: str, message: str) -> str:
+    with patch("subprocess.run") as run:
+        run.return_value.returncode = 0
+        assert send_imessage(recipient, message)
+    return run.call_args.args[0][2]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        'x" of targetService\n  do shell script "id"\n  --',
+        "trailing backslash\\",
+        'escaped quote\\" & (do shell script "id") & "',
+    ],
+)
+@pytest.mark.parametrize("field", ["recipient", "message"])
+def test_send_imessage_keeps_input_inside_string_literal(field, value) -> None:
+    args = {"recipient": "+15551234567", "message": "hello", field: value}
+
+    script = _sent_script(**args)
+
+    baseline = _sent_script("+15551234567", "hello")
+    assert _STRING_LITERAL.sub('""', script) == _STRING_LITERAL.sub('""', baseline)

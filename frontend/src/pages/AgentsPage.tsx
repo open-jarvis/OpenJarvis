@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback, useRef, useId } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { toast } from 'sonner';
@@ -348,7 +348,7 @@ const TOOL_CATEGORY_LABELS: Record<string, string> = {
   other: 'other',
 };
 
-function ToolsPicker({
+export function ToolsPicker({
   tools,
   selected,
   onChange,
@@ -358,6 +358,7 @@ function ToolsPicker({
   onChange: (next: string[]) => void;
 }) {
   const [hovered, setHovered] = useState<ToolInfo | null>(null);
+  const labelId = useId();
   const [pulseKey, setPulseKey] = useState(0);
 
   // Channels (source === 'channel') live in ChannelRegistry and aren't
@@ -402,12 +403,13 @@ function ToolsPicker({
   return (
     <div>
       <div className="flex items-baseline justify-between mb-1">
-        <label
+        <span
+          id={labelId}
           className="block text-[13px] font-medium"
           style={{ color: 'var(--color-text-secondary)' }}
         >
           Tools
-        </label>
+        </span>
         <div className="flex items-center gap-2">
           <span
             key={pulseKey}
@@ -473,6 +475,8 @@ function ToolsPicker({
         </div>
       ) : (
         <div
+          role="group"
+          aria-labelledby={labelId}
           className="rounded-lg overflow-hidden"
           style={{
             background: 'var(--color-bg-secondary)',
@@ -641,7 +645,7 @@ function ToolsPicker({
   );
 }
 
-function LaunchWizard({
+export function LaunchWizard({
   templates,
   onClose,
   onLaunched,
@@ -677,6 +681,7 @@ function LaunchWizard({
   const [recommendedModel, setRecommendedModel] = useState('');
   const [availableTools, setAvailableTools] = useState<ToolInfo[]>([]);
   const models = useAppStore((s) => s.models);
+  const fieldId = useId();
 
   useEffect(() => {
     fetchRecommendedModel().then((r) => {
@@ -851,8 +856,9 @@ function LaunchWizard({
         <div className="space-y-4">
           {/* Name */}
           <div>
-            <label className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>Agent Name</label>
+            <label htmlFor={`${fieldId}-name`} className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>Agent Name</label>
             <input
+              id={`${fieldId}-name`}
               value={wizard.name}
               onChange={(e) => setWizard((w) => ({ ...w, name: e.target.value }))}
               placeholder="e.g. AI Research Tracker"
@@ -863,8 +869,9 @@ function LaunchWizard({
 
           {/* Instruction */}
           <div>
-            <label className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>What should this agent do?</label>
+            <label htmlFor={`${fieldId}-instruction`} className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>What should this agent do?</label>
             <textarea
+              id={`${fieldId}-instruction`}
               value={wizard.instruction}
               onChange={(e) => setWizard((w) => ({ ...w, instruction: e.target.value }))}
               placeholder="e.g. Monitor the latest research papers on reasoning and chain-of-thought in LLMs"
@@ -891,8 +898,9 @@ function LaunchWizard({
           {/* Model + Schedule row */}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>Intelligence</label>
+              <label htmlFor={`${fieldId}-model`} className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>Intelligence</label>
               <select
+                id={`${fieldId}-model`}
                 value={wizard.model}
                 onChange={(e) => setWizard((w) => ({ ...w, model: e.target.value }))}
                 className="w-full px-3 py-2 rounded-lg text-sm"
@@ -906,8 +914,9 @@ function LaunchWizard({
               </select>
             </div>
             <div>
-              <label className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>Schedule</label>
+              <label htmlFor={`${fieldId}-schedule`} className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>Schedule</label>
               <select
+                id={`${fieldId}-schedule`}
                 value={wizard.scheduleType}
                 onChange={(e) => setWizard((w) => ({ ...w, scheduleType: e.target.value, scheduleValue: e.target.value === 'manual' ? '' : w.scheduleValue }))}
                 className="w-full px-3 py-2 rounded-lg text-sm"
@@ -1010,10 +1019,10 @@ function LaunchWizard({
           {/* Tools tags */}
           {wizard.selectedTools.length > 0 && (
             <div>
-              <label className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>
+              <span id={`${fieldId}-tools`} className="block text-sm font-medium mb-1" style={{ color: 'var(--color-text-secondary)' }}>
                 Tools <span style={{ color: 'var(--color-text-tertiary)', fontWeight: 400 }}>(from template)</span>
-              </label>
-              <div className="flex flex-wrap gap-1.5">
+              </span>
+              <div role="group" aria-labelledby={`${fieldId}-tools`} className="flex flex-wrap gap-1.5">
                 {wizard.selectedTools.map((t) => (
                   <span key={t} className="text-xs px-2 py-1 rounded" style={{ background: 'color-mix(in srgb, var(--color-accent-purple) 12%, transparent)', color: 'var(--color-accent-purple)' }}>{t}</span>
                 ))}
@@ -1029,8 +1038,8 @@ function LaunchWizard({
             <div className="px-3 pb-3 pt-1 space-y-3" style={{ borderTop: '1px solid var(--color-border)' }}>
               <div className="grid grid-cols-2 gap-3 text-sm">
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Memory Extraction<Tooltip text="How the agent remembers context between runs" /></label>
-                  <select value={wizard.memoryExtraction} onChange={(e) => setWizard((w) => ({ ...w, memoryExtraction: e.target.value }))}
+                  <label htmlFor={`${fieldId}-memory-extraction`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Memory Extraction<Tooltip text="How the agent remembers context between runs" /></label>
+                  <select id={`${fieldId}-memory-extraction`} value={wizard.memoryExtraction} onChange={(e) => setWizard((w) => ({ ...w, memoryExtraction: e.target.value }))}
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}>
                     <option value="structured_json">Structured JSON</option>
                     <option value="causality_graph">Causality Graph</option>
@@ -1039,8 +1048,8 @@ function LaunchWizard({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Observation Compression<Tooltip text="How the agent summarizes long tool outputs" /></label>
-                  <select value={wizard.observationCompression} onChange={(e) => setWizard((w) => ({ ...w, observationCompression: e.target.value }))}
+                  <label htmlFor={`${fieldId}-observation-compression`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Observation Compression<Tooltip text="How the agent summarizes long tool outputs" /></label>
+                  <select id={`${fieldId}-observation-compression`} value={wizard.observationCompression} onChange={(e) => setWizard((w) => ({ ...w, observationCompression: e.target.value }))}
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}>
                     <option value="summarize">Summarize</option>
                     <option value="truncate">Truncate</option>
@@ -1048,8 +1057,8 @@ function LaunchWizard({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Retrieval Strategy<Tooltip text="How the agent searches your knowledge base" /></label>
-                  <select value={wizard.retrievalStrategy} onChange={(e) => setWizard((w) => ({ ...w, retrievalStrategy: e.target.value }))}
+                  <label htmlFor={`${fieldId}-retrieval-strategy`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Retrieval Strategy<Tooltip text="How the agent searches your knowledge base" /></label>
+                  <select id={`${fieldId}-retrieval-strategy`} value={wizard.retrievalStrategy} onChange={(e) => setWizard((w) => ({ ...w, retrievalStrategy: e.target.value }))}
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}>
                     <option value="sqlite">BM25 (SQLite FTS5)</option>
                     <option value="hybrid">Hybrid (BM25 + Semantic)</option>
@@ -1058,8 +1067,8 @@ function LaunchWizard({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Task Decomposition<Tooltip text="How the agent breaks complex tasks into steps" /></label>
-                  <select value={wizard.taskDecomposition} onChange={(e) => setWizard((w) => ({ ...w, taskDecomposition: e.target.value }))}
+                  <label htmlFor={`${fieldId}-task-decomposition`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Task Decomposition<Tooltip text="How the agent breaks complex tasks into steps" /></label>
+                  <select id={`${fieldId}-task-decomposition`} value={wizard.taskDecomposition} onChange={(e) => setWizard((w) => ({ ...w, taskDecomposition: e.target.value }))}
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}>
                     <option value="hierarchical">Hierarchical</option>
                     <option value="phased">Phased</option>
@@ -1067,25 +1076,25 @@ function LaunchWizard({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Max Turns</label>
-                  <input type="number" value={wizard.maxTurns} onChange={(e) => setWizard((w) => ({ ...w, maxTurns: parseInt(e.target.value, 10) || 25 }))}
+                  <label htmlFor={`${fieldId}-max-turns`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Max Turns</label>
+                  <input id={`${fieldId}-max-turns`} type="number" value={wizard.maxTurns} onChange={(e) => setWizard((w) => ({ ...w, maxTurns: parseInt(e.target.value, 10) || 25 }))}
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
                 </div>
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Temperature</label>
-                  <input type="number" step="0.1" min="0" max="2" value={wizard.temperature}
+                  <label htmlFor={`${fieldId}-temperature`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Temperature</label>
+                  <input id={`${fieldId}-temperature`} type="number" step="0.1" min="0" max="2" value={wizard.temperature}
                     onChange={(e) => setWizard((w) => ({ ...w, temperature: parseFloat(e.target.value) || 0.3 }))}
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
                 </div>
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Budget ($)</label>
-                  <input type="number" step="0.01" value={wizard.budget} onChange={(e) => setWizard((w) => ({ ...w, budget: e.target.value }))}
+                  <label htmlFor={`${fieldId}-budget`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Budget ($)</label>
+                  <input id={`${fieldId}-budget`} type="number" step="0.01" value={wizard.budget} onChange={(e) => setWizard((w) => ({ ...w, budget: e.target.value }))}
                     placeholder="Unlimited"
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
                 </div>
                 <div>
-                  <label className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Schedule Type</label>
-                  <select value={wizard.scheduleType} onChange={(e) => setWizard((w) => ({ ...w, scheduleType: e.target.value, scheduleValue: e.target.value === 'manual' ? '' : w.scheduleValue }))}
+                  <label htmlFor={`${fieldId}-schedule-type`} className="block text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>Schedule Type</label>
+                  <select id={`${fieldId}-schedule-type`} value={wizard.scheduleType} onChange={(e) => setWizard((w) => ({ ...w, scheduleType: e.target.value, scheduleValue: e.target.value === 'manual' ? '' : w.scheduleValue }))}
                     className="w-full px-2 py-1 rounded text-xs" style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }}>
                     <option value="manual">Manual</option>
                     <option value="daily">Daily</option>
@@ -2512,6 +2521,7 @@ function SendBlueWizard({
   const [numbers, setNumbers] = useState<string[]>([]);
   const [selectedNumber, setSelectedNumber] = useState('');
   const [error, setError] = useState('');
+  const fieldId = useId();
   const [testNumber, setTestNumber] = useState('');
   const [testSent, setTestSent] = useState(false);
 
@@ -2761,16 +2771,16 @@ function SendBlueWizard({
           </div>
 
           <div style={{ marginBottom: 8 }}>
-            <label style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
+            <label htmlFor={`${fieldId}-api-key`} style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
               API Key ID *
             </label>
-            <input value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Your API key ID" style={inputStyle} />
+            <input id={`${fieldId}-api-key`} value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="Your API key ID" style={inputStyle} />
           </div>
           <div style={{ marginBottom: 12 }}>
-            <label style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
+            <label htmlFor={`${fieldId}-api-secret`} style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
               API Secret Key *
             </label>
-            <input value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} placeholder="Your API secret key" type="password" style={inputStyle} />
+            <input id={`${fieldId}-api-secret`} value={apiSecret} onChange={(e) => setApiSecret(e.target.value)} placeholder="Your API secret key" type="password" style={inputStyle} />
           </div>
 
           {error && <div style={{ color: 'var(--color-error)', fontSize: 11, marginBottom: 8 }}>{error}</div>}
@@ -2800,10 +2810,11 @@ function SendBlueWizard({
 
           {numbers.length > 1 ? (
             <div style={{ marginBottom: 12 }}>
-              <label style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
+              <label htmlFor={`${fieldId}-number`} style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
                 Select a number for your agent
               </label>
               <select
+                id={`${fieldId}-number`}
                 value={selectedNumber}
                 onChange={(e) => setSelectedNumber(e.target.value)}
                 style={{ ...inputStyle, padding: '8px 10px' }}
@@ -2834,10 +2845,11 @@ function SendBlueWizard({
                 Copy the phone number shown under <strong>"Send from"</strong> in your SendBlue dashboard
                 and paste it below. On the free tier this is a shared number.
               </div>
-              <label style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
+              <label htmlFor={`${fieldId}-number`} style={{ display: 'block', fontSize: 11, color: 'var(--color-text-secondary)', marginBottom: 3, fontWeight: 500 }}>
                 SendBlue phone number *
               </label>
               <input
+                id={`${fieldId}-number`}
                 value={selectedNumber}
                 onChange={(e) => setSelectedNumber(e.target.value)}
                 placeholder="+16452468235"
@@ -2874,6 +2886,7 @@ function MessagingTab({ agentId }: { agentId: string }) {
   const [bindings, setBindings] = useState<ChannelBinding[]>([]);
   const [setupType, setSetupType] = useState<string | null>(null);
   const [formValues, setFormValues] = useState<Record<string, string>>({});
+  const fieldId = useId();
   const [loading, setLoading] = useState(false);
 
   const loadBindings = useCallback(() => {
@@ -3095,7 +3108,7 @@ function MessagingTab({ agentId }: { agentId: string }) {
                 {/* Form fields */}
                 {ch.fields.map((field) => (
                   <div key={field.key} style={{ marginBottom: 8 }}>
-                    <label style={{
+                    <label htmlFor={`${fieldId}-${ch.type}-${field.key}`} style={{
                       display: 'block', fontSize: 11,
                       color: 'var(--color-text-secondary)',
                       marginBottom: 3, fontWeight: 500,
@@ -3103,6 +3116,7 @@ function MessagingTab({ agentId }: { agentId: string }) {
                       {field.label}{field.required ? ' *' : ''}
                     </label>
                     <input
+                      id={`${fieldId}-${ch.type}-${field.key}`}
                       type={field.type || 'text'}
                       value={formValues[field.key] || ''}
                       onChange={(e) => setField(field.key, e.target.value)}

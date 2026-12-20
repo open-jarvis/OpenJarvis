@@ -1,4 +1,4 @@
-"""Regression guards for the desktop app's outbound network policy."""
+"""Regression guards for desktop app configuration and network policy."""
 
 from __future__ import annotations
 
@@ -41,6 +41,23 @@ def test_macos_webview_allows_user_configured_http_servers() -> None:
     info = plistlib.loads(MACOS_INFO_PLIST.read_bytes())
 
     assert info["NSAppTransportSecurity"]["NSAllowsArbitraryLoadsInWebContent"] is True
+
+
+def test_macos_bundle_describes_microphone_use() -> None:
+    """macOS needs a purpose string to show the voice input permission prompt."""
+    info = plistlib.loads(MACOS_INFO_PLIST.read_bytes())
+
+    description = info["NSMicrophoneUsageDescription"]
+    assert isinstance(description, str) and description.strip()
+
+
+def test_macos_bundle_entitles_audio_input() -> None:
+    """The hardened runtime requires audio input for microphone capture (#1156)."""
+    config = json.loads(TAURI_CONFIG.read_text(encoding="utf-8"))
+    path = TAURI_CONFIG.parent / config["bundle"]["macOS"]["entitlements"]
+    entitlements = plistlib.loads(path.read_bytes())
+
+    assert entitlements["com.apple.security.device.audio-input"] is True
 
 
 def test_local_build_does_not_require_updater_signing_key() -> None:

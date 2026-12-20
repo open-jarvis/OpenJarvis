@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import sys
 import tempfile
@@ -249,7 +250,9 @@ class LocalFactStore(FactStore):
             text = self._path.read_text(encoding="utf-8")
         except OSError:
             return []
-        for line in text.splitlines():
+        # read_text normalizes physical newlines. splitlines() would also
+        # split valid JSON strings at Unicode line and paragraph separators.
+        for line in text.split("\n"):
             line = line.strip()
             if not line:
                 continue
@@ -257,14 +260,21 @@ class LocalFactStore(FactStore):
                 obj = json.loads(line)
             except (json.JSONDecodeError, ValueError):
                 continue  # skip malformed lines rather than crashing
-            fact_text = str(obj.get("text", "")).strip()
+            if not isinstance(obj, dict) or not isinstance(obj.get("text"), str):
+                continue
+            fact_text = obj["text"].strip()
             if not fact_text:
                 continue
+            # Keep the fact and its provenance even if its timestamp is bad.
+            try:
+                created_at = float(obj.get("created_at", 0.0))
+            except (TypeError, ValueError, OverflowError):
+                created_at = 0.0
             facts.append(
                 Fact(
                     text=fact_text,
                     source=str(obj.get("source", "")),
-                    created_at=float(obj.get("created_at", 0.0) or 0.0),
+                    created_at=created_at if math.isfinite(created_at) else 0.0,
                     trust=str(obj.get("trust", "")),
                 )
             )
