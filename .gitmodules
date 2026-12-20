@@ -1,0 +1,3 @@
+[submodule "NexusAssistant"]
+	path = NexusAssistant
+	url = https://github.com/bryanwills/barehands.git
