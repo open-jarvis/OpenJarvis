@@ -39,25 +39,48 @@ permissions:
 jobs:
   check-production-signing:
     if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     permissions: {}
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      windows: ${{ steps.plan.outputs.windows }}
     steps:
-      - name: Require Windows production signing before release cleanup
-        shell: pwsh
+      - name: Select release platforms before cleanup
+        id: plan
+        shell: bash
         env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          HAS_SIGNPATH_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN != '' }}
           SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
           SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           SIGNPATH_CERTIFICATE_THUMBPRINT: ${{ vars.SIGNPATH_CERTIFICATE_THUMBPRINT }}
         run: |
-          foreach ($name in @('SIGNPATH_API_TOKEN', 'SIGNPATH_ORGANIZATION_ID',
-              'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG',
-              'SIGNPATH_CERTIFICATE_THUMBPRINT')) {
-            if (-not [Environment]::GetEnvironmentVariable($name)) {
-              throw "Configure $name before preparing a desktop release."
+          node <<'NODE'
+          const { appendFileSync } = require('node:fs');
+          const { env } = process;
+          const include = [
+            { platform: 'ubuntu-22.04', args: '' },
+            { platform: 'macos-15', args: '--target universal-apple-darwin' },
+          ];
+          const stable = env.GITHUB_REF.toLowerCase().startsWith('refs/tags/desktop-v');
+          const windows = stable || !!env.SIGNPATH_CERTIFICATE_THUMBPRINT;
+          if (windows) {
+            for (const name of ['SIGNPATH_CERTIFICATE_THUMBPRINT', 'SIGNPATH_ORGANIZATION_ID',
+                    'SIGNPATH_PROJECT_SLUG', 'SIGNPATH_SIGNING_POLICY_SLUG']) {
+              if (!env[name]?.trim()) throw new Error('Configure ' + name + ' before release cleanup');
             }
+            if (env.HAS_SIGNPATH_TOKEN !== 'true') throw new Error('Configure SIGNPATH_API_TOKEN before release cleanup');
+            include.push(
+              { platform: 'windows-latest', args: '', target: 'x86_64-pc-windows-msvc',
+                'updater-platform': 'windows-x86_64' },
+              { platform: 'windows-11-arm', args: '--target aarch64-pc-windows-msvc --bundles nsis',
+                target: 'aarch64-pc-windows-msvc', 'updater-platform': 'windows-aarch64' },
+            );
+          } else {
+            console.log('::notice::Windows edge builds are paused until SIGNPATH_CERTIFICATE_THUMBPRINT is set.');
           }
+          appendFileSync(env.GITHUB_OUTPUT, 'matrix=' + JSON.stringify({ include }) + '\nwindows=' + windows + '\n');
+          NODE
 
   check-signpath:
     if: github.event_name == 'workflow_dispatch' && inputs.signing_test
@@ -436,6 +459,7 @@ jobs:
         if: "!startsWith(github.ref, 'refs/tags/desktop-v')"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINDOWS_ENABLED: ${{ needs.check-production-signing.outputs.windows }}
         run: |
           set -euo pipefail
           response="$RUNNER_TEMP/desktop-edge-release.json"
@@ -459,13 +483,17 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
             --paginate --slurp > "$assets"
           jq -e 'type == "array" and all(.[]; type == "array")' "$assets" > /dev/null
+          if [[ "$WINDOWS_ENABLED" != true ]] && jq -e 'any(.[][]; .name | test("[.](exe|msi)$"; "i"))' "$assets" >/dev/null; then
+            echo "::error::Refusing to remove existing Windows edge downloads without a signed replacement build."
+            exit 1
+          fi
           for id in $(jq -r '.[].[] | .id' "$assets"); do
             echo "Deleting asset $id"
             gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id"
           done
 
   build-and-release:
-    needs: [validate, clean-release]
+    needs: [validate, check-production-signing, clean-release]
     if: ${{ !inputs.signing_test && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
     outputs:
       tag: ${{ steps.release-info.outputs.tag }}
@@ -473,20 +501,7 @@ jobs:
 
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: ubuntu-22.04
-            args: ''
-          - platform: macos-15
-            args: '--target universal-apple-darwin'
-          - platform: windows-latest
-            args: ''
-            target: x86_64-pc-windows-msvc
-            updater-platform: windows-x86_64
-          - platform: windows-11-arm
-            args: '--target aarch64-pc-windows-msvc --bundles nsis'
-            target: aarch64-pc-windows-msvc
-            updater-platform: windows-aarch64
+      matrix: ${{ fromJSON(needs.check-production-signing.outputs.matrix) }}
 
     runs-on: ${{ matrix.platform }}
 
@@ -905,7 +920,7 @@ jobs:
             frontend/src-tauri/binaries/ollama-runtime-aarch64-pc-windows-msvc/lib/ollama/llama-server.exe
 
   verify-release:
-    needs: [build-and-release]
+    needs: [check-production-signing, build-and-release]
     runs-on: ubuntu-latest
     steps:
       - name: Verify release updater manifest
@@ -913,6 +928,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build-and-release.outputs.tag }}
           EXPECTED_VERSION: ${{ needs.build-and-release.outputs.tauri_version }}
+          WINDOWS_ENABLED: ${{ needs.check-production-signing.outputs.windows }}
         run: |
           mkdir -p "$RUNNER_TEMP/desktop-release-check"
           for attempt in 1 2 3 4 5; do
@@ -942,7 +958,14 @@ jobs:
           const assetsByUrl = new Map(assets.map(asset => [asset.url, asset]));
           const assetsByName = new Map(assets.map(asset => [asset.name, asset]));
           assert.equal(latest.version, process.env.EXPECTED_VERSION);
-          for (const platform of ['darwin-aarch64', 'darwin-x86_64', 'linux-x86_64', 'windows-x86_64', 'windows-aarch64']) {
+          const platforms = ['darwin-aarch64', 'darwin-x86_64', 'linux-x86_64'];
+          if (process.env.RELEASE_TAG === 'desktop-edge' && process.env.WINDOWS_ENABLED === 'false') {
+            assert.ok(!Object.keys(latest.platforms).some(key => key.startsWith('windows-')),
+              'Unexpected Windows updater while Windows edge builds are paused');
+          } else {
+            platforms.push('windows-x86_64', 'windows-aarch64');
+          }
+          for (const platform of platforms) {
             const entry = latest.platforms?.[platform];
             assert.ok(entry?.signature?.trim() && entry?.url, `Missing signed updater for ${platform}`);
             const asset = assetsByUrl.get(entry.url);

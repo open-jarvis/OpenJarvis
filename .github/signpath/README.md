@@ -48,8 +48,14 @@ The existing project slug is `OpenJarvis`. The GitHub App is installed, the
 GitHub.com trusted build system is linked, and the CI account has submitter
 access to `test-signing` and `release-signing`. The ZIP configuration in this
 directory is installed as `windows-desktop`. While the release certificate
-shows `CSR pending`, leave the production thumbprint unset. The workflow checks
-for production credentials before modifying any release.
+shows `CSR pending`, leave the production thumbprint unset.
+
+Stable desktop tags require signed Windows builds and fail before release cleanup
+if the production credentials are missing. With no production thumbprint, the
+rolling `desktop-edge` build publishes and verifies macOS and Linux only. It
+stops before cleanup if that would remove existing Windows downloads. Setting
+the production thumbprint restores both Windows targets on the next edge build.
+
 Both signing policies require the linked GitHub trusted build system, verify the
 repository origin, and restrict build definitions to `.github/workflows/desktop.yml`.
 The production policy retains its required manual approval by Elliot Slusky.
