@@ -85,6 +85,10 @@ jarvis digest --fresh          # generate and play your first briefing
 
 Per-preset deep dives: [morning digest](https://open-jarvis.github.io/OpenJarvis/user-guide/morning-digest/) · [deep research](https://open-jarvis.github.io/OpenJarvis/user-guide/deep-research/) · [code assistant](https://open-jarvis.github.io/OpenJarvis/user-guide/code-assistant/) · [scheduled monitor](https://open-jarvis.github.io/OpenJarvis/user-guide/scheduled-monitor/) · [chat simple](https://open-jarvis.github.io/OpenJarvis/user-guide/chat-simple/) · or the full [quickstart guide](https://open-jarvis.github.io/OpenJarvis/getting-started/quickstart/).
 
+## 🖐️ NexusAssistant
+
+[NexusAssistant](NexusAssistant/) — an integrated hand-tracked AI assistant built on barehands. Floating glass cards, 3D model manipulation, and gesture control with the OpenJarvis AI backend.
+
 ### Skills
 
 Skills teach agents how to better use tools and improve their reasoning. Every skill is a tool — agents discover them from a catalog and invoke them on demand.
