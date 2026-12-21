@@ -20,6 +20,12 @@ members = [
     "crates/openjarvis-scheduler",
 ]
 
+# LLVM's release strip pass can leave this Mach-O cdylib's LINKEDIT string
+# pool misaligned on recent macOS linkers (#1291). Keep the workaround scoped
+# to the extension; do not change linker settings for desktop executables.
+[profile.release.package.openjarvis-python]
+strip = "none"
+
 # uuid 1.27 requires Rust 1.89; keep this aligned with rust-toolchain.toml.
 [workspace.package]
 rust-version = "1.89"
