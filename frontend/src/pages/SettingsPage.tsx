@@ -36,7 +36,15 @@ import {
   isTauri,
   type InferenceSource,
   type MemoryStats,
+  type SetupStatus,
 } from '../lib/api';
+import {
+  cloudKeySavedPlaceholder,
+  cloudKeyStatusTone,
+  resolveCloudKeyStatus,
+  useCloudKeyApplyStore,
+  type CloudKeyDisplayStatus,
+} from '../lib/cloud-key-state';
 import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
 
 const CLOUD_KEY_STATUS_CHANGED = 'openjarvis-cloud-key-status-changed';
@@ -76,30 +84,31 @@ function ApiKeyInput({
   const [saved, setSaved] = useState(false);
   const [hasKey, setHasKey] = useState(false);
   const [error, setError] = useState('');
-  const [applyNotice, setApplyNotice] = useState('');
-  const [attachedToForeignServer, setAttachedToForeignServer] = useState(false);
+  const [setup, setSetup] = useState<SetupStatus | null>(null);
   const desktopKeyStorage = isTauri();
   const serverToolStorage = !desktopKeyStorage && !!toolName;
   const canManage = desktopKeyStorage || serverToolStorage;
+  const applyResult = useCloudKeyApplyStore((s) => s.results[keyName]);
 
   const refresh = useCallback(async () => {
     if (!canManage) {
       setHasKey(false);
+      setSetup(null);
       return;
     }
     try {
       if (desktopKeyStorage) {
-        const [status, setup] = await Promise.all([getCloudKeyStatus(), getSetupStatus()]);
+        const [status, setupStatus] = await Promise.all([getCloudKeyStatus(), getSetupStatus()]);
         setHasKey(!!status[keyName]);
-        setAttachedToForeignServer(!!setup && setup.server_ready && !setup.backend_owned);
+        setSetup(setupStatus);
       } else {
         const status = await fetchToolCredentialStatus(toolName!);
         setHasKey(!!status[keyName]);
-        setAttachedToForeignServer(false);
+        setSetup(null);
       }
     } catch {
       setHasKey(false);
-      setAttachedToForeignServer(false);
+      setSetup(null);
     }
   }, [canManage, desktopKeyStorage, keyName, toolName]);
 
@@ -113,11 +122,10 @@ function ApiKeyInput({
     const next = v.trim();
     if (!next) return;
     setError('');
-    setApplyNotice('');
     try {
       if (desktopKeyStorage) {
         const result = await saveCloudKey(keyName, next);
-        if (!result.applied && result.message) setApplyNotice(result.message);
+        useCloudKeyApplyStore.getState().setResult(keyName, result);
       } else if (toolName) {
         await saveToolCredentials(toolName, { [keyName]: next });
       } else {
@@ -135,10 +143,10 @@ function ApiKeyInput({
 
   const remove = async () => {
     setError('');
-    setApplyNotice('');
     try {
       if (desktopKeyStorage) {
         await saveCloudKey(keyName, '');
+        useCloudKeyApplyStore.getState().clearResult(keyName);
       } else if (toolName) {
         await deleteToolCredential(toolName, keyName);
       } else {
@@ -154,11 +162,15 @@ function ApiKeyInput({
     }
   };
 
-  const notice = applyNotice || (
-    hasKey && attachedToForeignServer
-      ? 'Saved in secure storage, but the current API server was not started by this app. Restart OpenJarvis to apply cloud keys.'
-      : ''
-  );
+  const desktopStatus = desktopKeyStorage
+    ? resolveCloudKeyStatus(hasKey, setup, applyResult)
+    : null;
+  const notice = desktopStatus
+    && (desktopStatus.state === 'pending' || desktopStatus.state === 'failed')
+    ? desktopStatus.message
+    : null;
+  const noticeTone = desktopStatus?.state === 'failed' ? 'error' : 'warning';
+  const noticeColor = `var(--color-${noticeTone})`;
 
   return (
     <div className="flex flex-col items-end gap-1">
@@ -169,8 +181,8 @@ function ApiKeyInput({
           onChange={e => setValue(e.target.value)}
           onBlur={() => { if (value.trim()) void save(value); }}
           placeholder={hasKey
-            ? (desktopKeyStorage
-              ? (attachedToForeignServer ? 'Saved - restart backend' : 'Saved in secure storage')
+            ? (desktopKeyStorage && desktopStatus
+              ? cloudKeySavedPlaceholder(desktopStatus.state)
               : 'Saved by local server')
             : placeholder}
           disabled={!canManage}
@@ -189,7 +201,7 @@ function ApiKeyInput({
         {error && <span className="text-[10px]" style={{ color: 'var(--color-error)' }}>{error}</span>}
       </div>
       {notice && (
-        <span className="text-[10px] max-w-xs text-right" style={{ color: 'var(--color-warning)' }}>
+        <span className="text-[10px] max-w-xs text-right" style={{ color: noticeColor }}>
           {notice}
         </span>
       )}
@@ -197,24 +209,50 @@ function ApiKeyInput({
   );
 }
 
+export function CloudProviderStatusView({
+  label,
+  status,
+}: {
+  label: string;
+  status: CloudKeyDisplayStatus;
+}) {
+  const tone = cloudKeyStatusTone(status.state);
+  const color = tone === 'tertiary' ? 'var(--color-text-tertiary)' : `var(--color-${tone})`;
+  const showMessage = status.state === 'pending' || status.state === 'failed';
+  return (
+    <span
+      className="flex items-center gap-1 text-xs"
+      style={{ color: 'var(--color-text-secondary)' }}
+      title={showMessage ? status.message ?? undefined : undefined}
+    >
+      <span style={{
+        width: 6, height: 6, borderRadius: '50%', display: 'inline-block',
+        background: color,
+      }} />
+      {label}
+    </span>
+  );
+}
+
 function CloudProviderStatus({ label, keyName }: { label: string; keyName: string }) {
   const [hasKey, setHasKey] = useState(false);
-  const [attachedToForeignServer, setAttachedToForeignServer] = useState(false);
+  const [setup, setSetup] = useState<SetupStatus | null>(null);
   const desktopKeyStorage = isTauri();
+  const applyResult = useCloudKeyApplyStore((s) => s.results[keyName]);
 
   const refresh = useCallback(async () => {
     if (!desktopKeyStorage) {
       setHasKey(false);
-      setAttachedToForeignServer(false);
+      setSetup(null);
       return;
     }
     try {
-      const [status, setup] = await Promise.all([getCloudKeyStatus(), getSetupStatus()]);
+      const [status, setupStatus] = await Promise.all([getCloudKeyStatus(), getSetupStatus()]);
       setHasKey(!!status[keyName]);
-      setAttachedToForeignServer(!!setup && setup.server_ready && !setup.backend_owned);
+      setSetup(setupStatus);
     } catch {
       setHasKey(false);
-      setAttachedToForeignServer(false);
+      setSetup(null);
     }
   }, [desktopKeyStorage, keyName]);
 
@@ -224,22 +262,11 @@ function CloudProviderStatus({ label, keyName }: { label: string; keyName: strin
     return () => window.removeEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
   }, [refresh]);
 
-  const notApplied = hasKey && attachedToForeignServer;
-
   return (
-    <span
-      className="flex items-center gap-1 text-xs"
-      style={{ color: 'var(--color-text-secondary)' }}
-      title={notApplied ? 'Saved, but not applied to the running API server. Restart OpenJarvis.' : undefined}
-    >
-      <span style={{
-        width: 6, height: 6, borderRadius: '50%', display: 'inline-block',
-        background: notApplied
-          ? 'var(--color-warning)'
-          : hasKey ? 'var(--color-success)' : 'var(--color-text-tertiary)',
-      }} />
-      {label}
-    </span>
+    <CloudProviderStatusView
+      label={label}
+      status={resolveCloudKeyStatus(hasKey, setup, applyResult)}
+    />
   );
 }
 

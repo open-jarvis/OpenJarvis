@@ -2387,6 +2387,30 @@ fn cloud_keys_for_inference(cfg: &InferenceConfig) -> Vec<(String, String)> {
     keys
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct CloudReloadResponse {
+    status: String,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+fn parse_cloud_reload_response(body: &str) -> Result<(), String> {
+    let response: CloudReloadResponse = serde_json::from_str(body)
+        .map_err(|err| format!("reload endpoint returned an invalid response: {err}"))?;
+    match response.status.as_str() {
+        "ok" => Ok(()),
+        "no_cloud" => Err(response
+            .message
+            .unwrap_or_else(|| "no cloud models are available".into())),
+        "error" => Err(response
+            .message
+            .unwrap_or_else(|| "the cloud engine failed to reload".into())),
+        other => Err(format!(
+            "reload endpoint returned an unexpected status: {other}"
+        )),
+    }
+}
+
 async fn reload_cloud_keys_at(reload_url: &str, keys: Vec<(String, String)>) -> Result<(), String> {
     let key_map: serde_json::Map<String, serde_json::Value> = keys
         .into_iter()
@@ -2399,18 +2423,28 @@ async fn reload_cloud_keys_at(reload_url: &str, keys: Vec<(String, String)>) -> 
         .send()
         .await
         .map_err(|err| err.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "reload endpoint returned HTTP {}",
-            response.status()
-        ));
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("reload endpoint returned HTTP {status}"));
     }
-    Ok(())
+    let body = response
+        .text()
+        .await
+        .map_err(|err| format!("failed to read reload response: {err}"))?;
+    parse_cloud_reload_response(&body)
 }
 
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CloudKeyApplyState {
+    Applied,
+    Pending,
+    Failed,
+}
+
+#[derive(Debug, serde::Serialize, PartialEq, Eq)]
 struct CloudKeySaveResult {
-    applied: bool,
+    state: CloudKeyApplyState,
     message: Option<String>,
 }
 
@@ -2450,14 +2484,14 @@ async fn reload_cloud_keys_for_owned_backend_at(
             "Saved; will be applied when the API server starts."
         };
         return CloudKeySaveResult {
-            applied: false,
+            state: CloudKeyApplyState::Pending,
             message: Some(message.into()),
         };
     }
 
     if !owned_child_running {
         return CloudKeySaveResult {
-            applied: false,
+            state: CloudKeyApplyState::Pending,
             message: Some(
                 "Saved, but the running API server was not started by this app. Restart OpenJarvis to apply cloud keys."
                     .into(),
@@ -2467,11 +2501,11 @@ async fn reload_cloud_keys_for_owned_backend_at(
 
     match reload_cloud_keys_at(reload_url, keys).await {
         Ok(()) => CloudKeySaveResult {
-            applied: true,
+            state: CloudKeyApplyState::Applied,
             message: None,
         },
         Err(err) => CloudKeySaveResult {
-            applied: false,
+            state: CloudKeyApplyState::Failed,
             message: Some(format!(
                 "Saved, but the running API server did not accept the key: {err}"
             )),
@@ -3565,14 +3599,14 @@ mod tests {
         boot_plan, default_local_model, discard_pending_inference_setup_at,
         format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
         format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
-        matching_installed_model, model_names_match, normalize_host,
+        matching_installed_model, model_names_match, normalize_host, parse_cloud_reload_response,
         parse_configured_inference_config, parse_ollama_model_names,
         persist_confirmed_inference_config_at, preferred_installed_model,
         project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
         should_persist_resolved_model, spawn_owned_child, stage_pending_inference_config_at,
         startup_installed_model, upsert_engine_host, uv_sync_stderr_tail, BackendManager,
-        InferenceConfig, InferenceCredentialStore, PendingInferenceRollback, SetupStatus,
-        SourceKind, DESKTOP_UV_SYNC_COMMAND, PENDING_INFERENCE_API_KEY,
+        CloudKeyApplyState, InferenceConfig, InferenceCredentialStore, PendingInferenceRollback,
+        SetupStatus, SourceKind, DESKTOP_UV_SYNC_COMMAND, PENDING_INFERENCE_API_KEY,
     };
     use std::collections::HashMap;
     use std::path::Path;
@@ -4316,7 +4350,7 @@ mod tests {
         )
         .await;
 
-        assert!(!result.applied);
+        assert_eq!(result.state, CloudKeyApplyState::Pending);
         assert!(result
             .message
             .as_deref()
@@ -4339,12 +4373,120 @@ mod tests {
         )
         .await;
 
-        assert!(!result.applied);
+        assert_eq!(result.state, CloudKeyApplyState::Pending);
         assert!(result
             .message
             .as_deref()
             .unwrap_or_default()
             .contains("when the API server starts"));
+    }
+
+    #[test]
+    fn cloud_reload_response_requires_ok_status() {
+        assert!(parse_cloud_reload_response(
+            r#"{"status":"ok","message":"Cloud engine reloaded"}"#
+        )
+        .is_ok());
+
+        let no_cloud = parse_cloud_reload_response(
+            r#"{"status":"no_cloud","message":"No cloud models available (check API keys)"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(no_cloud, "No cloud models available (check API keys)");
+
+        let error =
+            parse_cloud_reload_response(r#"{"status":"error","message":"cloud engine failed"}"#)
+                .unwrap_err();
+        assert_eq!(error, "cloud engine failed");
+
+        assert!(parse_cloud_reload_response(r#"{"status":"unexpected"}"#).is_err());
+        assert!(parse_cloud_reload_response("not json").is_err());
+    }
+
+    #[test]
+    fn owned_cloud_reload_child_helper() {
+        if std::env::var_os("OPENJARVIS_CLOUD_RELOAD_CHILD").is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn owned_backend_reload_reads_json_status_from_http_200() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve(body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = socket.read(&mut request).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            });
+            (format!("http://{addr}/v1/cloud/reload"), handle)
+        }
+
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "tests::owned_cloud_reload_child_helper",
+            "--nocapture",
+        ])
+        .env("OPENJARVIS_CLOUD_RELOAD_CHILD", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+        let child = spawn_owned_child(&mut cmd).unwrap();
+        let mut manager = BackendManager::default();
+        manager.jarvis = Some(super::ChildHandle { child });
+        let backend = std::sync::Arc::new(tokio::sync::Mutex::new(manager));
+        let mut setup = SetupStatus::default();
+        setup.server_ready = true;
+        let status = std::sync::Arc::new(tokio::sync::Mutex::new(setup));
+
+        let cases = [
+            (
+                r#"{"status":"ok","message":"Cloud engine reloaded"}"#,
+                CloudKeyApplyState::Applied,
+            ),
+            (
+                r#"{"status":"no_cloud","message":"No cloud models available (check API keys)"}"#,
+                CloudKeyApplyState::Failed,
+            ),
+            (
+                r#"{"status":"error","message":"cloud engine failed"}"#,
+                CloudKeyApplyState::Failed,
+            ),
+        ];
+        for (body, expected) in cases {
+            let (url, server) = serve(body).await;
+            let result = reload_cloud_keys_for_owned_backend_at(
+                &backend,
+                &status,
+                vec![("OPENAI_API_KEY".into(), "test-key".into())],
+                &url,
+            )
+            .await;
+            server.await.unwrap();
+            assert_eq!(result.state, expected, "body={body}");
+            if expected == CloudKeyApplyState::Failed {
+                assert!(result
+                    .message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("did not accept the key"));
+            } else {
+                assert!(result.message.is_none());
+            }
+        }
+
+        backend.lock().await.stop_all().await;
     }
 
     #[tokio::test]

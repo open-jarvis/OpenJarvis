@@ -17,8 +17,10 @@ export const isTauri = () => typeof window !== 'undefined' && !!window.__TAURI_I
 
 export type CloudKeyStatus = Record<string, boolean>;
 
+export type CloudKeyApplyState = 'applied' | 'pending' | 'failed';
+
 export interface CloudKeySaveResult {
-  applied: boolean;
+  state: CloudKeyApplyState;
   message?: string | null;
 }
 
