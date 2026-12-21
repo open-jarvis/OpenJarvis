@@ -33,8 +33,17 @@ interface TtsStore {
 let audio: HTMLAudioElement | null = null;
 let objectUrl: string | null = null;
 let controller: AbortController | null = null;
+let speechEngine: SpeechSynthesis | null = null;
+let utterance: SpeechSynthesisUtterance | null = null;
+let cancelSystemSpeech: (() => void) | null = null;
 let token = 0;
 let healthProbe: Promise<void> | null = null;
+
+function canUseSystemSpeech(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.speechSynthesis?.speak === 'function'
+    && typeof SpeechSynthesisUtterance !== 'undefined';
+}
 
 /** Only a stream ending in the active conversation may trigger autoplay. */
 export function shouldAutoplayFinishedReply(
@@ -72,6 +81,81 @@ function teardown(): void {
     controller.abort();
     controller = null;
   }
+  if (utterance) {
+    const activeUtterance = utterance;
+    const activeEngine = speechEngine;
+    utterance = null;
+    speechEngine = null;
+    activeUtterance.onend = null;
+    activeUtterance.onerror = null;
+    activeEngine?.cancel();
+    cancelSystemSpeech?.();
+    cancelSystemSpeech = null;
+  }
+}
+
+function speakWithSystemVoice(
+  text: string,
+  mine: number,
+  onStart: () => void,
+  onEnd: () => void,
+): Promise<void> {
+  if (!canUseSystemSpeech()) {
+    return Promise.reject(new Error('System speech is not available'));
+  }
+
+  const engine = window.speechSynthesis;
+  const voices = engine.getVoices();
+  const localVoice = voices.find((voice) => voice.localService && /^en(?:-|$)/i.test(voice.lang))
+    ?? voices.find((voice) => voice.localService);
+  if (!localVoice) {
+    return Promise.reject(new Error('No installed local system voice is available'));
+  }
+  const activeUtterance = new SpeechSynthesisUtterance(text);
+  activeUtterance.voice = localVoice;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const clearActiveUtterance = () => {
+      if (utterance !== activeUtterance) return;
+      utterance = null;
+      speechEngine = null;
+      cancelSystemSpeech = null;
+    };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearActiveUtterance();
+      if (mine === token) onEnd();
+      resolve();
+    };
+
+    utterance = activeUtterance;
+    speechEngine = engine;
+    cancelSystemSpeech = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
+    activeUtterance.onstart = () => {
+      if (mine === token) onStart();
+    };
+    activeUtterance.onend = finish;
+    activeUtterance.onerror = (event) => {
+      if (settled) return;
+      settled = true;
+      clearActiveUtterance();
+      reject(new Error(`System speech failed: ${event.error}`));
+    };
+
+    try {
+      engine.speak(activeUtterance);
+    } catch (err) {
+      clearActiveUtterance();
+      reject(err);
+    }
+  });
 }
 
 export const useTtsStore = create<TtsStore>((set, get) => ({
@@ -84,13 +168,14 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
 
   ensureHealth: () => {
     if (healthProbe) return healthProbe;
+    if (canUseSystemSpeech()) set({ available: true });
     healthProbe = fetchTtsHealth()
       .then((health) => {
-        set({ available: health.available });
+        set({ available: health.available || canUseSystemSpeech() });
         if (!health.available) healthProbe = null;
       })
       .catch(() => {
-        set({ available: false });
+        set({ available: canUseSystemSpeech() });
         healthProbe = null;
       });
     return healthProbe;
@@ -137,11 +222,35 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
     } catch (err) {
       if (mine !== token) return;
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      const synthesisError = err instanceof Error ? err.message : 'Speech synthesis failed';
       teardown();
+      if (canUseSystemSpeech()) {
+        try {
+          await speakWithSystemVoice(
+            trimmed,
+            mine,
+            () => set({ state: 'speaking', speakingId: id }),
+            () => set({ state: 'idle', speakingId: null }),
+          );
+          return;
+        } catch (fallbackError) {
+          if (mine !== token) return;
+          const fallbackMessage = fallbackError instanceof Error
+            ? fallbackError.message
+            : 'Unknown system speech error';
+          set({
+            state: 'idle',
+            speakingId: null,
+            error: `${synthesisError}. Local system voice fallback failed: ${fallbackMessage}`,
+            errorId: id,
+          });
+          return;
+        }
+      }
       set({
         state: 'idle',
         speakingId: null,
-        error: err instanceof Error ? err.message : 'Speech synthesis failed',
+        error: synthesisError,
         errorId: id,
       });
     }

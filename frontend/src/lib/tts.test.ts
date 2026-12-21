@@ -35,12 +35,24 @@ class FakeAudio {
   }
 }
 
+class FakeUtterance {
+  onstart: (() => void) | null = null;
+  onend: (() => void) | null = null;
+  onerror: ((event: { error: string }) => void) | null = null;
+  voice: SpeechSynthesisVoice | null = null;
+
+  constructor(readonly text: string) {}
+}
+
 const created: string[] = [];
 const revoked: string[] = [];
 let urlCounter = 0;
 
 beforeEach(() => {
   vi.stubGlobal('Audio', FakeAudio as unknown as typeof Audio);
+  vi.stubGlobal('window', undefined);
+  vi.stubGlobal('speechSynthesis', undefined);
+  vi.stubGlobal('SpeechSynthesisUtterance', undefined);
   vi.stubGlobal('URL', {
     createObjectURL: () => {
       const url = `blob:fake/${++urlCounter}`;
@@ -77,6 +89,18 @@ function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+function installSystemSpeech() {
+  const utterances: FakeUtterance[] = [];
+  const engine = {
+    speak: vi.fn((value: FakeUtterance) => utterances.push(value)),
+    cancel: vi.fn(),
+    getVoices: () => [{ lang: 'en-US', localService: true } as SpeechSynthesisVoice],
+  };
+  vi.stubGlobal('window', { speechSynthesis: engine as unknown as SpeechSynthesis });
+  vi.stubGlobal('SpeechSynthesisUtterance', FakeUtterance as unknown as typeof SpeechSynthesisUtterance);
+  return { engine, utterances };
 }
 
 describe('shared voice output', () => {
@@ -159,6 +183,83 @@ describe('shared voice output', () => {
     expect(useTtsStore.getState().error).toBe('No text-to-speech backend available');
     expect(useTtsStore.getState().errorId).toBe('m1');
     expect(useTtsStore.getState().state).toBe('idle');
+  });
+
+  it('uses the installed system voice when server synthesis fails', async () => {
+    const { engine, utterances } = installSystemSpeech();
+    synth.mockRejectedValue(new Error('Kokoro synthesis failed'));
+    health.mockResolvedValue({ available: false });
+
+    await useTtsStore.getState().ensureHealth();
+    expect(useTtsStore.getState().available).toBe(true);
+
+    const speaking = useTtsStore.getState().speak('m1', 'Hello there');
+    await vi.waitFor(() => expect(utterances).toHaveLength(1));
+    expect(engine.speak).toHaveBeenCalledTimes(1);
+    expect(utterances[0].text).toBe('Hello there');
+    expect(utterances[0].voice?.localService).toBe(true);
+
+    utterances[0].onstart?.();
+    expect(useTtsStore.getState().state).toBe('speaking');
+    utterances[0].onend?.();
+    await speaking;
+
+    expect(useTtsStore.getState().state).toBe('idle');
+    expect(useTtsStore.getState().error).toBeNull();
+    expect(FakeAudio.instances).toHaveLength(0);
+  });
+
+  it('does not use a non-local system voice', async () => {
+    const { engine } = installSystemSpeech();
+    engine.getVoices = () => [{ lang: 'en-US', localService: false } as SpeechSynthesisVoice];
+    synth.mockRejectedValue(new Error('Server synthesis failed'));
+
+    await useTtsStore.getState().speak('m1', 'Hello there');
+
+    expect(engine.speak).not.toHaveBeenCalled();
+    expect(useTtsStore.getState().error).toBe(
+      'Server synthesis failed. Local system voice fallback failed: No installed local system voice is available',
+    );
+  });
+
+  it('keeps server audio as the preferred voice output', async () => {
+    const { engine } = installSystemSpeech();
+    synth.mockResolvedValue(new Blob(['wav']));
+
+    await useTtsStore.getState().speak('m1', 'Hello there');
+
+    expect(FakeAudio.instances).toHaveLength(1);
+    expect(engine.speak).not.toHaveBeenCalled();
+  });
+
+  it('reports both failures when the system voice fallback also fails', async () => {
+    const { utterances } = installSystemSpeech();
+    synth.mockRejectedValue(new Error('Server synthesis failed'));
+
+    const speaking = useTtsStore.getState().speak('m1', 'Hello there');
+    await vi.waitFor(() => expect(utterances).toHaveLength(1));
+    utterances[0].onerror?.({ error: 'voice-unavailable' });
+    await speaking;
+
+    expect(useTtsStore.getState().error).toBe(
+      'Server synthesis failed. Local system voice fallback failed: System speech failed: voice-unavailable',
+    );
+    expect(useTtsStore.getState().errorId).toBe('m1');
+    expect(useTtsStore.getState().state).toBe('idle');
+  });
+
+  it('cancels system speech when the user stops reading', async () => {
+    const { engine, utterances } = installSystemSpeech();
+    synth.mockRejectedValue(new Error('Server synthesis failed'));
+
+    const speaking = useTtsStore.getState().speak('m1', 'Hello there');
+    await vi.waitFor(() => expect(utterances).toHaveLength(1));
+    useTtsStore.getState().stop();
+    await speaking;
+
+    expect(engine.cancel).toHaveBeenCalledTimes(1);
+    expect(useTtsStore.getState().state).toBe('idle');
+    expect(useTtsStore.getState().error).toBeNull();
   });
 
   it('ignores empty text', async () => {

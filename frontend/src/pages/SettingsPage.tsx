@@ -861,7 +861,7 @@ export function SettingsPage() {
                 />
               </button>
             </SettingRow>
-            <SettingRow label="Voice" description="Backend and voice used for spoken replies">
+            <SettingRow label="Server voice" description="Server audio is preferred; the installed system voice is used if server synthesis fails">
               <div className="flex items-center gap-2">
                 <span
                   className="w-2 h-2 rounded-full"
