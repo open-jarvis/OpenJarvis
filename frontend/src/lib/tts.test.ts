@@ -209,6 +209,24 @@ describe('shared voice output', () => {
     expect(FakeAudio.instances).toHaveLength(0);
   });
 
+  it('falls back when health is available but server synthesis fails', async () => {
+    const { utterances } = installSystemSpeech();
+    health.mockResolvedValue({ available: true, backend: 'kokoro' });
+    synth.mockRejectedValue(new Error('Speech synthesis failed: 500'));
+
+    await useTtsStore.getState().ensureHealth();
+    expect(useTtsStore.getState().available).toBe(true);
+
+    const speaking = useTtsStore.getState().speak('m1', 'English reply');
+    await vi.waitFor(() => expect(utterances).toHaveLength(1));
+    expect(utterances[0].text).toBe('English reply');
+
+    utterances[0].onend?.();
+    await speaking;
+    expect(useTtsStore.getState().state).toBe('idle');
+    expect(useTtsStore.getState().error).toBeNull();
+  });
+
   it('does not use a non-local system voice', async () => {
     const { engine } = installSystemSpeech();
     engine.getVoices = () => [{ lang: 'en-US', localService: false } as SpeechSynthesisVoice];
