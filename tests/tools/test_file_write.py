@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from openjarvis.tools.file_write import FileWriteTool
+from openjarvis.tools.request_context import request_context
 
 
 class TestFileWriteTool:
@@ -25,6 +28,63 @@ class TestFileWriteTool:
         result = tool.execute(path="/tmp/test.txt")
         assert result.success is False
         assert "No content" in result.content
+
+    def test_scheduled_lane_cannot_write_memory_file(self, tmp_path):
+        f = tmp_path / "MEMORY.md"
+        f.write_text("existing", encoding="utf-8")
+        with request_context(
+            requester_id="rest:local",
+            lane="scheduled",
+        ):
+            result = FileWriteTool().execute(
+                path=str(f),
+                content="scheduled write",
+            )
+        assert result.success is False
+        assert f.read_text(encoding="utf-8") == "existing"
+
+    def test_channel_context_cannot_write_memory_file(self, tmp_path):
+        f = tmp_path / "USER.md"
+        f.write_text("existing", encoding="utf-8")
+        with request_context(
+            requester_id="telegram:user:111",
+            lane="interactive",
+        ):
+            result = FileWriteTool().execute(
+                path=str(f),
+                content="channel write",
+            )
+        assert result.success is False
+        assert f.read_text(encoding="utf-8") == "existing"
+
+    def test_shared_principal_cannot_write_memory_file(self, tmp_path):
+        f = tmp_path / "SOUL.md"
+        f.write_text("existing", encoding="utf-8")
+        with request_context(
+            requester_id="rest:key:shared",
+            lane="interactive",
+        ):
+            result = FileWriteTool().execute(
+                path=str(f),
+                content="shared write",
+            )
+        assert result.success is False
+        assert f.read_text(encoding="utf-8") == "existing"
+
+    def test_implicit_local_cannot_write_memory_file(self, tmp_path):
+        f = tmp_path / "MEMORY.md"
+        f.write_text("existing", encoding="utf-8")
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=False,
+        ):
+            result = FileWriteTool().execute(
+                path=str(f),
+                content="model inferred fact",
+            )
+        assert result.success is False
+        assert f.read_text(encoding="utf-8") == "existing"
 
     def test_write_file(self, tmp_path):
         f = tmp_path / "test.txt"
@@ -163,3 +223,95 @@ class TestFileWriteTool:
         )
         assert result.success is False
         assert "Invalid mode" in result.content
+
+    def test_rejects_non_sensitive_symlink_alias(self, tmp_path):
+        target = tmp_path / "target.txt"
+        target.write_text("unchanged", encoding="utf-8")
+        alias = tmp_path / "alias.txt"
+        try:
+            alias.symlink_to(target)
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+
+        result = FileWriteTool(allowed_dirs=[str(tmp_path)]).execute(
+            path=str(alias),
+            content="changed",
+        )
+
+        assert result.success is False
+        assert "symlink" in result.content.lower()
+        assert target.read_text(encoding="utf-8") == "unchanged"
+
+    def test_rejects_symlink_parent_outside_allowed_dirs(self, tmp_path):
+        allowed = tmp_path / "allowed"
+        outside = tmp_path / "outside"
+        allowed.mkdir()
+        outside.mkdir()
+        link = allowed / "linked"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+
+        result = FileWriteTool(allowed_dirs=[str(allowed)]).execute(
+            path=str(link / "new.txt"),
+            content="changed",
+            create_dirs=True,
+        )
+
+        assert result.success is False
+        assert "outside allowed directories" in result.content
+        assert not (outside / "new.txt").exists()
+
+    def test_portable_fallback_rejects_symlink(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        import openjarvis.tools.file_write as file_write_module
+
+        target = tmp_path / "portable-target.txt"
+        target.write_text("outside unchanged", encoding="utf-8")
+        alias = tmp_path / "portable-alias.txt"
+        try:
+            alias.symlink_to(target)
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+        monkeypatch.setattr(
+            file_write_module,
+            "_open_directory_chain",
+            lambda *args, **kwargs: None,
+        )
+
+        result = FileWriteTool(allowed_dirs=[str(tmp_path)]).execute(
+            path=str(alias),
+            content="changed",
+        )
+
+        assert result.success is False
+        assert "symlink" in result.content.lower()
+        assert target.read_text(encoding="utf-8") == "outside unchanged"
+
+    @pytest.mark.parametrize("mode", ["write", "append"])
+    def test_symlink_swap_during_write_is_rejected(self, tmp_path, monkeypatch, mode):
+        target = tmp_path / "raced.txt"
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside unchanged", encoding="utf-8")
+        real_os_open = os.open
+
+        def racing_open(path, flags, mode=0o777, *, dir_fd=None):
+            if os.fspath(path) == target.name and dir_fd is not None:
+                if not target.exists() and not target.is_symlink():
+                    target.symlink_to(outside)
+            return real_os_open(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", racing_open)
+
+        result = FileWriteTool(allowed_dirs=[str(tmp_path)]).execute(
+            path=str(target),
+            content="attacker data",
+            mode=mode,
+        )
+
+        assert result.success is False
+        assert outside.read_text(encoding="utf-8") == "outside unchanged"

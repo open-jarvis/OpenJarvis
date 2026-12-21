@@ -221,6 +221,33 @@ class TestBuildManagedSystemPrompt:
         # The agent's own template is carried into the assembled prompt.
         assert "Plain agent." in result
 
+    def test_managed_prompt_excludes_private_memory_and_profile(self, tmp_path):
+        from openjarvis.core.config import MemoryFilesConfig, SystemPromptConfig
+
+        soul = tmp_path / "SOUL.md"
+        memory = tmp_path / "MEMORY.md"
+        user = tmp_path / "USER.md"
+        soul.write_text("Managed soul", encoding="utf-8")
+        memory.write_text("Alice private memory", encoding="utf-8")
+        user.write_text("Alice private profile", encoding="utf-8")
+        app_config = SimpleNamespace(
+            memory_files=MemoryFilesConfig(
+                soul_path=str(soul),
+                memory_path=str(memory),
+                user_path=str(user),
+            ),
+            system_prompt=SystemPromptConfig(),
+        )
+        result = _build_managed_system_prompt(
+            "Managed agent",
+            app_config,
+            requester_id="telegram:user:alice",
+            user_content="hello",
+        )
+        assert "Managed soul" in result
+        assert "Alice private memory" not in result
+        assert "Alice private profile" not in result
+
     def test_matches_cli_builder_output(self, tmp_path):
         """Parity check: the helper produces exactly what a directly-
         constructed SystemPromptBuilder produces (same path the CLI uses),
@@ -238,5 +265,6 @@ class TestBuildManagedSystemPrompt:
             agent_template="Agent X.",
             memory_files_config=app_config.memory_files,
             system_prompt_config=app_config.system_prompt,
+            include_private_persona=False,
         ).build()
         assert helper_out == direct_out

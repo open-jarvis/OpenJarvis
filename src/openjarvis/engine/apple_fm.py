@@ -432,8 +432,18 @@ class AppleFMEngine(InferenceEngine):
     ) -> Dict[str, Any]:
         if not self._prepared:
             self.prepare(model)
+        request_timeout = kwargs.pop("timeout", None)
+        try:
+            request_timeout = (
+                float(request_timeout) if request_timeout is not None else None
+            )
+        except (TypeError, ValueError):
+            request_timeout = None
+        if request_timeout is not None and request_timeout <= 0:
+            request_timeout = None
         return self._ensure_loop().run(
-            self._respond(messages, model, temperature, max_tokens)
+            self._respond(messages, model, temperature, max_tokens),
+            timeout=request_timeout,
         )
 
     async def _respond(

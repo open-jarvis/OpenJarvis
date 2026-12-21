@@ -7,10 +7,13 @@ import json
 import logging
 import os
 import re
+import contextvars
 import threading
 import time
 import unicodedata
 import uuid
+import sqlite3
+import concurrent.futures
 from typing import Any, Dict, List, Optional
 
 from openjarvis.channels._stubs import BaseChannel, ChannelStatus
@@ -22,13 +25,29 @@ from openjarvis.channels.telegram import (
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Message, Role
 from openjarvis.server.session_store import SessionStore
+from openjarvis.tools._stubs import _BoundedToolRunner
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_LENGTH = 4000
 _SMS_MAX_LENGTH = 1600
 _EMPTY_RESPONSE_FALLBACK = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
-_OLLAMA_REQUEST_TIMEOUT_SECONDS = 60.0
+_OLLAMA_REQUEST_TIMEOUT_SECONDS = 120.0
+_INITIAL_TELEGRAM_RESPONSE_SECONDS = 120.0
+_MAX_LONG_REQUEST_SECONDS = 300.0
+_LONG_REQUEST_WORKERS = 4
+_LONG_REQUEST_MAX_ACTIVE = 12
+_CHANNEL_CLOSE_MAX_WAIT_SECONDS = 1.0
+_LONG_REQUEST_OVERLOAD_HE = "כרגע יש עומס על הבקשות. נסה שוב בעוד רגע."
+_LONG_REQUEST_OVERLOAD_EN = "The request queue is full. Please try again shortly."
+_LONG_REQUEST_PROGRESS_DEDUP_PREFIX = "long-progress:"
+_LONG_REQUEST_RESULT_DEDUP_PREFIX = "long-result:"
+_LONG_REQUEST_PROGRESS_HE = "עדיין עובד על הבקשה. אשלח תשובה כשהיא תהיה מוכנה."
+_LONG_REQUEST_PROGRESS_EN = "Still working on your request. I’ll send the result when it is ready."
+_LONG_REQUEST_TIMEOUT_HE = "לא הספקתי לסיים את הבקשה תוך 300 שניות. נסה שוב בקשה קצרה יותר."
+_LONG_REQUEST_TIMEOUT_EN = "I couldn't finish the request within 300 seconds. Please try again with a shorter request."
+_LONG_REQUEST_CANCELLED_HE = "הבקשה המתמשכת בוטלה."
+_LONG_REQUEST_CANCELLED_EN = "The in-progress request was cancelled."
 # First-person / passive "a device was changed" claims (Hebrew and English).
 _DEVICE_ACTION_CLAIM_RE = re.compile(
     r"(?<![א-ת])(?:כיביתי|הדלקתי|הפעלתי|נעלתי|פתחתי|סגרתי|קבעתי|שיניתי|"
@@ -70,8 +89,7 @@ def _failure_reply(exc: BaseException, user_text: str = "") -> str:
     if is_timeout_error(exc):
         seconds = f"{_OLLAMA_REQUEST_TIMEOUT_SECONDS:.0f}"
         return (
-            f"לא הספקתי לסיים בתוך {seconds} שניות. נסה שוב, או נסח את הבקשה "
-            "בקצרה."
+            f"לא הספקתי לסיים בתוך {seconds} שניות. נסה שוב, או נסח את הבקשה בקצרה."
             if hebrew
             else f"I couldn't finish within {seconds} seconds. Please try again "
             "or ask more briefly."
@@ -321,6 +339,18 @@ def _recovery_correlation_id(dedup_key: str) -> str:
     return "tg-recovery-" + dedup_key[len(_RECOVERY_DEDUP_PREFIX) :]
 
 
+def _long_request_correlation_id(dedup_key: str) -> str:
+    """Extract the original correlation id for a queued long-request result."""
+    dedup_key = str(dedup_key or "")
+    for prefix in (
+        _LONG_REQUEST_PROGRESS_DEDUP_PREFIX,
+        _LONG_REQUEST_RESULT_DEDUP_PREFIX,
+    ):
+        if dedup_key.startswith(prefix):
+            return dedup_key[len(prefix) :]
+    return ""
+
+
 def _is_send_outcome(value: Any) -> bool:
     """Structural check for a typed adapter outcome.
 
@@ -334,7 +364,6 @@ def _is_send_outcome(value: Any) -> bool:
         and isinstance(getattr(value, "accepted", None), bool)
         and hasattr(value, "message_ids")
     )
-
 
 class ChannelBridge:
     """Orchestrates incoming messages across multiple channel adapters.
@@ -387,8 +416,8 @@ class ChannelBridge:
         # Exact T2 action IDs presented in the latest approval notice/pending
         # listing.  A later "yes all" may only settle this context, never every
         # newly queued T2 action in the store.
-        self._approval_context_ids: Dict[str, set[str]] = {}
-        self._approval_batch_ids: Dict[str, str] = {}
+        self._approval_context_ids: Dict[tuple[str, str], set[str]] = {}
+        self._approval_batch_ids: Dict[tuple[str, str], str] = {}
         # Per-thread verdict of the latest send_to() call (see send_to).
         self._send_verdict = threading.local()
         # Queue drains are serialized; a caller that arrives mid-drain only
@@ -396,10 +425,27 @@ class ChannelBridge:
         self._drain_lock = threading.Lock()
         self._drain_again = False
         self._startup_thread: Optional[threading.Thread] = None
+        self._disconnected_for_restart = False
+        self._closing = False
         self._chat_history_cache: Dict[
             tuple[str, str, str],
             list[Dict[str, str]],
         ] = {}
+        self._cache_max_entries = 512
+        self._notification_timestamp_ttl_seconds = 3600
+        self._channel_request_executor = _BoundedToolRunner(
+            max_workers=_LONG_REQUEST_WORKERS,
+            max_pending=_LONG_REQUEST_MAX_ACTIVE - _LONG_REQUEST_WORKERS,
+            thread_name_prefix="openjarvis-channel-request",
+        )
+        self._channel_request_futures: Dict[
+            str,
+            concurrent.futures.Future[Any],
+        ] = {}
+        self._channel_request_states: Dict[str, Dict[str, Any]] = {}
+        self._channel_request_lock = threading.Lock()
+        self._early_claimed_update_ids: set[str] = set()
+        self._early_claim_lock = threading.Lock()
         self._subscribe_notifications()
 
         for channel in self._channels.values():
@@ -444,7 +490,11 @@ class ChannelBridge:
 
     def _startup_maintenance(self) -> None:
         try:
+            if self._closing:
+                return
             self._recover_at_startup()
+            if self._closing:
+                return
             self._drain_notification_queue()
         except Exception:
             logger.exception("Channel startup maintenance failed")
@@ -458,6 +508,7 @@ class ChannelBridge:
         return not thread.is_alive()
 
     def disconnect(self) -> None:
+        self._disconnected_for_restart = True
         timer = self._notification_retry_timer
         self._notification_retry_timer = None
         if timer is not None:
@@ -475,9 +526,127 @@ class ChannelBridge:
         finally:
             self._unsubscribe_notifications()
 
+    def restart(self) -> None:
+        """Reopen channel worker and session resources after an app lifespan."""
+        if not self._closing:
+            try:
+                self._channel_request_executor.restart()
+            except Exception:
+                pass
+            if self._disconnected_for_restart:
+                for channel in self._channels.values():
+                    try:
+                        channel.connect()
+                    except Exception:
+                        logger.debug(
+                            "Channel bridge restart reconnect failed",
+                            exc_info=True,
+                        )
+                self._disconnected_for_restart = False
+            self._subscribe_notifications()
+            self._start_startup_maintenance()
+            return
+        db_path = str(
+            getattr(self._session_store, "db_path", "") or ""
+        ).strip()
+        old_close = getattr(self._session_store, "close", None)
+        if callable(old_close):
+            try:
+                old_close()
+            except Exception:
+                pass
+        if db_path:
+            self._session_store = SessionStore(db_path=db_path)
+        else:
+            self._session_store = SessionStore(db_path=":memory:")
+        self._channel_request_executor = _BoundedToolRunner(
+            max_workers=_LONG_REQUEST_WORKERS,
+            max_pending=_LONG_REQUEST_MAX_ACTIVE - _LONG_REQUEST_WORKERS,
+            thread_name_prefix="openjarvis-channel-request",
+        )
+        with self._channel_request_lock:
+            self._channel_request_states.clear()
+            self._channel_request_futures.clear()
+        with self._early_claim_lock:
+            self._early_claimed_update_ids.clear()
+        self._closing = False
+        for channel in self._channels.values():
+            try:
+                channel.connect()
+            except Exception:
+                logger.debug(
+                    "Channel bridge restart reconnect failed",
+                    exc_info=True,
+                )
+        self._disconnected_for_restart = False
+        self._subscribe_notifications()
+        self._start_startup_maintenance()
+
     def close(self) -> None:
+        self._closing = True
+        with self._channel_request_lock:
+            futures = list(self._channel_request_futures.items())
+            states = list(self._channel_request_states.items())
+            self._channel_request_futures.clear()
+            self._channel_request_states.clear()
+        close_deadline = time.monotonic() + _CHANNEL_CLOSE_MAX_WAIT_SECONDS
+        for correlation_id, future in futures:
+            state = next(
+                (item for key, item in states if key == correlation_id),
+                {},
+            )
+            cancel_event = state.get("cancel_event")
+            if hasattr(cancel_event, "set"):
+                cancel_event.set()
+            future.cancel()
+            timer = state.get("timer")
+            if isinstance(timer, threading.Timer):
+                timer.cancel()
+            if not future.done():
+                try:
+                    remaining = max(
+                        0.0,
+                        close_deadline - time.monotonic(),
+                    )
+                    if remaining > 0:
+                        future.result(timeout=remaining)
+                except concurrent.futures.TimeoutError:
+                    pass
+                except BaseException:
+                    pass
+            self._ledger_call(
+                "advance_delivery",
+                "telegram",
+                correlation_id,
+                "interrupted",
+                expected_from="processing",
+                reason="process_closed",
+                recovery_action="notice_pending",
+            )
+        try:
+            self._channel_request_executor.shutdown()
+            self._channel_request_executor.wait_for_running(
+                _CHANNEL_CLOSE_MAX_WAIT_SECONDS
+            )
+        except Exception:
+            pass
         self.disconnect()
-        self.close_session_store()
+        startup_thread = self._startup_thread
+        if (
+            startup_thread is not None
+            and startup_thread is not threading.current_thread()
+        ):
+            startup_thread.join(timeout=1.0)
+        drain_acquired = False
+        try:
+            drain_acquired = self._drain_lock.acquire(timeout=2.0)
+        except Exception:
+            drain_acquired = False
+        if drain_acquired:
+            try:
+                self.close_session_store()
+            finally:
+                self._drain_lock.release()
 
     def close_session_store(self) -> None:
         close_store = getattr(self._session_store, "close", None)
@@ -563,6 +732,7 @@ class ChannelBridge:
         correlation_id: str = "",
         owner_id: str = "",
         process_id: str = "",
+        notification_dedup_key: str = "",
     ) -> bool:
         """Send text to a native recipient on a named channel adapter.
 
@@ -600,6 +770,7 @@ class ChannelBridge:
                 owner_id=owner_id,
                 process_id=process_id,
                 _ledger=ledger,
+                notification_dedup_key=notification_dedup_key,
             )
         except Exception as exc:
             self._ledger_send_aborted(ledger, exc)
@@ -620,6 +791,7 @@ class ChannelBridge:
         owner_id: str = "",
         process_id: str = "",
         _ledger: Optional["_SendLedgerContext"] = None,
+        notification_dedup_key: str = "",
     ) -> bool:
         """Authorise (owner/requester/recipient checks) and hand off the send."""
         ch = self._channels.get(channel_type)
@@ -847,6 +1019,7 @@ class ChannelBridge:
                 "owner_id": owner_id,
             },
             ledger=_ledger,
+            notification_dedup_key=notification_dedup_key,
         )
 
     # --------------------------------------------------------------
@@ -887,9 +1060,7 @@ class ChannelBridge:
         cid = str(correlation_id or "").strip()
         if channel_type != "telegram" or not cid:
             return ""
-        row = self._ledger_call(
-            "get_delivery_routing", "telegram", correlation_id=cid
-        )
+        row = self._ledger_call("get_delivery_routing", "telegram", correlation_id=cid)
         if not isinstance(row, dict):
             return ""
         if row.get("state") not in ("reply_generated", "send_attempted"):
@@ -916,6 +1087,7 @@ class ChannelBridge:
         conversation_id: str,
         metadata: Dict[str, Any],
         ledger: Optional[_SendLedgerContext],
+        notification_dedup_key: str = "",
     ) -> bool:
         """Hand the text to the adapter; for Telegram, record the typed outcome."""
         if ledger is not None:
@@ -936,21 +1108,27 @@ class ChannelBridge:
 
         def mark_attempt(total_chunks: int) -> None:
             # Fired by the adapter immediately before its first API request.
-            self._ledger_call(
-                "advance_delivery",
-                "telegram",
-                cid,
-                "send_attempted",
-                expected_from="reply_generated",
-                total_chunks=total_chunks,
-            )
+            if notification_dedup_key:
+                self._ledger_call(
+                    "mark_notification_send_attempt",
+                    notification_dedup_key,
+                )
+            if cid:
+                self._ledger_call(
+                    "advance_delivery",
+                    "telegram",
+                    cid,
+                    "send_attempted",
+                    expected_from="reply_generated",
+                    total_chunks=total_chunks,
+                )
 
         outcome = ch.send_detailed(  # type: ignore[attr-defined]
             recipient,
             content,
             conversation_id=conversation_id,
             metadata=metadata,
-            on_attempt=mark_attempt if cid else None,
+            on_attempt=mark_attempt if (cid or notification_dedup_key) else None,
         )
         if not _is_send_outcome(outcome):
             return bool(outcome)
@@ -1074,7 +1252,7 @@ class ChannelBridge:
         """Register an external ChannelMessage callback."""
         self._handlers.append(handler)
 
-    def _on_telegram_update_received(self, msg: Any) -> None:
+    def _on_telegram_update_received(self, msg: Any) -> bool:
         """Durably record an authorized Telegram update before session locking.
 
         This callback runs from the Telegram adapter immediately after allowlist
@@ -1083,11 +1261,10 @@ class ChannelBridge:
         it to ``processing`` and the reply states.
         """
         if getattr(msg, "channel", "") != "telegram":
-            return
+            return False
         metadata = getattr(msg, "metadata", {}) or {}
         update_id = str(
-            (metadata.get("update_id") if isinstance(metadata, dict) else "")
-            or ""
+            (metadata.get("update_id") if isinstance(metadata, dict) else "") or ""
         ).strip()
         correlation_id = str(
             (metadata.get("correlation_id") if isinstance(metadata, dict) else "")
@@ -1097,7 +1274,18 @@ class ChannelBridge:
         sender_id = str(getattr(msg, "sender", "") or "").strip()
         chat_id = str(getattr(msg, "conversation_id", "") or "").strip()
         if not update_id or not sender_id or not chat_id:
-            return
+            return False
+        claim_update = getattr(self._session_store, "claim_update", None)
+        if callable(claim_update):
+            try:
+                if not claim_update("telegram", update_id):
+                    return False
+            except Exception:
+                logger.exception("Failed to durably claim Telegram update at receipt")
+                return False
+        if str(getattr(msg, "content", "") or "").strip():
+            with self._early_claim_lock:
+                self._early_claimed_update_ids.add(update_id)
         requester_id = f"telegram:user:{sender_id}"
         session_key = f"telegram:user:{sender_id}:chat:{chat_id}"
         owner_id = requester_id
@@ -1112,6 +1300,7 @@ class ChannelBridge:
             session_key=session_key,
             reply_to_message_id=str(getattr(msg, "message_id", "") or ""),
         )
+        return True
 
     # --------------------------------------------------------------
     # Incoming message handling
@@ -1121,9 +1310,7 @@ class ChannelBridge:
         """Route an adapter ChannelMessage through the same chat bridge."""
         metadata = getattr(msg, "metadata", {}) or {}
         update_id = str(
-            metadata.get("update_id", "")
-            if isinstance(metadata, dict)
-            else ""
+            metadata.get("update_id", "") if isinstance(metadata, dict) else ""
         ).strip()
         owner_id = str(
             ((metadata or {}).get("owner_id") if isinstance(metadata, dict) else "")
@@ -1170,14 +1357,19 @@ class ChannelBridge:
             return None
         if msg.channel == "telegram" and update_id:
             # Claim only authorized updates so a rejected sender leaves no trace.
-            claim_update = getattr(self._session_store, "claim_update", None)
-            if callable(claim_update):
-                try:
-                    if not claim_update("telegram", update_id):
+            with self._early_claim_lock:
+                early_claimed = update_id in self._early_claimed_update_ids
+                if early_claimed:
+                    self._early_claimed_update_ids.discard(update_id)
+            if not early_claimed:
+                claim_update = getattr(self._session_store, "claim_update", None)
+                if callable(claim_update):
+                    try:
+                        if not claim_update("telegram", update_id):
+                            return None
+                    except Exception:
+                        logger.exception("Failed to atomically claim Telegram update")
                         return None
-                except Exception:
-                    logger.exception("Failed to atomically claim Telegram update")
-                    return None
         if not owner_id:
             owner_id = requester_principal or authorization_id or sender_id
 
@@ -1225,6 +1417,13 @@ class ChannelBridge:
                 )
             raise
         if not str(response or "").strip():
+            if ledgered:
+                with self._channel_request_lock:
+                    long_request_active = correlation_id in self._channel_request_states
+                if long_request_active:
+                    # The 120-second progress window handed ownership to the
+                    # durable background job; do not mark the update ignored.
+                    return None
             if ledgered:
                 self._ledger_call(
                     "advance_delivery",
@@ -1773,11 +1972,19 @@ class ChannelBridge:
 
         # Command routing
         stripped = content.strip()
-        approval_reply = self._handle_approval_reply(
-            stripped,
-            requester_id=requester_id or authorization_id or sender_id,
-            chat_id=chat_id,
-        )
+        approval_reply = None
+        try:
+            from openjarvis.tools.request_context import execution_deadline
+
+            with execution_deadline(_OLLAMA_REQUEST_TIMEOUT_SECONDS):
+                approval_reply = self._handle_approval_reply(
+                    stripped,
+                    requester_id=requester_id or authorization_id or sender_id,
+                    chat_id=chat_id,
+                )
+        except Exception:
+            logger.exception("Failed to execute approval reply")
+            approval_reply = "לא הצלחתי לעבד את האישור. הפעולה לא בוצעה."
         if approval_reply is not None:
             return approval_reply
 
@@ -1916,9 +2123,22 @@ class ChannelBridge:
             return ""
         action_ids = [str(p["action_id"]) for p in pending]
         if requester_id:
-            self._approval_context_ids[requester_id] = {
-                action_id for action_id in action_ids
-            }
+            if store is not None:
+                for action_id in action_ids:
+                    store.present_action(
+                        action_id,
+                        requester_id=requester_id,
+                        chat_id=str(chat_id or "").strip(),
+                    )
+            context_key = (
+                str(requester_id).strip(),
+                str(chat_id or "").strip(),
+            )
+            self._bounded_cache_put(
+                self._approval_context_ids,
+                context_key,
+                {action_id for action_id in action_ids},
+            )
         if store is None:
             try:
                 from openjarvis.tools.proactive_tools import get_store
@@ -1940,9 +2160,22 @@ class ChannelBridge:
                 chat_id=chat_id,
             )
             if batch_id:
-                self._approval_batch_ids[requester_id] = batch_id
+                self._bounded_cache_put(
+                    self._approval_batch_ids,
+                    (
+                        str(requester_id).strip(),
+                        str(chat_id or "").strip(),
+                    ),
+                    batch_id,
+                )
             else:
-                self._approval_batch_ids.pop(requester_id, None)
+                self._approval_batch_ids.pop(
+                    (
+                        str(requester_id).strip(),
+                        str(chat_id or "").strip(),
+                    ),
+                    None,
+                )
         lines = []
         for action_id in action_ids:
             description = ""
@@ -1953,9 +2186,7 @@ class ChannelBridge:
                 except Exception:
                     description = ""
             lines.append(
-                f"- {action_id}: {description[:300]}"
-                if description
-                else f"- {action_id}"
+                f"- {action_id}: {description}" if description else f"- {action_id}"
             )
         listing = "\n".join(lines)
         first = action_ids[0]
@@ -2111,14 +2342,55 @@ class ChannelBridge:
             )
 
             store = self._approval_store or get_store()
+            context_key = (
+                str(requester_id).strip(),
+                str(chat_id or "").strip(),
+            )
+            presented_ids = self._approval_context_ids.get(context_key)
+            if not presented_ids:
+                try:
+                    presented_ids = (
+                        store.list_presented_actions(
+                            requester_id=str(requester_id).strip(),
+                            chat_id=str(chat_id or "").strip(),
+                        )
+                        if hasattr(store, "list_presented_actions")
+                        else set()
+                    )
+                    if presented_ids:
+                        self._bounded_cache_put(
+                            self._approval_context_ids,
+                            context_key,
+                            presented_ids,
+                        )
+                except Exception:
+                    presented_ids = None
+            batch_id = self._approval_batch_ids.get(context_key, "")
+            if not batch_id:
+                try:
+                    live_batch = store.get_live_approval_batch(
+                        str(requester_id).strip()
+                    )
+                    if (
+                        isinstance(live_batch, dict)
+                        and str(live_batch.get("chat_id") or "").strip()
+                        == str(chat_id or "").strip()
+                    ):
+                        batch_id = str(live_batch.get("batch_id") or "").strip()
+                        if batch_id:
+                            self._bounded_cache_put(
+                                self._approval_batch_ids,
+                                context_key,
+                                batch_id,
+                            )
+                except Exception:
+                    batch_id = ""
             processed = parse_approval_response(
                 content,
                 store,
                 requester_id=requester_id,
-                batch_id=self._approval_batch_ids.get(requester_id, ""),
-                presented_action_ids=(
-                    self._approval_context_ids.get(requester_id)
-                ),
+                batch_id=batch_id,
+                presented_action_ids=presented_ids,
                 chat_id=chat_id,
             )
         except Exception:
@@ -2154,9 +2426,7 @@ class ChannelBridge:
 
             lines.append(self._execute_approved(store, action, requester_id))
 
-        bulk_notice = self._sensitive_bulk_approval_notice(
-            content, store, requester_id
-        )
+        bulk_notice = self._sensitive_bulk_approval_notice(content, store, requester_id)
         if bulk_notice and lines:
             lines.append(bulk_notice)
         return "\n".join(lines) if lines else None
@@ -2186,6 +2456,15 @@ class ChannelBridge:
             return self._handle_more(
                 sender_id,
                 channel_type,
+                requester_id=requester_id,
+                owner_id=owner_id,
+            )
+
+        if cmd == "/cancel":
+            if channel_type != "telegram":
+                return None
+            return self._cancel_channel_request(
+                chat_id=chat_id,
                 requester_id=requester_id,
                 owner_id=owner_id,
             )
@@ -2434,21 +2713,39 @@ class ChannelBridge:
             from openjarvis.tools.proactive_tools import get_store
 
             store = self._approval_store or get_store()
-            pending = store.list_pending(requester_id=requester_id)
-            uncertain = store.list_uncertain(requester_id=requester_id)
+            chat_id_value = str(chat_id or "").strip()
+            pending = store.list_pending(
+                requester_id=requester_id,
+                chat_id=chat_id_value,
+            )
+            uncertain = store.list_uncertain(
+                requester_id=requester_id,
+                chat_id=chat_id_value,
+            )
         except Exception:
             logger.exception("Failed to list pending actions")
             return "לא הצלחתי לקרוא את רשימת הפעולות הממתינות."
         if requester_id:
             from openjarvis.tools.approval_store import TIER_MEDIUM
 
-            self._approval_context_ids[requester_id] = {
-                str(action.id) for action in pending
-            }
+            if store is not None:
+                for action in pending:
+                    store.present_action(
+                        action.id,
+                        requester_id=requester_id,
+                        chat_id=str(chat_id or "").strip(),
+                    )
+            context_key = (
+                str(requester_id).strip(),
+                str(chat_id or "").strip(),
+            )
+            self._bounded_cache_put(
+                self._approval_context_ids,
+                context_key,
+                {str(action.id) for action in pending},
+            )
             medium_ids = [
-                str(action.id)
-                for action in pending
-                if action.tier == TIER_MEDIUM
+                str(action.id) for action in pending if action.tier == TIER_MEDIUM
             ]
             batch_id = store.create_approval_batch(
                 requester_id,
@@ -2456,9 +2753,22 @@ class ChannelBridge:
                 chat_id=chat_id,
             )
             if batch_id:
-                self._approval_batch_ids[requester_id] = batch_id
+                self._bounded_cache_put(
+                    self._approval_batch_ids,
+                    (
+                        str(requester_id).strip(),
+                        str(chat_id or "").strip(),
+                    ),
+                    batch_id,
+                )
             else:
-                self._approval_batch_ids.pop(requester_id, None)
+                self._approval_batch_ids.pop(
+                    (
+                        str(requester_id).strip(),
+                        str(chat_id or "").strip(),
+                    ),
+                    None,
+                )
         if not pending and not uncertain:
             return "אין פעולות רגישות ממתינות לאישור."
 
@@ -2711,7 +3021,792 @@ class ChannelBridge:
                 return False
         return True
 
+    def _queue_long_request_progress(
+        self,
+        correlation_id: str,
+        chat_id: str,
+        requester_id: str,
+        owner_id: str,
+        content: str,
+    ) -> bool:
+        correlation_id = str(correlation_id or "").strip()
+        chat_id = _normalize_telegram_chat_key(chat_id)
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip() or requester_id
+        if not correlation_id or not chat_id or not requester_id:
+            return False
+        message = (
+            _LONG_REQUEST_PROGRESS_HE
+            if re.search(r"[א-ת]", content)
+            else _LONG_REQUEST_PROGRESS_EN
+        )
+        dedup_key = f"{_LONG_REQUEST_PROGRESS_DEDUP_PREFIX}{correlation_id}"
+        queued = self._ledger_call(
+            "queue_notification",
+            dedup_key,
+            "telegram",
+            chat_id,
+            message,
+            requester_id=requester_id,
+            owner_id=owner_id,
+        )
+        if queued:
+            self._ledger_call(
+                "advance_channel_request",
+                correlation_id,
+                "progress",
+                expected_from="queued",
+                progress_sent=True,
+            )
+        return bool(queued)
+
+    def _queue_long_request_result(
+        self,
+        correlation_id: str,
+        chat_id: str,
+        requester_id: str,
+        owner_id: str,
+        message: str,
+    ) -> bool:
+        correlation_id = str(correlation_id or "").strip()
+        chat_id = _normalize_telegram_chat_key(chat_id)
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip() or requester_id
+        message = _normalize_channel_response(message)
+        if not correlation_id or not chat_id or not requester_id or not message:
+            return False
+        return bool(
+            self._ledger_call(
+                "queue_notification",
+                f"{_LONG_REQUEST_RESULT_DEDUP_PREFIX}{correlation_id}",
+                "telegram",
+                chat_id,
+                message,
+                requester_id=requester_id,
+                owner_id=owner_id,
+            )
+        )
+
+    def _channel_request_accepting_result(
+        self,
+        *,
+        channel_type: str,
+        correlation_id: str,
+    ) -> bool:
+        """Whether a Telegram worker may still publish or persist a result."""
+        if str(channel_type or "").strip() != "telegram":
+            return True
+        if self._closing:
+            return False
+        correlation_id = str(correlation_id or "").strip()
+        if not correlation_id:
+            return True
+        with self._channel_request_lock:
+            state = self._channel_request_states.get(correlation_id)
+        if state is not None:
+            if state.get("completion_won"):
+                return True
+            deadline_at = float(state.get("deadline_at") or 0.0)
+            return deadline_at <= 0.0 or time.time() < deadline_at
+        job = self._ledger_call(
+            "get_channel_request",
+            correlation_id,
+        )
+        if not isinstance(job, dict):
+            return True
+        return str(job.get("state") or "") in {"queued", "progress"}
+
+    def _append_channel_assistant_if_active(
+        self,
+        *,
+        sender_id: str,
+        channel_type: str,
+        content: str,
+        correlation_id: str,
+        action_outcome: str,
+        requester_id: str,
+        owner_id: str,
+    ) -> bool:
+        """Atomically claim completion and append the Telegram assistant result."""
+        correlation_id = str(correlation_id or "").strip()
+        if str(channel_type or "").strip() != "telegram":
+            self._session_store.append_message(
+                sender_id,
+                channel_type,
+                "assistant",
+                content,
+                correlation_id=correlation_id,
+                action_outcome=action_outcome,
+                requester_id=requester_id,
+                owner_id=owner_id,
+            )
+            return True
+        with self._channel_request_lock:
+            state = self._channel_request_states.get(correlation_id)
+            if state is None:
+                job = self._ledger_call(
+                    "get_channel_request",
+                    correlation_id,
+                )
+                if isinstance(job, dict) and str(job.get("state") or "") not in {
+                    "queued",
+                    "progress",
+                }:
+                    return False
+            elif state.get("completion_won"):
+                pass
+            else:
+                if time.time() >= float(state.get("deadline_at") or 0.0):
+                    return False
+                completed = self._ledger_call(
+                    "advance_channel_request",
+                    correlation_id,
+                    "completed",
+                    expected_from=(
+                        "progress"
+                        if state.get("progress_sent")
+                        else "queued"
+                    ),
+                )
+                if completed is not True:
+                    return False
+                state["completion_won"] = True
+            self._session_store.append_message(
+                sender_id,
+                channel_type,
+                "assistant",
+                content,
+                correlation_id=correlation_id,
+                action_outcome=action_outcome,
+                requester_id=requester_id,
+                owner_id=owner_id,
+            )
+        return True
+
+    def _on_channel_request_done(
+        self,
+        correlation_id: str,
+        future: concurrent.futures.Future[Any],
+    ) -> None:
+        correlation_id = str(correlation_id or "").strip()
+        with self._channel_request_lock:
+            state = self._channel_request_states.get(correlation_id)
+        if state is None:
+            return
+        if future.cancelled():
+            cancel_transition = self._ledger_call(
+                "advance_channel_request",
+                correlation_id,
+                "cancelled",
+                expected_from=(
+                    "progress"
+                    if state.get("progress_sent")
+                    else "queued"
+                ),
+                reason="future_cancelled",
+            )
+            if cancel_transition is not True:
+                return
+            with self._channel_request_lock:
+                self._channel_request_states.pop(correlation_id, None)
+                self._channel_request_futures.pop(correlation_id, None)
+            timer = state.get("timer")
+            if isinstance(timer, threading.Timer):
+                timer.cancel()
+            return
+        try:
+            response = future.result()
+            if (
+                hasattr(response, "metadata")
+                and isinstance(getattr(response, "metadata", None), dict)
+                and getattr(response, "metadata", {}).get("deadline_expired")
+                is True
+            ):
+                self._expire_channel_request(correlation_id)
+                return
+        except concurrent.futures.CancelledError:
+            return
+        except BaseException as exc:
+            with self._channel_request_lock:
+                if self._channel_request_states.get(correlation_id) is not state:
+                    return
+                self._channel_request_states.pop(correlation_id, None)
+                self._channel_request_futures.pop(correlation_id, None)
+            timer = state.get("timer")
+            if isinstance(timer, threading.Timer):
+                timer.cancel()
+            deadline_expired = (
+                time.time() >= float(state.get("deadline_at") or 0.0)
+            )
+            timed_out = deadline_expired and isinstance(exc, TimeoutError)
+            if deadline_expired and not timed_out:
+                try:
+                    from openjarvis.agents._utility_commands import is_timeout_error
+
+                    timed_out = is_timeout_error(exc)
+                except Exception:
+                    timed_out = False
+            new_state = "timed_out" if timed_out else "interrupted"
+            self._ledger_call(
+                "advance_channel_request",
+                correlation_id,
+                new_state,
+                expected_from=(
+                    "progress"
+                    if state.get("progress_sent")
+                    else "queued"
+                ),
+                reason=(
+                    "absolute_deadline"
+                    if timed_out
+                    else (
+                        "worker_timeout"
+                        if isinstance(exc, TimeoutError)
+                        else "worker_error"
+                    )
+                ),
+            )
+            if isinstance(exc, BaseException) and not isinstance(exc, Exception):
+                # A process-level crash (for example an injected
+                # ``BaseException``) leaves the delivery ledger unchanged so
+                # the existing restart recovery can mark it interrupted and
+                # tell the sender to resend.  It must never be reclassified
+                # as a normal delivery failure inside the crashed process.
+                return
+            if timed_out:
+                self._ledger_call(
+                    "advance_delivery",
+                    "telegram",
+                    correlation_id,
+                    "delivery_failed",
+                    expected_from="processing",
+                    error_class="TimeoutError",
+                    reason="absolute_300_seconds",
+                    recovery_action="notice_pending",
+                )
+            else:
+                self._ledger_call(
+                    "advance_delivery",
+                    "telegram",
+                    correlation_id,
+                    "delivery_failed",
+                    expected_from="processing",
+                    error_class=type(exc).__name__,
+                    reason=(
+                        "worker_timeout"
+                        if isinstance(exc, TimeoutError)
+                        else "worker_error"
+                    ),
+                    recovery_action="notice_pending",
+                )
+            if state.get("progress_sent"):
+                hebrew = bool(re.search(r"[א-ת]", str(state.get("content") or "")))
+                message = (
+                    _LONG_REQUEST_TIMEOUT_HE
+                    if timed_out and hebrew
+                    else (
+                        _LONG_REQUEST_TIMEOUT_EN
+                        if timed_out
+                        else _failure_reply(exc, str(state.get("content") or ""))
+                    )
+                )
+                self._session_store.append_message(
+                    str(state.get("sender_id") or ""),
+                    "telegram",
+                    "assistant",
+                    message,
+                    correlation_id=correlation_id,
+                    action_outcome="failed",
+                    requester_id=str(state.get("requester_id") or ""),
+                    owner_id=str(state.get("owner_id") or ""),
+                )
+                self._queue_long_request_result(
+                    correlation_id,
+                    str(state.get("chat_id") or ""),
+                    str(state.get("requester_id") or ""),
+                    str(state.get("owner_id") or ""),
+                    message,
+                )
+            return
+
+        with self._channel_request_lock:
+            active = self._channel_request_states.get(correlation_id)
+            if active is not state:
+                return
+            if time.time() >= float(state.get("deadline_at") or 0.0):
+                expired = True
+            else:
+                expired = False
+            if not expired and state.get("progress_sent"):
+                self._channel_request_states.pop(correlation_id, None)
+                self._channel_request_futures.pop(correlation_id, None)
+        if expired:
+            self._expire_channel_request(correlation_id)
+            return
+
+        completed_transition = self._ledger_call(
+            "advance_channel_request",
+            correlation_id,
+            "completed",
+            expected_from=(
+                "progress"
+                if state.get("progress_sent")
+                else "queued"
+            ),
+        )
+        if state.get("progress_sent"):
+            self._ledger_call(
+                "advance_delivery",
+                "telegram",
+                correlation_id,
+                "reply_generated",
+                expected_from="processing",
+            )
+            self._queue_long_request_result(
+                correlation_id,
+                str(state.get("chat_id") or ""),
+                str(state.get("requester_id") or ""),
+                str(state.get("owner_id") or ""),
+                response,
+            )
+            with self._channel_request_lock:
+                self._channel_request_states.pop(correlation_id, None)
+                self._channel_request_futures.pop(correlation_id, None)
+            timer = state.get("timer")
+            if isinstance(timer, threading.Timer):
+                timer.cancel()
+
+    def _expire_channel_request(self, correlation_id: str) -> None:
+        correlation_id = str(correlation_id or "").strip()
+        with self._channel_request_lock:
+            state = self._channel_request_states.pop(correlation_id, None)
+            future = self._channel_request_futures.pop(correlation_id, None)
+        if state is None:
+            return
+        if state.get("completion_won"):
+            return
+        cancel_event = state.get("cancel_event")
+        if hasattr(cancel_event, "set"):
+            cancel_event.set()
+        if future is not None:
+            future.cancel()
+        timer = state.get("timer")
+        if isinstance(timer, threading.Timer):
+            timer.cancel()
+        timed_transition = self._ledger_call(
+            "advance_channel_request",
+            correlation_id,
+            "timed_out",
+            expected_from=(
+                "progress"
+                if state.get("progress_sent")
+                else "queued"
+            ),
+            reason="absolute_deadline",
+        )
+        if timed_transition is not True:
+            return
+        self._ledger_call(
+            "advance_delivery",
+            "telegram",
+            correlation_id,
+            "delivery_failed",
+            expected_from="processing",
+            error_class="TimeoutError",
+            reason="absolute_300_seconds",
+            recovery_action="notice_pending",
+        )
+        hebrew = bool(re.search(r"[א-ת]", str(state.get("content") or "")))
+        message = (
+            _LONG_REQUEST_TIMEOUT_HE
+            if hebrew
+            else _LONG_REQUEST_TIMEOUT_EN
+        )
+        self._session_store.append_message(
+            str(state.get("sender_id") or ""),
+            "telegram",
+            "assistant",
+            message,
+            correlation_id=correlation_id,
+            action_outcome="failed",
+            requester_id=str(state.get("requester_id") or ""),
+            owner_id=str(state.get("owner_id") or ""),
+        )
+        self._queue_long_request_result(
+            correlation_id,
+            str(state.get("chat_id") or ""),
+            str(state.get("requester_id") or ""),
+            str(state.get("owner_id") or ""),
+            message,
+        )
+
+    def _cancel_channel_request(
+        self,
+        *,
+        chat_id: str,
+        requester_id: str,
+        owner_id: str,
+    ) -> str:
+        chat_id = _normalize_telegram_chat_key(chat_id)
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip() or requester_id
+        active = self._ledger_call(
+            "get_active_channel_request",
+            chat_id=chat_id,
+            requester_id=requester_id,
+            owner_id=owner_id,
+        )
+        correlation_id = (
+            str(active.get("correlation_id") or "").strip()
+            if isinstance(active, dict)
+            else ""
+        )
+        if not correlation_id:
+            return "אין כרגע בקשה פעילה לביטול." if chat_id else "No active request to cancel."
+        hebrew = True
+        with self._channel_request_lock:
+            state = self._channel_request_states.get(correlation_id)
+            if state is not None and state.get("completion_won"):
+                return "הבקשה כבר הושלמה ולא ניתנת לביטול." if chat_id else "The request already completed and cannot be cancelled."
+            state = self._channel_request_states.pop(correlation_id, None)
+            future = self._channel_request_futures.pop(correlation_id, None)
+        if state is not None:
+            hebrew = bool(re.search(r"[א-ת]", str(state.get("content") or "")))
+            cancel_event = state.get("cancel_event")
+            if hasattr(cancel_event, "set"):
+                cancel_event.set()
+            timer = state.get("timer")
+            if isinstance(timer, threading.Timer):
+                timer.cancel()
+        if future is not None:
+            future.cancel()
+        cancel_transition = self._ledger_call(
+            "advance_channel_request",
+            correlation_id,
+            "cancelled",
+            expected_from=("progress" if state and state.get("progress_sent") else "queued"),
+            reason="user_cancel",
+        )
+        if cancel_transition is not True:
+            return "הבקשה כבר הושלמה ולא ניתנת לביטול." if chat_id else "The request already completed and cannot be cancelled."
+        self._ledger_call(
+            "advance_delivery",
+            "telegram",
+            correlation_id,
+            "delivery_failed",
+            expected_from="processing",
+            error_class="CancelledError",
+            reason="user_cancel",
+            recovery_action="notice_pending",
+        )
+        message = _LONG_REQUEST_CANCELLED_HE if hebrew else _LONG_REQUEST_CANCELLED_EN
+        self._session_store.append_message(
+            str((state or {}).get("sender_id") or ""),
+            "telegram",
+            "assistant",
+            message,
+            correlation_id=correlation_id,
+            action_outcome="cancelled",
+            requester_id=requester_id,
+            owner_id=owner_id,
+        )
+        return message
+
     def _handle_chat(
+        self,
+        sender_id: str,
+        content: str,
+        channel_type: str,
+        max_length: int,
+        requester_id: str = "",
+        stored_user_content: str = "",
+        correlation_id: str = "",
+        chat_id: str = "",
+        owner_id: str = "",
+    ) -> str:
+        """Enforce one outer wall-clock budget across every channel route."""
+        correlation_id = str(correlation_id or uuid.uuid4().hex).strip()
+        if channel_type == "telegram" and chat_id:
+            with self._channel_request_lock:
+                if self._closing or len(
+                    self._channel_request_states
+                ) >= _LONG_REQUEST_MAX_ACTIVE:
+                    self._ledger_call(
+                        "advance_delivery",
+                        "telegram",
+                        correlation_id,
+                        "delivery_failed",
+                        expected_from="processing",
+                        error_class="Overload",
+                        reason="capacity_overload",
+                        recovery_action="notice_pending",
+                    )
+                    return (
+                        _LONG_REQUEST_OVERLOAD_HE
+                        if re.search(r"[א-ת]", content)
+                        else _LONG_REQUEST_OVERLOAD_EN
+                    )
+            state: Dict[str, Any] = {
+                "progress_sent": False,
+                "future": None,
+                "timer": None,
+                "cancel_event": threading.Event(),
+                "sender_id": str(sender_id or "").strip(),
+                "chat_id": _normalize_telegram_chat_key(chat_id),
+                "requester_id": str(requester_id or "").strip(),
+                "owner_id": str(owner_id or "").strip()
+                or str(requester_id or "").strip(),
+                "content": str(stored_user_content or content or "").strip(),
+                "deadline_at": time.time() + _MAX_LONG_REQUEST_SECONDS,
+            }
+            try:
+                from openjarvis.tools.request_context import request_context
+                from openjarvis.tools.request_context import set_tool_cancel_event
+
+                routing = self._ledger_call(
+                    "get_delivery_routing",
+                    "telegram",
+                    correlation_id=correlation_id,
+                )
+                update_id = (
+                    str(routing.get("update_id") or "").strip()
+                    if isinstance(routing, dict)
+                    else ""
+                )
+                session_key = str(sender_id or "").strip()
+                self._ledger_call(
+                    "begin_channel_request",
+                    correlation_id,
+                    channel_type="telegram",
+                    chat_id=state["chat_id"],
+                    sender_id=session_key,
+                    requester_id=state["requester_id"],
+                    owner_id=state["owner_id"],
+                    session_key=session_key,
+                    update_id=update_id,
+                    absolute_deadline=state["deadline_at"],
+                )
+
+                def terminalize_capacity_rejection() -> None:
+                    self._ledger_call(
+                        "advance_channel_request",
+                        correlation_id,
+                        "cancelled",
+                        expected_from="queued",
+                        reason="capacity_overload",
+                    )
+                    self._ledger_call(
+                        "advance_delivery",
+                        "telegram",
+                        correlation_id,
+                        "delivery_failed",
+                        expected_from="processing",
+                        error_class="Overload",
+                        reason="capacity_overload",
+                        recovery_action="notice_pending",
+                    )
+
+                def run_request() -> str:
+                    with request_context(
+                        requester_id=requester_id,
+                        chat_id=chat_id,
+                        correlation_id=correlation_id,
+                        owner_id=owner_id,
+                        lane="interactive",
+                        deadline_timeout=_MAX_LONG_REQUEST_SECONDS,
+                    ):
+                        set_tool_cancel_event(state["cancel_event"])
+                        if (
+                            state["cancel_event"].is_set()
+                            or time.time() >= float(state["deadline_at"])
+                        ):
+                            return ""
+                        return self._handle_chat_impl(
+                            sender_id,
+                            content,
+                            channel_type,
+                            max_length,
+                            requester_id=requester_id,
+                            stored_user_content=content,
+                            correlation_id=correlation_id,
+                            chat_id=chat_id,
+                            owner_id=owner_id,
+                        )
+
+                with self._channel_request_lock:
+                    if self._closing or len(
+                        self._channel_request_states
+                    ) >= _LONG_REQUEST_MAX_ACTIVE:
+                        terminalize_capacity_rejection()
+                        return (
+                            _LONG_REQUEST_OVERLOAD_HE
+                            if re.search(r"[א-ת]", content)
+                            else _LONG_REQUEST_OVERLOAD_EN
+                        )
+                    try:
+                        future = self._channel_request_executor.submit(
+                            run_request,
+                            _context=contextvars.copy_context(),
+                            _tool_name="telegram_request",
+                        )
+                    except RuntimeError:
+                        terminalize_capacity_rejection()
+                        return (
+                            _LONG_REQUEST_OVERLOAD_HE
+                            if re.search(r"[א-ת]", content)
+                            else _LONG_REQUEST_OVERLOAD_EN
+                        )
+                    if future is None:
+                        terminalize_capacity_rejection()
+                        return (
+                            _LONG_REQUEST_OVERLOAD_HE
+                            if re.search(r"[א-ת]", content)
+                            else _LONG_REQUEST_OVERLOAD_EN
+                        )
+                    state["future"] = future
+                    self._channel_request_states[correlation_id] = state
+                    self._channel_request_futures[correlation_id] = future
+                future.add_done_callback(
+                    lambda completed: self._on_channel_request_done(
+                        correlation_id,
+                        completed,
+                    )
+                )
+                timer = threading.Timer(
+                    _MAX_LONG_REQUEST_SECONDS,
+                    lambda: self._expire_channel_request(correlation_id),
+                )
+                timer.daemon = True
+                state["timer"] = timer
+                timer.start()
+
+                try:
+                    response = future.result(
+                        timeout=_INITIAL_TELEGRAM_RESPONSE_SECONDS
+                    )
+                    if (
+                        hasattr(response, "metadata")
+                        and isinstance(getattr(response, "metadata", None), dict)
+                        and getattr(response, "metadata", {}).get(
+                            "deadline_expired"
+                        )
+                        is True
+                    ):
+                        self._expire_channel_request(correlation_id)
+                        return ""
+                    if time.time() >= float(state["deadline_at"]):
+                        self._expire_channel_request(correlation_id)
+                        return ""
+                    with self._channel_request_lock:
+                        active = self._channel_request_states.get(correlation_id)
+                        if active is not state:
+                            return ""
+                        self._channel_request_states.pop(correlation_id, None)
+                        self._channel_request_futures.pop(correlation_id, None)
+                    self._ledger_call(
+                        "advance_channel_request",
+                        correlation_id,
+                        "completed",
+                        expected_from=(
+                            "progress"
+                            if state.get("progress_sent")
+                            else "queued"
+                        ),
+                    )
+                    timer.cancel()
+                    return response
+                except concurrent.futures.CancelledError:
+                    with self._channel_request_lock:
+                        self._channel_request_states.pop(correlation_id, None)
+                        self._channel_request_futures.pop(correlation_id, None)
+                    timer.cancel()
+                    return ""
+                except concurrent.futures.TimeoutError:
+                    if future.done():
+                        try:
+                            response = future.result()
+                        except BaseException:
+                            return ""
+                        if time.time() >= float(state["deadline_at"]):
+                            self._expire_channel_request(correlation_id)
+                            return ""
+                        with self._channel_request_lock:
+                            active = self._channel_request_states.get(correlation_id)
+                            if active is not state:
+                                return ""
+                            self._channel_request_states.pop(correlation_id, None)
+                            self._channel_request_futures.pop(correlation_id, None)
+                        self._ledger_call(
+                            "advance_channel_request",
+                            correlation_id,
+                            "completed",
+                            expected_from=(
+                                "progress"
+                                if state.get("progress_sent")
+                                else "queued"
+                            ),
+                        )
+                        timer.cancel()
+                        return response
+                    state["progress_sent"] = True
+                    self._ledger_call(
+                        "mark_delivery_progress",
+                        "telegram",
+                        correlation_id,
+                        progress_text=(
+                            _LONG_REQUEST_PROGRESS_HE
+                            if re.search(r"[א-ת]", content)
+                            else _LONG_REQUEST_PROGRESS_EN
+                        ),
+                    )
+                    self._queue_long_request_progress(
+                        correlation_id,
+                        chat_id,
+                        requester_id,
+                        owner_id,
+                        content,
+                    )
+                    return ""
+            except Exception as exc:
+                try:
+                    from openjarvis.agents._utility_commands import is_timeout_error
+
+                    timed_out = is_timeout_error(exc)
+                except Exception:
+                    timed_out = False
+                if timed_out:
+                    if channel_type == "telegram":
+                        return ""
+                    return _failure_reply(exc, content)
+                logger.exception("Channel long-request dispatch failed")
+                return _EMPTY_RESPONSE_FALLBACK
+        try:
+            from openjarvis.tools.request_context import execution_deadline
+
+            with execution_deadline(_OLLAMA_REQUEST_TIMEOUT_SECONDS):
+                return self._handle_chat_impl(
+                    sender_id,
+                    content,
+                    channel_type,
+                    max_length,
+                    requester_id=requester_id,
+                    stored_user_content=stored_user_content,
+                    correlation_id=correlation_id,
+                    chat_id=chat_id,
+                    owner_id=owner_id,
+                )
+        except Exception as exc:
+            try:
+                from openjarvis.agents._utility_commands import is_timeout_error
+
+                timed_out = is_timeout_error(exc)
+            except Exception:
+                timed_out = False
+            if timed_out:
+                return _failure_reply(exc, content)
+            raise
+
+    def _handle_chat_impl(
         self,
         sender_id: str,
         content: str,
@@ -2731,6 +3826,11 @@ class ChannelBridge:
         ).strip()
         correlation_id = str(correlation_id or uuid.uuid4().hex).strip()
         stored_content = stored_user_content or content
+        if not self._channel_request_accepting_result(
+            channel_type=channel_type,
+            correlation_id=correlation_id,
+        ):
+            return ""
         get_or_create = getattr(self._session_store, "get_or_create", None)
         if callable(get_or_create):
             try:
@@ -2789,11 +3889,36 @@ class ChannelBridge:
         try:
             get_orchestrator = getattr(self._system, "_get_orchestrator", None)
             if callable(get_orchestrator):
-                ha_read = get_orchestrator()._try_home_assistant_read(
-                    content,
-                    prior_messages=prior_messages,
+                from openjarvis.tools.request_context import (
+                    get_execution_deadline,
+                    request_context,
                 )
+
+                with request_context(
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=owner_id,
+                    lane="interactive",
+                    deadline_timeout=_OLLAMA_REQUEST_TIMEOUT_SECONDS,
+                ):
+                    deadline = get_execution_deadline()
+                    timeout_override = (
+                        max(0.0, float(deadline) - time.monotonic())
+                        if deadline is not None
+                        else None
+                    )
+                    ha_read = get_orchestrator()._try_home_assistant_read(
+                        content,
+                        prior_messages=prior_messages,
+                        timeout_override=timeout_override,
+                    )
                 if isinstance(ha_read, dict) and ha_read:
+                    if not self._channel_request_accepting_result(
+                        channel_type=channel_type,
+                        correlation_id=correlation_id,
+                    ):
+                        return ""
                     response_text = _normalize_channel_response(
                         ha_read.get("content", "")
                     )
@@ -2817,16 +3942,16 @@ class ChannelBridge:
                             requester_id=requester_id,
                             owner_id=owner_id,
                         )
-                    self._session_store.append_message(
-                        sender_id,
-                        channel_type,
-                        "assistant",
-                        response_text,
+                    if not self._append_channel_assistant_if_active(
+                        sender_id=sender_id,
+                        channel_type=channel_type,
+                        content=response_text,
                         correlation_id=correlation_id,
                         action_outcome="verified",
                         requester_id=requester_id,
                         owner_id=owner_id,
-                    )
+                    ):
+                        return ""
                     return response_text
         except Exception:
             logger.exception("Channel HA live-read routing failed")
@@ -2841,13 +3966,27 @@ class ChannelBridge:
                     chat_id=chat_id,
                     correlation_id=correlation_id,
                     owner_id=owner_id,
+                    lane="interactive",
                 ):
-                    result = self._deep_research_agent.run(content)
+                    result = self._deep_research_agent.run(
+                        content,
+                        timeout=_OLLAMA_REQUEST_TIMEOUT_SECONDS,
+                    )
+                if not self._channel_request_accepting_result(
+                    channel_type=channel_type,
+                    correlation_id=correlation_id,
+                ):
+                    return ""
                 response_text = _normalize_channel_response(
                     result.content if hasattr(result, "content") else ""
                 )
             except Exception as exc:
                 logger.error("DeepResearch agent failed: %s", exc)
+                if not self._channel_request_accepting_result(
+                    channel_type=channel_type,
+                    correlation_id=correlation_id,
+                ):
+                    return ""
                 response_text = _EMPTY_RESPONSE_FALLBACK
         elif self._system is not None:
             try:
@@ -2881,6 +4020,7 @@ class ChannelBridge:
                         chat_id=chat_id,
                         correlation_id=correlation_id,
                         owner_id=owner_id,
+                        lane="interactive",
                     ):
                         result = self._system.ask(
                             content,
@@ -2907,6 +4047,11 @@ class ChannelBridge:
                     else str(result or "")
                 )
                 response_text = _normalize_channel_response(response_text)
+                if not self._channel_request_accepting_result(
+                    channel_type=channel_type,
+                    correlation_id=correlation_id,
+                ):
+                    return ""
                 tool_results = (
                     result.get("tool_results", []) if isinstance(result, dict) else []
                 )
@@ -2945,31 +4090,47 @@ class ChannelBridge:
                     logger.exception("Memory claim guard failed")
             except Exception as exc:
                 logger.exception("Error in JarvisSystem.ask()")
+                if not self._channel_request_accepting_result(
+                    channel_type=channel_type,
+                    correlation_id=correlation_id,
+                ):
+                    return ""
                 error_msg = _failure_reply(exc, content)
-                self._session_store.append_message(
-                    sender_id,
-                    channel_type,
-                    "assistant",
-                    error_msg,
+                if not self._append_channel_assistant_if_active(
+                    sender_id=sender_id,
+                    channel_type=channel_type,
+                    content=error_msg,
                     correlation_id=correlation_id,
                     action_outcome="failed",
                     requester_id=requester_id,
                     owner_id=owner_id,
-                )
+                ):
+                    return ""
                 return error_msg
         else:
+            if not self._channel_request_accepting_result(
+                channel_type=channel_type,
+                correlation_id=correlation_id,
+            ):
+                return ""
             error_msg = _EMPTY_RESPONSE_FALLBACK
-            self._session_store.append_message(
-                sender_id,
-                channel_type,
-                "assistant",
-                error_msg,
+            if not self._append_channel_assistant_if_active(
+                sender_id=sender_id,
+                channel_type=channel_type,
+                content=error_msg,
                 correlation_id=correlation_id,
                 action_outcome="failed",
                 requester_id=requester_id,
                 owner_id=owner_id,
-            )
+            ):
+                return ""
             return error_msg
+
+        if not self._channel_request_accepting_result(
+            channel_type=channel_type,
+            correlation_id=correlation_id,
+        ):
+            return ""
 
         # Format and possibly truncate
         formatted = self._format_response(
@@ -2980,20 +4141,24 @@ class ChannelBridge:
             requester_id=requester_id,
             owner_id=owner_id,
         )
-        self._session_store.append_message(
-            sender_id,
-            channel_type,
-            "assistant",
-            response_text,
+        if not self._append_channel_assistant_if_active(
+            sender_id=sender_id,
+            channel_type=channel_type,
+            content=response_text,
             correlation_id=correlation_id,
             action_outcome="responded",
             requester_id=requester_id,
             owner_id=owner_id,
-        )
+        ):
+            return ""
         cached_history.append(
             {"role": "assistant", "content": str(response_text or "")}
         )
-        self._chat_history_cache[cache_key] = cached_history
+        self._bounded_cache_put(
+            self._chat_history_cache,
+            cache_key,
+            cached_history,
+        )
         return formatted
 
     def _format_response(
@@ -3024,6 +4189,30 @@ class ChannelBridge:
     # --------------------------------------------------------------
     # Notifications
     # --------------------------------------------------------------
+
+    def _bounded_cache_put(
+        self,
+        cache: Dict[Any, Any],
+        key: Any,
+        value: Any,
+    ) -> None:
+        cache[key] = value
+        while len(cache) > self._cache_max_entries:
+            try:
+                oldest = next(iter(cache))
+            except StopIteration:
+                break
+            cache.pop(oldest, None)
+
+    def _prune_notification_timestamps(self, now: float) -> None:
+        cutoff = now - self._notification_timestamp_ttl_seconds
+        stale = [
+            key
+            for key, timestamp in self._notification_timestamps.items()
+            if float(timestamp) < cutoff
+        ]
+        for key in stale:
+            self._notification_timestamps.pop(key, None)
 
     def _subscribe_notifications(self) -> None:
         if self._notifications_subscribed:
@@ -3124,6 +4313,7 @@ class ChannelBridge:
                     continue
             throttle_key = f"{event_key}:{pref_channel}:{recipient}"
             with self._notification_lock:
+                self._prune_notification_timestamps(now)
                 last = self._notification_timestamps.get(throttle_key, 0)
                 if now - last < 300:
                     continue
@@ -3141,21 +4331,16 @@ class ChannelBridge:
                 process_id=event_process_id,
             ):
                 continue
-            if self._send_notification(
-                pref_channel,
-                recipient,
-                message,
-                dedup_key=dedup_key,
-                requester_id=target_requester,
-                chat_id=recipient if pref_channel == "telegram" else "",
-                owner_id=target_owner,
-                process_id=event_process_id,
-            ):
+            self._drain_notification_queue()
+            status = self._session_store.get_notification_status(dedup_key)
+            if status and status.get("status") == "sent":
                 delivered_any = True
                 with self._notification_lock:
-                    self._notification_timestamps[throttle_key] = now
-            else:
-                self._schedule_notification_retry(30)
+                    self._bounded_cache_put(
+                        self._notification_timestamps,
+                        throttle_key,
+                        now,
+                    )
         if delivered_any:
             logger.info("Delivered one or more notification recipients")
 
@@ -3256,7 +4441,11 @@ class ChannelBridge:
                 chat_id=chat_id,
                 owner_id=owner_id,
                 process_id=process_id,
-                correlation_id=_recovery_correlation_id(dedup_key),
+                correlation_id=(
+                    _recovery_correlation_id(dedup_key)
+                    or _long_request_correlation_id(dedup_key)
+                ),
+                notification_dedup_key=dedup_key,
             )
             if not delivered:
                 if getattr(self._send_verdict, "state", "") == "delivery_unknown":
@@ -3484,9 +4673,16 @@ class ChannelBridge:
                 return
 
     def _drain_notification_queue_once(self) -> None:
+        if self._closing:
+            return
         try:
             self._session_store.prune_notification_deliveries(older_than_days=30)
             pending = self._session_store.get_pending_notifications(limit=100)
+        except sqlite3.ProgrammingError as exc:
+            if self._closing or "closed database" in str(exc).lower():
+                return
+            logger.exception("Unable to read notification delivery queue")
+            return
         except Exception:
             logger.exception("Unable to read notification delivery queue")
             return
@@ -3524,23 +4720,12 @@ class ChannelBridge:
                 and process_id.startswith("process:")
                 and process_id != f"process:{os.getpid()}"
             ):
-                try:
-                    discard = getattr(
-                        self._session_store,
-                        "discard_notification",
-                        None,
-                    )
-                    if callable(discard):
-                        discard(dedup_key)
-                    else:
-                        self._session_store.mark_notification_status(
-                            dedup_key,
-                            "failed",
-                            error="Notification row belongs to a stale process",
-                            retry_delay_seconds=30,
-                        )
-                except Exception:
-                    logger.exception("Unable to discard stale notification")
+                self._ledger_call(
+                    "mark_stale_notification_failed",
+                    dedup_key,
+                    error="Notification row belongs to a stale process",
+                    retry_delay_seconds=30,
+                )
                 continue
             if not self._notification_ownership_ok(
                 dedup_key,
@@ -3561,6 +4746,26 @@ class ChannelBridge:
                     retry_delay_seconds=30,
                 )
                 continue
+            current_process_id = f"process:{os.getpid()}"
+            claim = getattr(
+                self._session_store,
+                "claim_notification",
+                None,
+            )
+            if callable(claim):
+                try:
+                    claimed = claim(
+                        dedup_key,
+                        current_process_id,
+                        requester_id=requester_id,
+                        owner_id=owner_id,
+                        recipient=recipient,
+                    )
+                except Exception:
+                    logger.exception("Unable to claim notification for delivery")
+                    claimed = False
+                if not claimed:
+                    continue
             if self._send_notification(
                 channel_type,
                 recipient,
@@ -3616,6 +4821,20 @@ class ChannelBridge:
                 owner_id=owner_id,
                 chat_id=chat_id,
             )
+        if str(dedup_key or "").startswith(
+            (
+                _LONG_REQUEST_PROGRESS_DEDUP_PREFIX,
+                _LONG_REQUEST_RESULT_DEDUP_PREFIX,
+            )
+        ):
+            return self._long_request_notice_is_authorized(
+                dedup_key,
+                channel_type,
+                recipient,
+                requester_id=requester_id,
+                owner_id=owner_id,
+                chat_id=chat_id,
+            )
         return self._notification_recipient_is_persisted(
             channel_type,
             recipient,
@@ -3624,6 +4843,69 @@ class ChannelBridge:
             process_id=process_id,
             chat_id=chat_id,
         )
+
+    def _long_request_notice_is_authorized(
+        self,
+        dedup_key: str,
+        channel_type: str,
+        recipient: str,
+        *,
+        requester_id: str = "",
+        owner_id: str = "",
+        chat_id: str = "",
+    ) -> bool:
+        """A Telegram long-request notice may target only its original job."""
+        if channel_type != "telegram":
+            return False
+        dedup_key = str(dedup_key or "")
+        if dedup_key.startswith(_LONG_REQUEST_PROGRESS_DEDUP_PREFIX):
+            prefix = _LONG_REQUEST_PROGRESS_DEDUP_PREFIX
+            allowed_states = {"processing"}
+        elif dedup_key.startswith(_LONG_REQUEST_RESULT_DEDUP_PREFIX):
+            prefix = _LONG_REQUEST_RESULT_DEDUP_PREFIX
+            allowed_states = {
+                "reply_generated",
+                "delivery_failed",
+            }
+        else:
+            return False
+        correlation_id = dedup_key[len(prefix) :].strip()
+        row = self._ledger_call(
+            "get_delivery_routing",
+            "telegram",
+            correlation_id=correlation_id,
+        )
+        if not isinstance(row, dict):
+            return False
+        if str(row.get("state") or "") not in allowed_states:
+            return False
+        if (
+            str(row.get("state") or "") == "delivery_failed"
+            and str(row.get("recovery_action") or "")
+            in {"long_result_send_attempted", "notice_queued", "notice_sent"}
+        ):
+            return False
+        notification_status = self._ledger_call(
+            "get_notification_status",
+            dedup_key,
+        )
+        if (
+            isinstance(notification_status, dict)
+            and int(notification_status.get("send_attempted") or 0) == 1
+        ):
+            return False
+        target = _normalize_telegram_chat_key(recipient)
+        if not target or str(row.get("chat_id") or "") != target:
+            return False
+        if chat_id and _normalize_telegram_chat_key(chat_id) != target:
+            return False
+        row_requester = str(row.get("requester_id") or "").strip()
+        row_owner = str(row.get("owner_id") or "").strip() or row_requester
+        if row_requester and str(requester_id or "").strip() != row_requester:
+            return False
+        if row_owner and str(owner_id or "").strip() != row_owner:
+            return False
+        return True
 
     def _recovery_notice_is_authorized(
         self,

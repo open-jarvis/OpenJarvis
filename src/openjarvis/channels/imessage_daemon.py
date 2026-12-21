@@ -239,6 +239,8 @@ def run_daemon(
                         chat_id=chat_identifier,
                         correlation_id=uuid.uuid4().hex,
                         owner_id=effective_owner_id,
+                        lane="interactive",
+                        deadline_timeout=120.0,
                     ):
                         response = handler(text)
                     if response:
@@ -402,7 +404,36 @@ if __name__ == "__main__":
     def handler(text: str) -> str:
         # run_daemon() supplies the native sender requester and owner context;
         # replacing those values here would lose the real native identity.
-        result = agent.run(text)
+        from openjarvis.tools.request_context import (
+            get_chat_id,
+            get_correlation_id,
+            get_owner_id,
+            get_requester_id,
+            request_context,
+        )
+
+        with request_context(
+            requester_id=get_requester_id(),
+            chat_id=get_chat_id(),
+            correlation_id=get_correlation_id(),
+            owner_id=get_owner_id(),
+            lane="interactive",
+            deadline_timeout=120.0,
+        ):
+            try:
+                import inspect
+
+                run_signature = inspect.signature(agent.run)
+                accepts_timeout = "timeout" in run_signature.parameters or any(
+                    parameter.kind == inspect.Parameter.VAR_KEYWORD
+                    for parameter in run_signature.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_timeout = False
+            if accepts_timeout:
+                result = agent.run(text, timeout=120.0)
+            else:
+                result = agent.run(text)
         return result.content or "No results found."
 
     run_daemon(

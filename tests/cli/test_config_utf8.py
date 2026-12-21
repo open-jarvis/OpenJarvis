@@ -173,7 +173,7 @@ def test_auth_revoke_is_explicit_when_environment_key_overrides(
         result = CliRunner().invoke(cli, ["auth", "revoke-key"])
 
     assert result.exit_code == 0, result.output
-    assert "running server does not reload" in result.output
+    assert "reloads the config key" in result.output
     assert "environment key" in result.output.lower()
     assert "restart" in result.output.lower()
 

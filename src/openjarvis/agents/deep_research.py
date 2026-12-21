@@ -7,6 +7,9 @@ results, and produces narrative answers with inline source citations.
 
 from __future__ import annotations
 
+import re
+import threading
+import time
 from typing import Any, List, Optional
 
 from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
@@ -219,6 +222,106 @@ class DeepResearchAgent(ToolUsingAgent):
         context: Optional[AgentContext] = None,
         **kwargs: Any,
     ) -> AgentResult:
+        overall_timeout = kwargs.get("timeout")
+        try:
+            overall_timeout = (
+                float(overall_timeout) if overall_timeout is not None else None
+            )
+        except (TypeError, ValueError):
+            overall_timeout = None
+        deadline = (
+            time.monotonic() + overall_timeout
+            if overall_timeout is not None and overall_timeout > 0
+            else None
+        )
+        try:
+            from openjarvis.tools.request_context import get_execution_deadline
+
+            outer_deadline = get_execution_deadline()
+        except Exception:
+            outer_deadline = None
+        if outer_deadline is not None:
+            deadline = (
+                outer_deadline if deadline is None else min(outer_deadline, deadline)
+            )
+        cancel_event = threading.Event()
+
+        def _effective_deadline() -> float | None:
+            effective = deadline
+            try:
+                from openjarvis.tools.request_context import get_execution_deadline
+
+                outer = get_execution_deadline()
+            except Exception:
+                outer = None
+            if outer is not None:
+                effective = outer if effective is None else min(outer, effective)
+            return effective
+
+        def _timeout_result(
+            turns: int,
+            all_tool_results: list[ToolResult],
+            usage: dict[str, int],
+        ) -> AgentResult:
+            cancel_event.set()
+            seconds = f"{overall_timeout:.0f}" if overall_timeout is not None else ""
+            hebrew = bool(re.search(r"[א-ת]", str(input or "")))
+            content = (
+                f"לא הספקתי לסיים את המחקר בתוך {seconds} שניות."
+                if hebrew
+                else (f"I couldn’t finish the research within {seconds} seconds.")
+            )
+            timeout_usage = dict(usage)
+            timeout_usage["timed_out"] = True
+            timeout_usage["timeout_seconds"] = overall_timeout
+            self._emit_turn_end(turns=turns, timed_out=True)
+            return AgentResult(
+                content=content,
+                tool_results=all_tool_results,
+                turns=turns,
+                metadata=timeout_usage,
+            )
+
+        def _remaining_timeout() -> float:
+            if cancel_event.is_set():
+                return 0.0
+            effective = _effective_deadline()
+            if effective is None:
+                return 0.0
+            return effective - time.monotonic()
+
+        def _deadline_reached() -> bool:
+            if cancel_event.is_set():
+                return True
+            effective = _effective_deadline()
+            if effective is not None and time.monotonic() >= effective:
+                cancel_event.set()
+                return True
+            return False
+
+        def _generate_with_deadline(
+            messages: list[Message],
+            **extra_kwargs: Any,
+        ) -> dict:
+            effective = _effective_deadline()
+            if effective is not None:
+                remaining = _remaining_timeout()
+                if remaining < 1.0:
+                    raise TimeoutError("Deep research deadline reached")
+                extra_kwargs["timeout"] = remaining
+            return self._generate(messages, **extra_kwargs)
+
+        def _is_timeout_error(exc: BaseException) -> bool:
+            try:
+                from openjarvis.agents._utility_commands import is_timeout_error
+
+                if is_timeout_error(exc):
+                    return True
+            except Exception:
+                pass
+            name = type(exc).__name__.lower()
+            return isinstance(exc, TimeoutError) or "timeout" in name
+
         # Direct/standalone callers do not automatically pass through server
         # authentication.  Establish the explicit local CLI namespace rather
         # than allowing knowledge/memory tools to run with an empty identity.
@@ -266,12 +369,24 @@ class DeepResearchAgent(ToolUsingAgent):
 
         for _turn in range(self._max_turns):
             turns += 1
+            if _deadline_reached():
+                return _timeout_result(turns, all_tool_results, total_usage)
 
             if self._loop_guard:
                 messages = self._loop_guard.compress_context(messages)
 
             # Pass tools to engine for native function calling
-            result = self._generate(messages, tools=tools_openai)
+            try:
+                result = _generate_with_deadline(
+                    messages,
+                    tools=tools_openai,
+                )
+            except Exception as exc:
+                if _is_timeout_error(exc):
+                    return _timeout_result(turns, all_tool_results, total_usage)
+                raise
+            if _deadline_reached():
+                return _timeout_result(turns, all_tool_results, total_usage)
 
             # Accumulate token usage
             usage = result.get("usage", {})
@@ -296,7 +411,22 @@ class DeepResearchAgent(ToolUsingAgent):
                             ),
                         )
                     )
-                    synth = self._generate(messages)
+                    try:
+                        synth = _generate_with_deadline(messages)
+                    except Exception as exc:
+                        if _is_timeout_error(exc):
+                            return _timeout_result(
+                                turns,
+                                all_tool_results,
+                                total_usage,
+                            )
+                        raise
+                    if _deadline_reached():
+                        return _timeout_result(
+                            turns,
+                            all_tool_results,
+                            total_usage,
+                        )
                     content = synth.get("content", "")
                     u = synth.get("usage", {})
                     for k in total_usage:
@@ -351,6 +481,8 @@ class DeepResearchAgent(ToolUsingAgent):
 
             # Execute each tool call and append results
             for tc_raw in tool_calls_raw:
+                if _deadline_reached():
+                    return _timeout_result(turns, all_tool_results, total_usage)
                 tc = ToolCall(
                     id=tc_raw["id"],
                     name=_tc_name(tc_raw),
@@ -395,9 +527,89 @@ class DeepResearchAgent(ToolUsingAgent):
                                 name=tc.name,
                             )
                         )
+                        if _deadline_reached():
+                            return _timeout_result(
+                                turns,
+                                all_tool_results,
+                                total_usage,
+                            )
                         continue
+                    if _deadline_reached():
+                        return _timeout_result(
+                            turns,
+                            all_tool_results,
+                            total_usage,
+                        )
 
-                tool_result = self._executor.execute(tc)
+                tool_timeout = None
+                effective = _effective_deadline()
+                if effective is not None:
+                    remaining = _remaining_timeout()
+                    if remaining <= 0:
+                        return _timeout_result(
+                            turns,
+                            all_tool_results,
+                            total_usage,
+                        )
+                    tool_timeout = remaining
+                try:
+                    import inspect
+
+                    execute_signature = inspect.signature(self._executor.execute)
+                    execute_params = execute_signature.parameters
+                    accepts_timeout = (
+                        "timeout_override" in execute_signature.parameters
+                        or any(
+                            parameter.kind == inspect.Parameter.VAR_KEYWORD
+                            for parameter in execute_signature.parameters.values()
+                        )
+                    )
+                    accepts_cancel_event = "cancel_event" in execute_params or any(
+                        parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in execute_params.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_timeout = False
+                    accepts_cancel_event = False
+                deadline_token = None
+                previous_cancel_event = None
+                try:
+                    from openjarvis.tools.request_context import (
+                        get_tool_cancel_event,
+                        reset_execution_deadline,
+                        set_execution_deadline,
+                        set_tool_cancel_event,
+                    )
+
+                    previous_cancel_event = get_tool_cancel_event()
+                    set_tool_cancel_event(cancel_event)
+                    if effective is not None:
+                        deadline_token = set_execution_deadline(effective)
+                except Exception:
+                    deadline_token = None
+                try:
+                    executor_kwargs: dict[str, Any] = {}
+                    if tool_timeout is not None and accepts_timeout:
+                        executor_kwargs["timeout_override"] = tool_timeout
+                    if accepts_cancel_event:
+                        executor_kwargs["cancel_event"] = cancel_event
+                    tool_result = (
+                        self._executor.execute(tc, **executor_kwargs)
+                        if executor_kwargs
+                        else self._executor.execute(tc)
+                    )
+                finally:
+                    try:
+                        from openjarvis.tools.request_context import (
+                            reset_execution_deadline,
+                            set_tool_cancel_event,
+                        )
+
+                        if deadline_token is not None:
+                            reset_execution_deadline(deadline_token)
+                        set_tool_cancel_event(previous_cancel_event)
+                    except Exception:
+                        pass
                 all_tool_results.append(tool_result)
 
                 messages.append(
@@ -408,6 +620,8 @@ class DeepResearchAgent(ToolUsingAgent):
                         name=tc.name,
                     )
                 )
+                if _deadline_reached():
+                    return _timeout_result(turns, all_tool_results, total_usage)
 
         # Max turns exceeded — do one final generation WITHOUT tools to force synthesis
         messages.append(
@@ -420,7 +634,16 @@ class DeepResearchAgent(ToolUsingAgent):
                 ),
             )
         )
-        final = self._generate(messages)
+        if _deadline_reached():
+            return _timeout_result(turns, all_tool_results, total_usage)
+        try:
+            final = _generate_with_deadline(messages)
+        except Exception as exc:
+            if _is_timeout_error(exc):
+                return _timeout_result(turns, all_tool_results, total_usage)
+            raise
+        if _deadline_reached():
+            return _timeout_result(turns, all_tool_results, total_usage)
         final_content = final.get("content", "")
         usage = final.get("usage", {})
         for k in total_usage:

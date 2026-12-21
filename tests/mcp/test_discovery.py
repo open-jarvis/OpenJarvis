@@ -170,6 +170,27 @@ class TestToolFiltering:
         assert "tool1" in names
         assert "tool3" in names
 
+    @patch(_PATCH_PROVIDER)
+    @patch(_PATCH_CLIENT)
+    @patch(_PATCH_HTTP)
+    def test_read_only_filter_excludes_home_assistant_writes(
+        self, mock_transport_cls, mock_client_cls, mock_provider_cls, builder
+    ):
+        mock_tools = [
+            _make_mock_tool("ha_search"),
+            _make_mock_tool("ha_call_write_tool"),
+        ]
+        mock_provider_cls.return_value.discover.return_value = mock_tools
+
+        cfg = {
+            "name": "homeassistant",
+            "url": "http://localhost:8123/api/mcp",
+            "read_only": True,
+        }
+        result = builder._discover_external_mcp(cfg)
+
+        assert [tool.spec.name for tool in result] == ["ha_search"]
+
 
 class TestClientPersistence:
     @patch(_PATCH_PROVIDER)

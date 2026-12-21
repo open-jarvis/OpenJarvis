@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
@@ -18,10 +19,12 @@ from openjarvis.tools.approval_store import (
     STATUS_PENDING,
     TIER_HIGH,
     TIER_LOW,
+    TIER_MEDIUM,
     ApprovalStore,
 )
 from openjarvis.tools.proactive_tools import (
     ExecutePendingActionsTool,
+    GetPendingActionsTool,
     QueueActionTool,
     RecordDecisionTool,
 )
@@ -297,6 +300,117 @@ def test_concurrent_execute_claim_is_one_time(tmp_path) -> None:
     store.close()
 
 
+def test_queue_or_get_pending_deduplicates_only_exact_identity(tmp_path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+
+    base = store.queue_or_get_pending(
+        action_type="email_archive",
+        description="Archive one message",
+        payload={"message_id": "same"},
+        permission_key="email_archive:first",
+        tier=TIER_LOW,
+        requester_id="alice",
+        chat_id="chat-a",
+    )
+    identical = store.queue_or_get_pending(
+        action_type="email_archive",
+        description="A different description is allowed",
+        payload={"message_id": "same"},
+        permission_key="email_archive:second",
+        tier=TIER_LOW,
+        requester_id="alice",
+        chat_id="chat-a",
+    )
+
+    assert identical.id == base.id
+
+    variants = [
+        store.queue_or_get_pending(
+            action_type="email_delete",
+            description="Different action type",
+            payload={"message_id": "same"},
+            permission_key="email_archive:first",
+            tier=TIER_LOW,
+            requester_id="alice",
+            chat_id="chat-a",
+        ),
+        store.queue_or_get_pending(
+            action_type="email_archive",
+            description="Different payload",
+            payload={"message_id": "different"},
+            permission_key="email_archive:first",
+            tier=TIER_LOW,
+            requester_id="alice",
+            chat_id="chat-a",
+        ),
+        store.queue_or_get_pending(
+            action_type="email_archive",
+            description="Different tier",
+            payload={"message_id": "same"},
+            permission_key="email_archive:first",
+            tier=TIER_MEDIUM,
+            requester_id="alice",
+            chat_id="chat-a",
+        ),
+        store.queue_or_get_pending(
+            action_type="email_archive",
+            description="Different requester",
+            payload={"message_id": "same"},
+            permission_key="email_archive:first",
+            tier=TIER_LOW,
+            requester_id="bob",
+            chat_id="chat-a",
+        ),
+        store.queue_or_get_pending(
+            action_type="email_archive",
+            description="Different chat",
+            payload={"message_id": "same"},
+            permission_key="email_archive:first",
+            tier=TIER_LOW,
+            requester_id="alice",
+            chat_id="chat-b",
+        ),
+    ]
+
+    assert len({base.id} | {action.id for action in variants}) == 6
+    store.close()
+
+
+def test_queue_or_get_pending_concurrent_exact_dedup_across_store_connections(
+    tmp_path,
+) -> None:
+    db_path = str(tmp_path / "cross_store_approvals.db")
+    store_a = ApprovalStore(db_path)
+    store_b = ApprovalStore(db_path)
+    barrier = threading.Barrier(12)
+
+    def queue_exact(index):
+        barrier.wait()
+        store = store_a if index % 2 == 0 else store_b
+        return store.queue_or_get_pending(
+            action_type="email_archive",
+            description="same description",
+            payload={"message_id": "same"},
+            permission_key="email_archive:same",
+            tier=TIER_LOW,
+            requester_id="alice",
+            chat_id="chat-a",
+        )
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        actions = list(pool.map(queue_exact, range(12)))
+
+    assert len({action.id for action in actions}) == 1
+    row = store_a._conn.execute(
+        "SELECT COUNT(*) FROM pending_actions WHERE status = ? AND requester_id = ?",
+        ("pending", "alice"),
+    ).fetchone()
+    assert row is not None
+    assert row[0] == 1
+    store_a.close()
+    store_b.close()
+
+
 def test_high_tier_record_requires_human_approval(tmp_path) -> None:
     store = ApprovalStore(str(tmp_path / "approvals.db"))
     action = store.queue_action(
@@ -517,6 +631,31 @@ def test_execute_rejects_string_human_approval(tmp_path) -> None:
     store.close()
 
 
+def test_legacy_setter_cannot_override_live_requester(tmp_path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    action = store.queue_action(
+        action_type="email_delete",
+        description="Delete an email",
+        payload={"message_id": "m1"},
+        permission_key="email_delete:m1",
+        tier=TIER_HIGH,
+        requester_id="user:A",
+    )
+    tool = RecordDecisionTool(store=store)
+    tool.set_requester("user:A")
+
+    with request_context(requester_id="user:B"):
+        result = tool.execute(
+            action_id=action.id,
+            approved=True,
+            human_approval=True,
+        )
+
+    assert result.success is False
+    assert store.get_action(action.id).status == STATUS_PENDING
+    store.close()
+
+
 def test_synthetic_requester_cannot_queue_or_list(tmp_path) -> None:
     store = ApprovalStore(str(tmp_path / "approvals.db"))
     with pytest.raises(ValueError, match="Shared or synthetic"):
@@ -529,4 +668,98 @@ def test_synthetic_requester_cannot_queue_or_list(tmp_path) -> None:
             requester_id="process:worker-1",
         )
     assert store.list_pending(requester_id="process:worker-1") == []
+    store.close()
+
+
+def test_generic_queue_derives_description_and_permission_from_payload(
+    tmp_path,
+) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    tool = QueueActionTool(store=store)
+    tool.set_requester(_TEST_REQUESTER_ID)
+
+    result = tool.execute(
+        action_type="email_delete",
+        description="Model-authored misleading text",
+        payload={"message_id": "message-123"},
+        permission_key="model:arbitrary",
+        tier=TIER_MEDIUM,
+    )
+
+    assert result.success is True
+    action = store.get_action(result.metadata["action_id"])
+    assert action is not None
+    assert action.description == "Delete email message message-123"
+    assert action.permission_key == "email_delete:message_id:message-123"
+    store.close()
+
+
+def test_store_queue_also_derives_generic_metadata(tmp_path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+
+    action = store.queue_action(
+        action_type="email_delete",
+        description="Model-authored misleading text",
+        payload={"message_id": "direct-message-123"},
+        permission_key="model:arbitrary",
+        tier=TIER_MEDIUM,
+        requester_id=_TEST_REQUESTER_ID,
+        chat_id="chat-a",
+    )
+
+    assert action.description == "Delete email message direct-message-123"
+    assert action.permission_key == "email_delete:message_id:direct-message-123"
+    store.close()
+
+
+def test_generic_queue_rejects_unknown_action_type(tmp_path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    tool = QueueActionTool(store=store)
+    tool.set_requester(_TEST_REQUESTER_ID)
+
+    result = tool.execute(
+        action_type="unknown_side_effect",
+        description="Unknown",
+        payload={"target": "anything"},
+        permission_key="unknown:anything",
+        tier=TIER_MEDIUM,
+    )
+
+    assert result.success is False
+    assert "Unsupported generic action_type" in result.content
+    assert store.list_pending(requester_id=_TEST_REQUESTER_ID) == []
+    store.close()
+
+
+def test_pending_tool_lists_only_the_live_chat(tmp_path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    chat_a = store.queue_action(
+        action_type="email_send",
+        description="Chat A action",
+        payload={"recipient": "a"},
+        permission_key="email_send:a",
+        tier=TIER_MEDIUM,
+        requester_id=_TEST_REQUESTER_ID,
+        chat_id="chat-a",
+    )
+    store.queue_action(
+        action_type="email_send",
+        description="Chat B action",
+        payload={"recipient": "b"},
+        permission_key="email_send:b",
+        tier=TIER_MEDIUM,
+        requester_id=_TEST_REQUESTER_ID,
+        chat_id="chat-b",
+    )
+    tool = GetPendingActionsTool(store=store)
+    tool.set_requester(_TEST_REQUESTER_ID)
+
+    with request_context(
+        requester_id=_TEST_REQUESTER_ID,
+        chat_id="chat-a",
+    ):
+        result = tool.execute()
+
+    listed = json.loads(result.content)
+    assert [item["id"] for item in listed] == [chat_a.id]
     store.close()

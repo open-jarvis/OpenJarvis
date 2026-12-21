@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from pathlib import Path
 
 
@@ -137,6 +138,7 @@ def test_run_daemon_preserves_native_requester_and_owner(
         from openjarvis.tools.request_context import (
             get_chat_id,
             get_correlation_id,
+            get_execution_deadline,
             get_owner_id,
             get_requester_id,
         )
@@ -149,6 +151,7 @@ def test_run_daemon_preserves_native_requester_and_owner(
                 "correlation": get_correlation_id(),
                 "text": text,
                 "pid": pid_file.read_text().strip(),
+                "deadline": get_execution_deadline(),
             }
         )
         return "done"
@@ -168,6 +171,9 @@ def test_run_daemon_preserves_native_requester_and_owner(
     assert captured["chat"] == "+15551234567"
     assert captured["correlation"]
     assert captured["pid"] == str(__import__("os").getpid())
+    deadline = captured["deadline"]
+    assert deadline is not None
+    assert 0 < deadline - time.monotonic() <= 120.0
 
 
 def test_send_imessage_rejects_recipient_injection(monkeypatch) -> None:

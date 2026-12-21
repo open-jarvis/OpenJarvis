@@ -4,7 +4,7 @@ routine tasks based on learned user behavior.
 
 Lifecycle per run
 -----------------
-1. Load USER.md + MEMORY.md for behavioral context.
+1. Load only requester-scoped explicit memory context, never global USER.md/MEMORY.md.
 2. Collect overnight data from connected sources via ``digest_collect``.
 3. Use the LLM to classify each item and propose actions with a tier + permission key.
 4. For each proposed action:
@@ -42,12 +42,10 @@ import os
 import stat
 import uuid
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
 from openjarvis.core.config import load_config
-from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall
 from openjarvis.tools.approval_store import (
@@ -58,6 +56,7 @@ from openjarvis.tools.approval_store import (
     TIER_MEDIUM,
     TIER_TRIVIAL,
     ApprovalStore,
+    derive_generic_approval_metadata,
     looks_like_homeassistant_payload,
 )
 from openjarvis.tools.proactive_tools import RESERVED_ACTION_PREFIXES, get_store
@@ -146,42 +145,6 @@ calendar duplicates — these are the items the user wants triaged.
 
 User context is provided below — use it to tailor decisions to their patterns.
 """
-
-
-def _load_md_file(path: Path) -> str:
-    try:
-        if path.is_symlink():
-            return ""
-        absolute = path if path.is_absolute() else Path.cwd() / path
-        absolute = Path(os.path.abspath(str(absolute)))
-        current = Path("/")
-        for index, part in enumerate(absolute.parts[1:]):
-            current = current / part
-            try:
-                mode = os.lstat(current).st_mode
-            except FileNotFoundError:
-                return ""
-            if stat.S_ISLNK(mode):
-                return ""
-            if index < len(absolute.parts[1:]) - 1 and not stat.S_ISDIR(mode):
-                return ""
-        if not path.is_file():
-            return ""
-        flags = os.O_RDONLY
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
-        fd = os.open(path, flags)
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return ""
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                fd = -1
-                return handle.read()
-        finally:
-            if fd >= 0:
-                os.close(fd)
-    except (OSError, UnicodeDecodeError):
-        return ""
 
 
 def _extract_json_block(text: str) -> Optional[List[Dict[str, Any]]]:
@@ -335,6 +298,7 @@ class ProactiveAgent(ToolUsingAgent):
     agent_id = "proactive"
     # Policy-driven (never model-driven) execution of already-approved actions.
     internal_tool_names = frozenset({"execute_pending_actions"})
+
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._notification_channel_id: str = kwargs.pop("notification_channel_id", "")
         self._hours_back: int = kwargs.pop("hours_back", 24)
@@ -418,17 +382,26 @@ class ProactiveAgent(ToolUsingAgent):
             self._approval_store = get_store()
         return self._approval_store
 
-    def _build_system_prompt(self) -> str:
-        user_md = _load_md_file(get_config_dir() / "USER.md")
-        memory_md = _load_md_file(get_config_dir() / "MEMORY.md")
+    def _build_system_prompt(
+        self,
+        *,
+        requester_id: str = "",
+        query: str = "",
+    ) -> str:
         now = datetime.now()
         context_block = ""
-        if user_md or memory_md:
-            context_block = "\n\n---\nUSER CONTEXT:\n"
-            if user_md:
-                context_block += f"\n{user_md.strip()}\n"
-            if memory_md:
-                context_block += f"\n{memory_md.strip()}\n"
+        if requester_id and query:
+            try:
+                from openjarvis.server.explicit_memory import memory_context_for
+
+                context_block = memory_context_for(
+                    requester_id,
+                    query,
+                )
+            except Exception:
+                context_block = ""
+        if context_block:
+            context_block = f"\n\n---\n{context_block}"
         return (
             _SYSTEM_PROMPT
             + f"\nToday is {now.strftime('%A, %B %d, %Y')} ({self._timezone})."
@@ -547,7 +520,13 @@ class ProactiveAgent(ToolUsingAgent):
 
         # --- Step 2: Ask LLM to classify items and propose actions ---
         messages = [
-            Message(role=Role.SYSTEM, content=self._build_system_prompt()),
+            Message(
+                role=Role.SYSTEM,
+                content=self._build_system_prompt(
+                    requester_id=requester_id,
+                    query=str(collect_result.content or "").strip(),
+                ),
+            ),
             Message(
                 role=Role.USER,
                 content=(
@@ -616,11 +595,11 @@ class ProactiveAgent(ToolUsingAgent):
             if not isinstance(action_type, str):
                 # Model-extracted JSON: one malformed item must not abort the run.
                 continue
+            action_type = action_type.strip()
             tier = item.get("tier", TIER_MEDIUM)
             mutating_action_types = (
                 "sms_send",
                 "sms_draft_reply",
-                "email_send",
                 "email_delete",
                 "email_archive",
                 "calendar_create",
@@ -628,8 +607,8 @@ class ProactiveAgent(ToolUsingAgent):
                 "calendar_accept",
             )
             if (
-                action_type.startswith("homeassistant_")
-                or action_type in mutating_action_types
+                action_type.lower().startswith("homeassistant_")
+                or action_type.lower() in mutating_action_types
             ):
                 tier = TIER_HIGH
             permission_key = item.get("permission_key", f"{action_type}:default")
@@ -651,6 +630,18 @@ class ProactiveAgent(ToolUsingAgent):
                 # policy; a model-extracted one would carry model-written text.
                 logger.warning("Ignoring model-proposed reserved action type")
                 continue
+            if not action_type.lower().startswith("homeassistant_"):
+                normalized_payload, server_description, server_permission_key, error = (
+                    derive_generic_approval_metadata(action_type, payload)
+                )
+                if error:
+                    logger.warning(
+                        "Ignoring model-proposed action with invalid payload"
+                    )
+                    continue
+                payload = normalized_payload
+                description = server_description
+                permission_key = server_permission_key
             # Check remembered permission first
             rule = store.get_permission(
                 permission_key,
@@ -667,6 +658,7 @@ class ProactiveAgent(ToolUsingAgent):
                 permission_key=permission_key,
                 tier=tier,
                 requester_id=requester_id,
+                chat_id=chat_id,
             )
 
             if tier == TIER_TRIVIAL or (

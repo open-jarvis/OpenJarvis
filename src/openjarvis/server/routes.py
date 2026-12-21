@@ -211,6 +211,7 @@ def _ensure_identity_prompt(messages: list[Message], app_config) -> list[Message
                 agent_template=cfg.agent.default_system_prompt or "",
                 memory_files_config=getattr(cfg, "memory_files", None),
                 system_prompt_config=getattr(cfg, "system_prompt", None),
+                include_private_persona=False,
             )
             prompt = builder.build()
         except Exception:
@@ -802,6 +803,7 @@ def _handle_direct(
     kwargs: dict[str, Any] = {}
     if req.tools:
         kwargs["tools"] = req.tools
+    kwargs["timeout"] = 300.0
     from openjarvis.tools.request_context import request_context
 
     with request_context(
@@ -809,6 +811,7 @@ def _handle_direct(
         chat_id=chat_id,
         correlation_id=correlation_id,
         owner_id=owner_id,
+        deadline_timeout=300.0,
     ):
         if bus:
             from openjarvis.telemetry.instrumented_engine import InstrumentedEngine
@@ -1022,6 +1025,7 @@ def _handle_agent(
                 chat_id=chat_id,
                 correlation_id=correlation_id,
                 owner_id=owner_id or requester_id,
+                deadline_timeout=300.0,
             ):
                 run_kwargs: dict[str, Any] = {"context": ctx}
                 if _agent_accepts_timeout(agent):
@@ -1283,6 +1287,7 @@ async def _handle_stream_tools(
                     temperature=req.temperature,
                     max_tokens=req.max_tokens,
                     tools=req.tools,
+                    timeout=300.0,
                 ):
                     if sc.content:
                         full_content += sc.content
@@ -1461,7 +1466,11 @@ async def _handle_stream(
             # is_cloud attribute.
             if use_cloud:
                 token_iter = stream_cloud(
-                    model, messages, req.temperature, req.max_tokens
+                    model,
+                    messages,
+                    req.temperature,
+                    req.max_tokens,
+                    timeout_seconds=300.0,
                 )
             else:
                 # Use engine.stream() by default (preserves mock-engine
@@ -1483,7 +1492,10 @@ async def _handle_stream(
                 if _use_local_fallback:
                     actual_telemetry_engine = "ollama"
                     token_iter = stream_local(
-                        model, messages, req.temperature, req.max_tokens
+                        model,
+                        messages,
+                        req.temperature,
+                        req.max_tokens,
                     )
                 else:
                     token_iter = engine.stream(
@@ -1491,6 +1503,7 @@ async def _handle_stream(
                         model=model,
                         temperature=req.temperature,
                         max_tokens=req.max_tokens,
+                        timeout=300.0,
                     )
             from openjarvis.tools.request_context import request_context
 
@@ -2082,9 +2095,11 @@ async def readiness(request: Request):
                         break
                 if status_value is None:
                     status_value = getattr(channel, "_status", None)
-                status_text = str(
-                    getattr(status_value, "value", status_value or "")
-                ).strip().lower()
+                status_text = (
+                    str(getattr(status_value, "value", status_value or ""))
+                    .strip()
+                    .lower()
+                )
                 if "connected" not in status_text:
                     channel_ready = False
                     break
@@ -2103,9 +2118,7 @@ async def readiness(request: Request):
         "mcp": {"status": mcp_status, "ready": mcp_ready},
         "channels": {"status": channel_status, "ready": channel_ready},
     }
-    ready = all(
-        component["ready"] for component in components.values()
-    )
+    ready = all(component["ready"] for component in components.values())
     payload = {
         "status": "ready" if ready else "degraded",
         "ready": ready,
@@ -2548,11 +2561,7 @@ async def telegram_activity(request: Request):
             )
 
     bridge = getattr(request.app.state, "channel_bridge", None)
-    store = (
-        getattr(bridge, "session_store", None)
-        if bridge is not None
-        else None
-    )
+    store = getattr(bridge, "session_store", None) if bridge is not None else None
     if store is None and bridge is not None:
         store = getattr(bridge, "_session_store", None)
     if store is None:

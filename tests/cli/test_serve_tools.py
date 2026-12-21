@@ -232,6 +232,8 @@ def test_build_serve_tools_wires_memory_llm_and_channel_deps():
         requester_id="rest:local",
         chat_id="rest:rest:local",
         correlation_id="test-correlation",
+        explicit_memory_write=True,
+        explicit_memory_action="store",
     ):
         stored = by_name["memory_store"].execute(
             content="remember my car is a blue Beetle"

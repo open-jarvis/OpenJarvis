@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_HISTORY_TURNS = 20
 _MAX_NOTIFICATION_ATTEMPTS = 3
+_CHANNEL_REQUEST_RETENTION_DAYS = 7
 
 # -- delivery ledger -----------------------------------------------------------
 # A durable, per-correlation-id record of what happened to one inbound channel
@@ -73,18 +74,12 @@ DELIVERY_TERMINAL_STATES = frozenset(DELIVERY_STATES) - frozenset(
 # Explicit transition table.  A state absent from the keys is terminal and can
 # never change again (terminal states never regress).
 _DELIVERY_TRANSITIONS: Dict[str, frozenset[str]] = {
-    "received": frozenset(
-        {"processing", "ignored", "interrupted", "delivery_failed"}
-    ),
+    "received": frozenset({"processing", "ignored", "interrupted", "delivery_failed"}),
     "processing": frozenset(
         {"reply_generated", "ignored", "interrupted", "delivery_failed"}
     ),
-    "reply_generated": frozenset(
-        {"send_attempted", "interrupted", "delivery_failed"}
-    ),
-    "send_attempted": frozenset(
-        {"delivered", "delivery_failed", "delivery_unknown"}
-    ),
+    "reply_generated": frozenset({"send_attempted", "interrupted", "delivery_failed"}),
+    "send_attempted": frozenset({"delivered", "delivery_failed", "delivery_unknown"}),
 }
 # Column name -> DDL fragment.  One source of truth for CREATE TABLE and for the
 # ADD COLUMN migration of a ledger table created by an older build.  Routing
@@ -276,6 +271,7 @@ class SessionStore:
     def __init__(self, db_path: str = "") -> None:
         if not db_path:
             db_path = str(get_config_dir() / "sessions.db")
+        self._db_path = str(db_path)
         # Ensure the parent directory exists (skip for :memory:)
         if db_path != ":memory:":
             from openjarvis.security.file_utils import secure_create
@@ -294,6 +290,11 @@ class SessionStore:
     def boot_id(self) -> str:
         """Opaque id of this store instance (one per process lifetime)."""
         return self._boot_id
+
+    @property
+    def db_path(self) -> str:
+        """SQLite path for same-process resource restart."""
+        return str(self._db_path)
 
     # ------------------------------------------------------------------
     # Schema
@@ -344,6 +345,31 @@ class SessionStore:
             );
             CREATE INDEX IF NOT EXISTS idx_notification_deliveries_status
                 ON channel_notification_deliveries(status, next_attempt_at);
+            CREATE TABLE IF NOT EXISTS channel_request_jobs (
+                correlation_id TEXT PRIMARY KEY,
+                channel_type TEXT NOT NULL,
+                chat_id TEXT NOT NULL DEFAULT '',
+                sender_id TEXT NOT NULL DEFAULT '',
+                requester_id TEXT NOT NULL DEFAULT '',
+                owner_id TEXT NOT NULL DEFAULT '',
+                session_key TEXT NOT NULL DEFAULT '',
+                update_id TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL
+                    CHECK(state IN (
+                        'queued', 'progress', 'completed',
+                        'timed_out', 'cancelled', 'interrupted'
+                    )),
+                progress_sent INTEGER NOT NULL DEFAULT 0,
+                absolute_deadline REAL NOT NULL,
+                boot_id TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_channel_request_jobs_state
+                ON channel_request_jobs(state, updated_at);
+            CREATE INDEX IF NOT EXISTS idx_channel_request_jobs_deadline
+                ON channel_request_jobs(absolute_deadline);
             """
         )
         columns = {
@@ -381,19 +407,60 @@ class SessionStore:
             self._db.execute(
                 "ALTER TABLE channel_notification_deliveries ADD COLUMN owner_id TEXT"
             )
+        if "send_attempted" not in delivery_columns:
+            self._db.execute(
+                "ALTER TABLE channel_notification_deliveries "
+                "ADD COLUMN send_attempted INTEGER NOT NULL DEFAULT 0"
+            )
         self._db.commit()
         self._create_delivery_ledger()
-        # Pending/failed work is durable across server lifetimes. Rebind it
-        # to the new process instead of deleting it, while sent rows stay
-        # append-only history.
-        current_process_id = f"process:{os.getpid()}"
+        # An interrupted send attempt may have reached Telegram.  It is
+        # terminally fenced: restart must never blind-replay it.
         self._db.execute(
             "UPDATE channel_notification_deliveries "
-            "SET process_id = ?, updated_at = datetime('now') "
-            "WHERE status IN ('pending', 'failed') "
-            "AND process_id IS NOT NULL AND process_id != ?",
-            (current_process_id, current_process_id),
+            "SET status = 'failed', attempts = ?, last_error = "
+            "'send_attempt_interrupted', "
+            "next_attempt_at = '9999-12-31 23:59:59', "
+            "updated_at = datetime('now') "
+            "WHERE send_attempted = 1",
+            (_MAX_NOTIFICATION_ATTEMPTS,),
         )
+        self._db.commit()
+        # Pending/failed work is durable across server lifetimes. Rebind it
+        # only when the prior process is no longer alive; a live second process
+        # must never steal the row from the first owner.
+        current_process_id = f"process:{os.getpid()}"
+        rows = self._db.execute(
+            "SELECT dedup_key, process_id "
+            "FROM channel_notification_deliveries "
+            "WHERE status IN ('pending', 'failed') "
+            "AND send_attempted = 0 "
+            "AND process_id IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            old_process_id = str(row["process_id"] or "").strip()
+            if old_process_id == current_process_id:
+                continue
+            old_pid = ""
+            if old_process_id.startswith("process:"):
+                old_pid = old_process_id[len("process:") :].strip()
+            process_alive = False
+            if old_pid.isdigit():
+                try:
+                    os.kill(int(old_pid), 0)
+                    process_alive = True
+                except PermissionError:
+                    process_alive = True
+                except (ProcessLookupError, OSError):
+                    process_alive = False
+            if process_alive:
+                continue
+            self._db.execute(
+                "UPDATE channel_notification_deliveries "
+                "SET process_id = ?, updated_at = datetime('now') "
+                "WHERE dedup_key = ?",
+                (current_process_id, str(row["dedup_key"] or "").strip()),
+            )
         self._db.commit()
 
         # Retire sent/stale terminal history only; never pending/failed work.
@@ -402,6 +469,19 @@ class SessionStore:
             "WHERE status = 'sent' "
             "AND process_id IS NOT NULL AND process_id != ?",
             (current_process_id,),
+        )
+        self._db.commit()
+
+        # Jobs left queued/progressing by a previous process lifetime are
+        # never replayed.  They become interrupted and must be answered only
+        # by the existing crash-recovery/resend safeguards.
+        stamp = time.time()
+        self._db.execute(
+            "UPDATE channel_request_jobs "
+            "SET state = 'interrupted', reason = 'process_restart', "
+            "updated_at = ? "
+            "WHERE state IN ('queued', 'progress') AND boot_id != ?",
+            (stamp, self._boot_id),
         )
         self._db.commit()
 
@@ -443,6 +523,27 @@ class SessionStore:
             "ON channel_delivery_ledger (channel_type, update_id)"
         )
         self._db.commit()
+
+    @_db_locked
+    def mark_delivery_progress(
+        self,
+        channel_type: str,
+        correlation_id: str,
+        *,
+        progress_text: str = "",
+        now: Optional[float] = None,
+    ) -> bool:
+        """Record progress without moving the delivery state or storing text."""
+        stamp = time.time() if now is None else float(now)
+        cursor = self._db.execute(
+            "UPDATE channel_delivery_ledger "
+            "SET recovery_action = 'progress_queued', updated_at = ? "
+            "WHERE channel_type = ? AND correlation_id = ? "
+            "AND state = 'processing'",
+            (stamp, str(channel_type or "").strip(), str(correlation_id or "").strip()),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
 
     def _requester_may_own_session(self, requester_id: str) -> bool:
         """Fail closed for shared or synthetic personal-session principals."""
@@ -705,6 +806,209 @@ class SessionStore:
         return cursor.rowcount == 1
 
     @_db_locked
+    def begin_channel_request(
+        self,
+        correlation_id: str,
+        *,
+        channel_type: str,
+        chat_id: str,
+        sender_id: str = "",
+        requester_id: str = "",
+        owner_id: str = "",
+        session_key: str = "",
+        update_id: str = "",
+        absolute_deadline: float,
+        now: Optional[float] = None,
+    ) -> bool:
+        """Persist one bounded channel request job (idempotent)."""
+        correlation_id = str(correlation_id or "").strip()
+        channel_type = str(channel_type or "").strip()
+        chat_id = str(chat_id or "").strip()
+        absolute_deadline = float(absolute_deadline)
+        if (
+            not correlation_id
+            or not channel_type
+            or not chat_id
+            or absolute_deadline <= 0
+        ):
+            return False
+        stamp = time.time() if now is None else float(now)
+        terminal_states = ("completed", "timed_out", "cancelled", "interrupted")
+        self.prune_channel_requests(
+            older_than_days=_CHANNEL_REQUEST_RETENTION_DAYS,
+            now=stamp,
+        )
+        existing = self._db.execute(
+            "SELECT state FROM channel_request_jobs WHERE correlation_id = ?",
+            (correlation_id,),
+        ).fetchone()
+        if existing is not None and str(existing["state"] or "") in terminal_states:
+            self._db.execute(
+                "DELETE FROM channel_request_jobs WHERE correlation_id = ?",
+                (correlation_id,),
+            )
+        cursor = self._db.execute(
+            "INSERT OR IGNORE INTO channel_request_jobs "
+            "(correlation_id, channel_type, chat_id, sender_id, requester_id, "
+            " owner_id, session_key, update_id, state, progress_sent, "
+            " absolute_deadline, boot_id, reason, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, '', ?, ?)",
+            (
+                correlation_id,
+                channel_type,
+                chat_id,
+                str(sender_id or "").strip(),
+                str(requester_id or "").strip(),
+                str(owner_id or "").strip() or str(requester_id or "").strip(),
+                str(session_key or "").strip(),
+                str(update_id or "").strip(),
+                absolute_deadline,
+                self._boot_id,
+                stamp,
+                stamp,
+            ),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def advance_channel_request(
+        self,
+        correlation_id: str,
+        new_state: str,
+        *,
+        expected_from: Optional[str] = None,
+        progress_sent: Optional[bool] = None,
+        reason: str = "",
+        now: Optional[float] = None,
+    ) -> bool:
+        """Apply a bounded channel-job state transition with CAS semantics."""
+        correlation_id = str(correlation_id or "").strip()
+        new_state = str(new_state or "").strip()
+        allowed = {
+            "queued": frozenset({"progress", "completed", "timed_out", "cancelled", "interrupted"}),
+            "progress": frozenset({"completed", "timed_out", "cancelled", "interrupted"}),
+        }
+        terminal = {"completed", "timed_out", "cancelled", "interrupted"}
+        if not correlation_id or new_state not in {
+            "queued", "progress", "completed", "timed_out", "cancelled", "interrupted"
+        }:
+            return False
+        row = self._db.execute(
+            "SELECT state FROM channel_request_jobs WHERE correlation_id = ?",
+            (correlation_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        current = str(row["state"] or "")
+        if current in terminal:
+            return False
+        if expected_from is not None and current != expected_from:
+            return False
+        if new_state not in allowed.get(current, frozenset()):
+            return False
+        stamp = time.time() if now is None else float(now)
+        assignments = ["state = ?", "updated_at = ?", "reason = ?"]
+        params: List[Any] = [
+            new_state,
+            stamp,
+            str(reason or "").strip(),
+        ]
+        if progress_sent is not None:
+            assignments.append("progress_sent = ?")
+            params.append(1 if progress_sent else 0)
+        cursor = self._db.execute(
+            "UPDATE channel_request_jobs SET "
+            + ", ".join(assignments)
+            + " WHERE correlation_id = ? AND state = ?",
+            (*params, correlation_id, current),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def get_channel_request(self, correlation_id: str) -> Optional[Dict[str, Any]]:
+        correlation_id = str(correlation_id or "").strip()
+        if not correlation_id:
+            return None
+        row = self._db.execute(
+            "SELECT * FROM channel_request_jobs WHERE correlation_id = ?",
+            (correlation_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    @_db_locked
+    def prune_channel_requests(
+        self,
+        *,
+        older_than_days: int = _CHANNEL_REQUEST_RETENTION_DAYS,
+        now: Optional[float] = None,
+    ) -> int:
+        """Delete only old terminal channel jobs; active jobs are preserved."""
+        cutoff_days = max(1, min(365, int(older_than_days)))
+        stamp = time.time() if now is None else float(now)
+        terminal_states = ("completed", "timed_out", "cancelled", "interrupted")
+        placeholders = ",".join("?" for _ in terminal_states)
+        cursor = self._db.execute(
+            f"DELETE FROM channel_request_jobs "
+            f"WHERE state IN ({placeholders}) AND updated_at < ?",
+            (*terminal_states, stamp - cutoff_days * 86400),
+        )
+        self._db.commit()
+        return cursor.rowcount
+
+    @_db_locked
+    def get_active_channel_request(
+        self,
+        *,
+        chat_id: str,
+        requester_id: str = "",
+        owner_id: str = "",
+    ) -> Optional[Dict[str, Any]]:
+        chat_id = str(chat_id or "").strip()
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip() or requester_id
+        if not chat_id:
+            return None
+        params: List[Any] = [chat_id]
+        sql = (
+            "SELECT * FROM channel_request_jobs "
+            "WHERE chat_id = ? AND state IN ('queued', 'progress')"
+        )
+        if requester_id:
+            sql += " AND requester_id = ?"
+            params.append(requester_id)
+        if owner_id:
+            sql += " AND owner_id = ?"
+            params.append(owner_id)
+        sql += " ORDER BY created_at DESC LIMIT 1"
+        row = self._db.execute(sql, tuple(params)).fetchone()
+        return dict(row) if row is not None else None
+
+    @_db_locked
+    def mark_channel_requests_interrupted(
+        self,
+        *,
+        boot_id: str = "",
+        reason: str = "process_restart",
+        now: Optional[float] = None,
+    ) -> int:
+        """Mark active jobs abandoned by a specific process lifetime."""
+        stamp = time.time() if now is None else float(now)
+        params: List[Any] = [str(reason or "process_restart").strip(), stamp]
+        sql = (
+            "UPDATE channel_request_jobs SET state = 'interrupted', "
+            "reason = ?, updated_at = ? "
+            "WHERE state IN ('queued', 'progress')"
+        )
+        if boot_id:
+            sql += " AND boot_id = ?"
+            params.append(str(boot_id).strip())
+        cursor = self._db.execute(sql, tuple(params))
+        self._db.commit()
+        return cursor.rowcount
+
+    @_db_locked
     def queue_notification(
         self,
         dedup_key: str,
@@ -820,6 +1124,7 @@ class SessionStore:
         sql = (
             "UPDATE channel_notification_deliveries "
             "SET status = ?, attempts = attempts + 1, last_error = ?, "
+            "send_attempted = 0, "
             "updated_at = datetime('now'), "
             "next_attempt_at = CASE "
             "WHEN ? = 'sent' THEN datetime('now') "
@@ -849,6 +1154,105 @@ class SessionStore:
         return cursor.rowcount == 1
 
     @_db_locked
+    def mark_notification_send_attempt(
+        self,
+        dedup_key: str,
+    ) -> bool:
+        """Persist the first-adapter-request seam for restart fencing."""
+        dedup_key = str(dedup_key or "").strip()
+        if not dedup_key:
+            return False
+        cursor = self._db.execute(
+            "UPDATE channel_notification_deliveries "
+            "SET send_attempted = 1, "
+            "updated_at = datetime('now') "
+            "WHERE dedup_key = ? "
+            "AND status IN ('pending', 'failed') "
+            "AND send_attempted = 0",
+            (dedup_key,),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def mark_stale_notification_failed(
+        self,
+        dedup_key: str,
+        *,
+        error: str = "",
+        retry_delay_seconds: int = 30,
+    ) -> bool:
+        """Retain a stale-process notification while preventing its send."""
+        dedup_key = str(dedup_key or "").strip()
+        if not dedup_key:
+            return False
+        delay = max(1, min(300, int(retry_delay_seconds)))
+        cursor = self._db.execute(
+            "UPDATE channel_notification_deliveries "
+            "SET status = 'failed', attempts = attempts + 1, "
+            "last_error = ?, next_attempt_at = datetime('now', ?), "
+            "updated_at = datetime('now') "
+            "WHERE dedup_key = ? AND status IN ('pending', 'failed')",
+            (
+                str(error or "").strip()[:512],
+                f"+{delay} seconds",
+                dedup_key,
+            ),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
+    def claim_notification(
+        self,
+        dedup_key: str,
+        process_id: str,
+        *,
+        requester_id: str = "",
+        owner_id: str = "",
+        recipient: str = "",
+    ) -> bool:
+        """Atomically claim a pending notification for one process lifetime."""
+        dedup_key = str(dedup_key or "").strip()
+        process_id = str(process_id or "").strip()
+        requester_id = str(requester_id or "").strip()
+        owner_id = str(owner_id or "").strip() or requester_id
+        recipient = str(recipient or "").strip()
+        if not dedup_key or not process_id:
+            return False
+        row = self._db.execute(
+            "SELECT status, process_id, requester_id, owner_id, recipient "
+            "FROM channel_notification_deliveries WHERE dedup_key = ?",
+            (dedup_key,),
+        ).fetchone()
+        if row is None:
+            return False
+        row_status = str(row["status"] or "").strip()
+        row_process = str(row["process_id"] or "").strip()
+        row_requester = str(row["requester_id"] or "").strip()
+        row_owner = str(row["owner_id"] or "").strip()
+        row_recipient = str(row["recipient"] or "").strip()
+        if row_status not in {"pending", "failed"}:
+            return False
+        if row_process and row_process != process_id:
+            return False
+        if recipient and row_recipient != recipient:
+            return False
+        if requester_id and row_requester and row_requester != requester_id:
+            return False
+        if owner_id and row_owner and row_owner != owner_id:
+            return False
+        cursor = self._db.execute(
+            "UPDATE channel_notification_deliveries "
+            "SET process_id = ?, updated_at = datetime('now') "
+            "WHERE dedup_key = ? AND status IN ('pending', 'failed') "
+            "AND (process_id IS NULL OR process_id = '' OR process_id = ?)",
+            (process_id, dedup_key, process_id),
+        )
+        self._db.commit()
+        return cursor.rowcount == 1
+
+    @_db_locked
     def mark_notification_unknown(self, dedup_key: str, *, error: str = "") -> bool:
         """Retire a notification whose delivery outcome is ambiguous.
 
@@ -863,6 +1267,7 @@ class SessionStore:
         cursor = self._db.execute(
             "UPDATE channel_notification_deliveries "
             "SET status = 'failed', attempts = ?, last_error = ?, "
+            "send_attempted = 0, "
             "updated_at = datetime('now') "
             "WHERE dedup_key = ? AND status != 'sent'",
             (_MAX_NOTIFICATION_ATTEMPTS, str(error or "")[:1000], dedup_key),
@@ -893,6 +1298,7 @@ class SessionStore:
         conditions = [
             "status != 'sent'",
             "attempts < ?",
+            "send_attempted = 0",
             "next_attempt_at <= datetime('now')",
         ]
         params: List[Any] = [_MAX_NOTIFICATION_ATTEMPTS]
@@ -932,6 +1338,7 @@ class SessionStore:
         sql = (
             "SELECT dedup_key, channel_type, recipient, requester_id, "
             "owner_id, process_id, status, attempts, "
+            "send_attempted, "
             "last_error, created_at, updated_at, next_attempt_at "
             "FROM channel_notification_deliveries "
             "WHERE dedup_key = ?"
@@ -2004,4 +2411,16 @@ class SessionStore:
 
     @_db_locked
     def close(self) -> None:
+        try:
+            stamp = time.time()
+            self._db.execute(
+                "UPDATE channel_request_jobs "
+                "SET state = 'interrupted', reason = 'process_closed', "
+                "updated_at = ? "
+                "WHERE state IN ('queued', 'progress') AND boot_id = ?",
+                (stamp, self._boot_id),
+            )
+            self._db.commit()
+        except sqlite3.ProgrammingError:
+            pass
         self._db.close()

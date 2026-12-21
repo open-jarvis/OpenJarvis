@@ -334,6 +334,7 @@ class AgentScheduler:
                         or config.get("_openjarvis_owner_id")
                         or requester_id
                     ).strip(),
+                    lane="scheduled",
                 ):
                     execute_tick = getattr(self._executor, "execute_tick", None)
                     if not callable(execute_tick):

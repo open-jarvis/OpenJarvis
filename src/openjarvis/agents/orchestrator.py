@@ -13,6 +13,7 @@ Supports two modes:
 from __future__ import annotations
 
 import concurrent.futures
+import contextvars
 import json
 import logging
 import re
@@ -143,9 +144,14 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
         context: Optional[AgentContext] = None,
         **kwargs: Any,
     ) -> AgentResult:
-        if self._mode == "structured":
-            return self._run_structured(input, context, **kwargs)
-        return self._run_function_calling(input, context, **kwargs)
+        from openjarvis.tools.request_context import execution_deadline
+
+        with execution_deadline(kwargs.get("timeout")) as deadline:
+            request_kwargs = dict(kwargs)
+            request_kwargs["_execution_deadline"] = deadline
+            if self._mode == "structured":
+                return self._run_structured(input, context, **request_kwargs)
+            return self._run_function_calling(input, context, **request_kwargs)
 
     # ------------------------------------------------------------------
     # Governance hook
@@ -220,6 +226,22 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
         **kwargs: Any,
     ) -> AgentResult:
         self._emit_turn_start(input)
+        overall_timeout = kwargs.get("timeout")
+        deadline = kwargs.get("_execution_deadline")
+        try:
+            timeout_seconds = (
+                float(overall_timeout) if overall_timeout is not None else 0.0
+            )
+        except (TypeError, ValueError):
+            timeout_seconds = 0.0
+
+        def _remaining_timeout() -> float:
+            if deadline is None:
+                return 0.0
+            return max(0.0, float(deadline) - time.monotonic())
+
+        def _deadline_reached() -> bool:
+            return deadline is not None and time.monotonic() >= float(deadline)
 
         # Build system prompt
         if self._system_prompt:
@@ -238,20 +260,62 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
 
         for _turn in range(self._max_turns):
             turns += 1
+            if _deadline_reached():
+                return self._timeout_result(
+                    input,
+                    timeout_seconds,
+                    all_tool_results,
+                    turns,
+                )
 
             if self._loop_guard:
                 messages = self._loop_guard.compress_context(messages)
 
             gen_kwargs: dict[str, Any] = {}
-            request_timeout = kwargs.get("timeout")
-            if request_timeout is not None:
-                gen_kwargs["timeout"] = request_timeout
-            result = self._generate(messages, **gen_kwargs)
+            if deadline is not None:
+                remaining = _remaining_timeout()
+                if remaining <= 0:
+                    return self._timeout_result(
+                        input,
+                        timeout_seconds,
+                        all_tool_results,
+                        turns,
+                    )
+                gen_kwargs["timeout"] = remaining
+            else:
+                request_timeout = kwargs.get("timeout")
+                if request_timeout is not None:
+                    gen_kwargs["timeout"] = request_timeout
+            try:
+                result = self._generate(messages, **gen_kwargs)
+            except Exception as exc:
+                if deadline is not None and is_timeout_error(exc):
+                    return self._timeout_result(
+                        input,
+                        timeout_seconds,
+                        all_tool_results,
+                        turns,
+                    )
+                raise
             content = self._check_continuation(
                 result,
                 messages,
                 **gen_kwargs,
             )
+            if result.get("_continuation_timed_out"):
+                return self._timeout_result(
+                    input,
+                    timeout_seconds,
+                    all_tool_results,
+                    turns,
+                )
+            if result.get("_continuation_timed_out"):
+                return self._timeout_result(
+                    input,
+                    timeout_seconds,
+                    all_tool_results,
+                    turns,
+                )
             content = self._strip_think_tags(content)
 
             parsed = self._parse_structured_response(content)
@@ -316,7 +380,20 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                             success=False,
                         )
                     else:
-                        tool_result = self._executor.execute(tool_call)
+                        remaining = _remaining_timeout()
+                        if deadline is not None and remaining <= 0:
+                            return self._timeout_result(
+                                input,
+                                timeout_seconds,
+                                all_tool_results,
+                                turns,
+                            )
+                        tool_result = self._executor.execute(
+                            tool_call,
+                            timeout_override=(
+                                remaining if deadline is not None else None
+                            ),
+                        )
                 all_tool_results.append(tool_result)
 
                 if tool_result.success:
@@ -472,6 +549,7 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
         self,
         input_text: str,
         context: Optional[AgentContext] = None,
+        timeout_override: Optional[float] = None,
     ) -> Optional[AgentResult]:
         """Handle live Home Assistant state reads outside the LLM loop."""
         input_text = extract_current_turn(input_text)
@@ -489,23 +567,56 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                 looks_like_homeassistant_follow_up,
                 looks_like_homeassistant_read,
                 parse_homeassistant_search_entities,
+                resolve_homeassistant_follow_up_context,
             )
         except Exception:
             return None
+        resolved_context: dict[str, Any] = {}
         if not looks_like_homeassistant_read(input_text):
             prior_messages = (
-                context.conversation.messages[-6:]
-                if context is not None
-                else None
+                context.conversation.messages[-6:] if context is not None else None
             )
             if not looks_like_homeassistant_follow_up(input_text, prior_messages):
                 return None
+            resolved_context = resolve_homeassistant_follow_up_context(
+                input_text,
+                prior_messages,
+            )
 
         entity_match = re.search(
             r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
             r"cover|fan|media_player|alarm_control_panel|lock)\.[a-zA-Z0-9_-]+\b",
             input_text,
         )
+        if entity_match is None and resolved_context:
+            unique_entity_id = str(
+                resolved_context.get("unique_entity_id") or ""
+            ).strip()
+            if unique_entity_id:
+                entity_match = re.search(
+                    re.escape(unique_entity_id),
+                    unique_entity_id,
+                )
+        if (
+            entity_match is None
+            and resolved_context
+            and bool(resolved_context.get("ambiguous"))
+            and bool(resolved_context.get("pronoun"))
+        ):
+            hebrew = bool(re.search(r"[א-ת]", input_text))
+            return AgentResult(
+                content=(
+                    "לא ברור לאיזה מכשיר או ישות הכוונה. ציין בדיוק למשל "
+                    '"המזגן בסלון" או "האור במטבח".'
+                    if hebrew
+                    else "It is unclear which device or entity you mean. "
+                    "Please specify, for example 'the living-room air conditioner' "
+                    "or 'the kitchen light'."
+                ),
+                tool_results=[],
+                turns=1,
+                metadata={"home_assistant_read": True},
+            )
         if entity_match is not None:
             entity_id = entity_match.group(0)
             read_proxy = None
@@ -532,9 +643,7 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                     else ""
                 ),
                 chat_id=(
-                    context.metadata.get("chat_id", "")
-                    if context is not None
-                    else ""
+                    context.metadata.get("chat_id", "") if context is not None else ""
                 ),
                 correlation_id=(
                     context.metadata.get("correlation_id", "")
@@ -542,12 +651,13 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                     else ""
                 ),
                 owner_id=(
-                    context.metadata.get("owner_id", "")
-                    if context is not None
-                    else ""
+                    context.metadata.get("owner_id", "") if context is not None else ""
                 ),
             )
-            result = self._executor.execute(read_call)
+            result = self._executor.execute(
+                read_call,
+                timeout_override=timeout_override,
+            )
             if not result.success:
                 return AgentResult(
                     content=f"לא הצלחתי לקרוא את המצב של {entity_id}.",
@@ -581,13 +691,21 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                     turns=1,
                     metadata={"home_assistant_read": True},
                 )
-            state = str(
-                data.get("state")
-                or data.get("verified_state")
-                or (payload.get("state") if isinstance(payload, dict) else "")
-                or (payload.get("verified_state") if isinstance(payload, dict) else "")
-                or ""
-            ).strip().lower()
+            state = (
+                str(
+                    data.get("state")
+                    or data.get("verified_state")
+                    or (payload.get("state") if isinstance(payload, dict) else "")
+                    or (
+                        payload.get("verified_state")
+                        if isinstance(payload, dict)
+                        else ""
+                    )
+                    or ""
+                )
+                .strip()
+                .lower()
+            )
             if not state:
                 return AgentResult(
                     content=f"לא התקבל state עבור {entity_id}.",
@@ -636,6 +754,28 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
         tool_results: list[ToolResult] = []
         domains = infer_homeassistant_read_domains(input_text)
         room = infer_homeassistant_room(input_text)
+        if resolved_context:
+            if not room:
+                room = str(resolved_context.get("room") or "").strip()
+            resolved_domains = tuple(resolved_context.get("domains") or ())
+            explicit_domain_markers = (
+                "light",
+                "אור",
+                "תאורה",
+                "climate",
+                "מזגן",
+                "switch",
+                "מפסק",
+                "sensor",
+                "חיישן",
+                "tv",
+                "טלוויזיה",
+                "media",
+            )
+            if resolved_domains and not any(
+                marker in input_text.lower() for marker in explicit_domain_markers
+            ):
+                domains = resolved_domains
         for domain in domains:
             arguments = {
                 "query": room,
@@ -650,7 +790,31 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                     "area",
                 ],
             }
-            result = search_tool.execute(**arguments)
+            search_call = ToolCall(
+                id=f"ha_search_{domain}",
+                name="ha_search",
+                arguments=json.dumps(arguments, ensure_ascii=False),
+                requester_id=(
+                    context.metadata.get("requester_id", "")
+                    if context is not None
+                    else ""
+                ),
+                chat_id=(
+                    context.metadata.get("chat_id", "") if context is not None else ""
+                ),
+                correlation_id=(
+                    context.metadata.get("correlation_id", "")
+                    if context is not None
+                    else ""
+                ),
+                owner_id=(
+                    context.metadata.get("owner_id", "") if context is not None else ""
+                ),
+            )
+            result = self._executor.execute(
+                search_call,
+                timeout_override=timeout_override,
+            )
             tool_results.append(result)
             if not result.success:
                 continue
@@ -659,8 +823,7 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
         entities = filter_homeassistant_appliances(entities)
         if room:
             entities = [
-                item for item in entities
-                if homeassistant_entity_in_room(item, room)
+                item for item in entities if homeassistant_entity_in_room(item, room)
             ]
 
         if is_temperature_query(input_text):
@@ -721,7 +884,10 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                             else ""
                         ),
                     )
-                    read_result = self._executor.execute(read_call)
+                    read_result = self._executor.execute(
+                        read_call,
+                        timeout_override=timeout_override,
+                    )
                     read_results.append(read_result)
                     if read_result.success:
                         payloads[entity_id] = read_result.content
@@ -805,7 +971,17 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
             self._emit_turn_end(turns=1, content_length=len(ha_action.content))
             return ha_action
 
-        ha_read = self._try_home_assistant_read(input, context)
+        deadline = kwargs.get("_execution_deadline")
+        timeout_override = (
+            max(0.0, float(deadline) - time.monotonic())
+            if deadline is not None
+            else None
+        )
+        ha_read = self._try_home_assistant_read(
+            input,
+            context,
+            timeout_override=timeout_override,
+        )
         if ha_read is not None:
             self._emit_turn_end(turns=1, content_length=len(ha_read.content))
             return ha_read
@@ -825,11 +1001,23 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
         total_prompt_tokens = 0
         total_completion_tokens = 0
         overall_timeout = kwargs.get("timeout")
-        deadline = (
-            time.monotonic() + float(overall_timeout)
-            if overall_timeout is not None
-            else None
-        )
+        try:
+            timeout_seconds = (
+                float(overall_timeout) if overall_timeout is not None else 0.0
+            )
+        except (TypeError, ValueError):
+            timeout_seconds = 0.0
+        deadline = kwargs.get("_execution_deadline")
+        if deadline is None and overall_timeout is not None:
+            try:
+                deadline = time.monotonic() + float(overall_timeout)
+            except (TypeError, ValueError):
+                deadline = None
+
+        def _remaining_timeout() -> float:
+            if deadline is None:
+                return 0.0
+            return max(0.0, float(deadline) - time.monotonic())
 
         for _turn in range(self._max_turns):
             turns += 1
@@ -846,15 +1034,15 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                 remaining = deadline - time.monotonic()
                 if remaining < 1.0:
                     return self._timeout_result(
-                        input, float(overall_timeout), all_tool_results, turns
+                        input, timeout_seconds, all_tool_results, turns
                     )
                 gen_kwargs["timeout"] = remaining
             try:
                 result = self._generate(messages, **gen_kwargs)
             except Exception as exc:
-                if overall_timeout is not None and is_timeout_error(exc):
+                if deadline is not None and is_timeout_error(exc):
                     return self._timeout_result(
-                        input, float(overall_timeout), all_tool_results, turns
+                        input, timeout_seconds, all_tool_results, turns
                     )
                 raise
 
@@ -958,18 +1146,58 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                                 content=f"Loop guard: {verdict.reason}",
                                 success=False,
                             )
-                    return tc, self._executor.execute(tc)
+                    remaining = _remaining_timeout()
+                    if deadline is not None and remaining <= 0:
+                        return tc, ToolResult(
+                            tool_name=tc.name,
+                            content=(
+                                "Tool execution rejected: the shared request "
+                                "deadline has already expired."
+                            ),
+                            success=False,
+                        )
+                    return tc, self._executor.execute(
+                        tc,
+                        timeout_override=remaining if deadline is not None else None,
+                    )
 
                 if approved_calls:
-                    with concurrent.futures.ThreadPoolExecutor(
-                        max_workers=len(approved_calls),
-                    ) as pool:
-                        futures = {
-                            pool.submit(_exec_tool, tc): tc for tc in approved_calls
+                    taint_sink_names = frozenset(
+                        {
+                            "http_request",
+                            "channel_send",
+                            "file_write",
+                            "apply_patch",
+                            "shell_exec",
+                            "memory_store",
+                            "memory_index",
+                            "memory_manage",
+                            "sms_send",
+                            "email_delete",
+                            "email_archive",
+                            "calendar_accept",
+                            "calendar_decline",
+                            "webhook_send",
                         }
-                        for future in concurrent.futures.as_completed(futures):
-                            tc_orig = futures[future]
-                            results_map[id(tc_orig)] = future.result()
+                    )
+                    if any(tc.name in taint_sink_names for tc in approved_calls):
+                        for tc in approved_calls:
+                            results_map[id(tc)] = _exec_tool(tc)
+                    else:
+                        with concurrent.futures.ThreadPoolExecutor(
+                            max_workers=min(8, len(approved_calls)),
+                        ) as pool:
+                            futures = {
+                                pool.submit(
+                                    contextvars.copy_context().run,
+                                    _exec_tool,
+                                    tc,
+                                ): tc
+                                for tc in approved_calls
+                            }
+                            for future in concurrent.futures.as_completed(futures):
+                                tc_orig = futures[future]
+                                results_map[id(tc_orig)] = future.result()
 
                 # Append results in original order
                 for tc in tool_calls:
@@ -1023,7 +1251,23 @@ class OrchestratorAgent(UtilityCommandMixin, HomeCommandMixin, ToolUsingAgent):
                             )
                             continue
 
-                    tool_result = self._executor.execute(tc)
+                    remaining = _remaining_timeout()
+                    if deadline is not None and remaining <= 0:
+                        tool_result = ToolResult(
+                            tool_name=tc.name,
+                            content=(
+                                "Tool execution rejected: the shared request "
+                                "deadline has already expired."
+                            ),
+                            success=False,
+                        )
+                    else:
+                        tool_result = self._executor.execute(
+                            tc,
+                            timeout_override=(
+                                remaining if deadline is not None else None
+                            ),
+                        )
                     all_tool_results.append(tool_result)
 
                     # Append tool response message

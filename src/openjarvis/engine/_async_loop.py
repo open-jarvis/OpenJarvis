@@ -11,6 +11,7 @@ Ported from IPW's ``ipw/clients/_async_loop.py``.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import threading
 from typing import Any
 
@@ -23,10 +24,16 @@ class AsyncLoopRunner:
         self._thread = threading.Thread(target=self._run_loop, name=name, daemon=True)
         self._thread.start()
 
-    def run(self, coro: Any) -> Any:
+    def run(self, coro: Any, timeout: float | None = None) -> Any:
         """Submit *coro* to the background loop and block for its result."""
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return future.result()
+        if timeout is None:
+            return future.result()
+        try:
+            return future.result(timeout=timeout)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise TimeoutError("Asynchronous inference request timed out")
 
     def shutdown(self) -> None:
         if self._loop.is_closed():

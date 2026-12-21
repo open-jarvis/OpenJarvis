@@ -748,9 +748,25 @@ class SystemBuilder:
         provider = MCPToolProvider(client)
         discovered = provider.discover()
         try:
+            from openjarvis.mcp.loader import tag_mcp_tools
+
+            tag_mcp_tools(discovered, name, server_config=cfg)
+        except Exception:
+            logger.debug(
+                "Could not tag MCP tool provenance for server '%s'",
+                name,
+                exc_info=True,
+            )
+        try:
             from openjarvis.smart_home.policy import mark_homeassistant_tools
 
-            discovered = mark_homeassistant_tools(discovered, name)
+            discovered = mark_homeassistant_tools(
+                discovered,
+                name,
+                server_url=str(cfg.get("url") or ""),
+                server_type=str(cfg.get("type") or cfg.get("server_type") or ""),
+                server_config=cfg,
+            )
         except Exception:
             logger.debug(
                 "Could not tag MCP tools for server '%s'",
@@ -764,6 +780,26 @@ class SystemBuilder:
             discovered = [t for t in discovered if t.spec.name in include_tools]
         if exclude_tools:
             discovered = [t for t in discovered if t.spec.name not in exclude_tools]
+        if bool(cfg.get("read_only", False)):
+            try:
+                from openjarvis.mcp.loader import filter_mcp_tools_for_read_only
+
+                discovered = filter_mcp_tools_for_read_only(
+                    discovered,
+                    name,
+                    server_url=str(cfg.get("url") or ""),
+                    server_type=str(
+                        cfg.get("type") or cfg.get("server_type") or ""
+                    ),
+                    server_config=cfg,
+                )
+            except Exception:
+                logger.warning(
+                    "Could not enforce read-only MCP filtering for server '%s'",
+                    name,
+                    exc_info=True,
+                )
+                discovered = []
 
         logger.info(
             "Discovered %d tools from MCP server '%s'",

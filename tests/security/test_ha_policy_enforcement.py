@@ -367,15 +367,29 @@ def test_store_rejects_generic_action_with_ha_payload(store) -> None:
 
 
 def test_yes_all_approves_t2_but_never_t3(store) -> None:
+    from openjarvis.tools.request_context import request_context
+
     executor = ToolExecutor([_HATool("ha_call_write_tool")])
-    t2 = _write(executor, _service("media_player", "turn_off", "media_player.tv"))
-    t3 = _write(executor, _service("lock", "unlock", "lock.front_door"))
+    with request_context(
+        requester_id=OWNER,
+        chat_id="chat-a",
+        lane="interactive",
+    ):
+        t2 = _write(
+            executor,
+            _service("media_player", "turn_off", "media_player.tv"),
+        )
+        t3 = _write(
+            executor,
+            _service("lock", "unlock", "lock.front_door"),
+        )
 
     t2_action = store.get_action(t2.metadata["action_id"])
     assert t2_action is not None
     batch_id = store.create_approval_batch(
         OWNER,
         [t2_action.id],
+        chat_id="chat-a",
     )
     assert batch_id
     decided = parse_approval_response(
@@ -383,6 +397,7 @@ def test_yes_all_approves_t2_but_never_t3(store) -> None:
         store,
         requester_id=OWNER,
         batch_id=batch_id,
+        chat_id="chat-a",
     )
 
     assert [d["id"] for d in decided] == [t2.metadata["action_id"]]
@@ -481,6 +496,29 @@ def test_service_data_cannot_smuggle_another_target_or_value(store, arguments) -
     assert store.list_pending(requester_id=OWNER) == []
 
 
+def test_custom_named_api_mcp_server_marks_custom_write_tool() -> None:
+    from openjarvis.smart_home.policy import mark_homeassistant_tools
+
+    class _Plain(BaseTool):
+        def __init__(self, name: str) -> None:
+            self._spec = ToolSpec(name=name, description="custom")
+
+        @property
+        def spec(self) -> ToolSpec:
+            return self._spec
+
+        def execute(self, **params: object) -> ToolResult:
+            return ToolResult(tool_name=self.spec.name, content="", success=True)
+
+    custom = _Plain("control_house")
+    mark_homeassistant_tools(
+        [custom],
+        "renamed-home",
+        server_url="https://ha.example.test/api/mcp",
+    )
+    assert custom.spec.metadata.get("homeassistant") is True
+
+
 def test_ha_tools_are_marked_by_name_signature_even_on_a_renamed_server() -> None:
     from openjarvis.smart_home.policy import mark_homeassistant_tools
 
@@ -518,7 +556,21 @@ def test_conversational_text_is_not_an_approval(store, text) -> None:
     assert parse_approval_response(text.format(id=action_id), store, OWNER) == []
     assert store.get_action(action_id).status == STATUS_PENDING
     assert [
-        d["id"] for d in parse_approval_response(f"yes {action_id}", store, OWNER)
+        d["id"]
+        for d in (
+            store.present_action(
+                action_id,
+                requester_id=OWNER,
+                chat_id="chat-a",
+            )
+            and parse_approval_response(
+                f"yes {action_id}",
+                store,
+                OWNER,
+                presented_action_ids={action_id},
+                chat_id="chat-a",
+            )
+        )
     ] == [action_id]
 
 

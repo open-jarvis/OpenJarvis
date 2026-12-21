@@ -88,6 +88,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> Dict[str, Any]:
+        request_timeout = kwargs.pop("timeout", None)
         payload: Dict[str, Any] = {
             "model": self._resolve_model_id(model),
             "messages": messages_to_dicts(messages),
@@ -101,11 +102,14 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
             payload["tool_choice"] = "auto"
         try:
             url = f"{self._api_prefix}/chat/completions"
-            resp = self._client.post(url, json=payload)
+            post_kwargs: Dict[str, Any] = {"json": payload}
+            if request_timeout is not None:
+                post_kwargs["timeout"] = float(request_timeout)
+            resp = self._client.post(url, **post_kwargs)
             if resp.status_code == 400 and "tools" in payload:
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
-                resp = self._client.post(url, json=payload)
+                resp = self._client.post(url, **post_kwargs)
             resp.raise_for_status()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
@@ -180,6 +184,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
+        request_timeout = kwargs.pop("timeout", None)
         payload: Dict[str, Any] = {
             "model": self._resolve_model_id(model),
             "messages": messages_to_dicts(messages),
@@ -200,7 +205,10 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # concurrent chats and letting one wedged read freeze the whole API).
             # The shared client keeps pooled connections across turns.
             client = self._get_async_client()
-            async with client.stream("POST", url, json=payload) as resp:
+            stream_kwargs: Dict[str, Any] = {"json": payload}
+            if request_timeout is not None:
+                stream_kwargs["timeout"] = float(request_timeout)
+            async with client.stream("POST", url, **stream_kwargs) as resp:
                 # ``not is_success`` covers 3xx as well as 4xx/5xx. With
                 # ``follow_redirects`` off (the default) an unexpected redirect
                 # would otherwise fall through to ``aiter_lines`` and surface as
@@ -247,6 +255,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
     ) -> AsyncIterator["StreamChunk"]:
         """Yield StreamChunks with content, tool_calls, and finish_reason."""
         msg_dicts = messages_to_dicts(messages)
+        request_timeout = kwargs.pop("timeout", None)
         payload: Dict[str, Any] = {
             "model": self._resolve_model_id(model),
             "messages": msg_dicts,
@@ -262,7 +271,10 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
             # ASYNC streaming (see ``stream``): non-blocking shared client so
             # rich streaming never stalls the event loop and honours ``timeout``.
             client = self._get_async_client()
-            async with client.stream("POST", url, json=payload) as resp:
+            stream_kwargs: Dict[str, Any] = {"json": payload}
+            if request_timeout is not None:
+                stream_kwargs["timeout"] = float(request_timeout)
+            async with client.stream("POST", url, **stream_kwargs) as resp:
                 # ``not is_success`` covers 3xx as well as 4xx/5xx. With
                 # ``follow_redirects`` off (the default) an unexpected redirect
                 # would otherwise fall through to ``aiter_lines`` and surface as

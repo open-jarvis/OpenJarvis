@@ -45,6 +45,7 @@ def _cp1252_locale(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_memory_manage_round_trips_utf8(tmp_path: Path) -> None:
     from openjarvis.tools.memory_manage import MemoryManageTool
+    from openjarvis.tools.request_context import request_context
 
     path = tmp_path / "MEMORY.md"
     path.write_bytes(f"- caf{_E} {_JP}\n".encode("utf-8"))
@@ -52,19 +53,45 @@ def test_memory_manage_round_trips_utf8(tmp_path: Path) -> None:
 
     assert f"caf{_E} {_JP}" in tool.execute(action="read").content
 
-    assert tool.execute(action="add", entry=f"pr{_E}f{_E}re le th{_E}").success
+    with request_context(
+        requester_id="rest:local",
+        explicit_memory_write=True,
+        explicit_memory_action="store",
+    ):
+        assert tool.execute(
+            action="add",
+            entry=f"pr{_E}f{_E}re le th{_E}",
+        ).success
     text = _utf8(path)
     assert f"caf{_E} {_JP}" in text
     assert f"pr{_E}f{_E}re le th{_E}" in text
 
-    assert tool.execute(action="update", entry=f"th{_E}", new_entry="eau").success
+    with request_context(
+        requester_id="rest:local",
+        explicit_memory_write=True,
+        explicit_memory_action="store",
+    ):
+        assert tool.execute(
+            action="update",
+            entry=f"th{_E}",
+            new_entry="eau",
+        ).success
     assert f"pr{_E}f{_E}re le eau" in _utf8(path)
 
-    assert tool.execute(action="remove", entry=f"pr{_E}f{_E}re").success
+    with request_context(
+        requester_id="rest:local",
+        explicit_memory_write=True,
+        explicit_memory_action="forget",
+    ):
+        assert tool.execute(
+            action="remove",
+            entry=f"pr{_E}f{_E}re",
+        ).success
     assert f"pr{_E}f{_E}re" not in _utf8(path)
 
 
 def test_user_profile_manage_round_trips_utf8(tmp_path: Path) -> None:
+    from openjarvis.tools.request_context import request_context
     from openjarvis.tools.user_profile_manage import UserProfileManageTool
 
     path = tmp_path / "USER.md"
@@ -73,17 +100,40 @@ def test_user_profile_manage_round_trips_utf8(tmp_path: Path) -> None:
 
     assert f"Zo{_E} {_JP}" in tool.execute(action="read").content
 
-    assert tool.execute(action="add", entry=f"Ville: Montr{_E}al").success
+    with request_context(
+        requester_id="rest:local",
+        explicit_memory_write=True,
+        explicit_memory_action="store",
+    ):
+        assert tool.execute(
+            action="add",
+            entry=f"Ville: Montr{_E}al",
+        ).success
     text = _utf8(path)
     assert f"Zo{_E} {_JP}" in text
     assert f"Montr{_E}al" in text
 
-    assert tool.execute(
-        action="update", entry=f"Montr{_E}al", new_entry=f"Qu{_E}bec"
-    ).success
+    with request_context(
+        requester_id="rest:local",
+        explicit_memory_write=True,
+        explicit_memory_action="store",
+    ):
+        assert tool.execute(
+            action="update",
+            entry=f"Montr{_E}al",
+            new_entry=f"Qu{_E}bec",
+        ).success
     assert f"Qu{_E}bec" in _utf8(path)
 
-    assert tool.execute(action="remove", entry=f"Qu{_E}bec").success
+    with request_context(
+        requester_id="rest:local",
+        explicit_memory_write=True,
+        explicit_memory_action="forget",
+    ):
+        assert tool.execute(
+            action="remove",
+            entry=f"Qu{_E}bec",
+        ).success
     assert f"Qu{_E}bec" not in _utf8(path)
 
 
@@ -111,6 +161,7 @@ def test_skill_manage_writes_utf8_toml(tmp_path: Path) -> None:
 @pytest.mark.parametrize("kind", ["memory", "user"])
 def test_legacy_invalid_utf8_is_not_truncated(tmp_path: Path, kind: str) -> None:
     from openjarvis.tools.memory_manage import MemoryManageTool
+    from openjarvis.tools.request_context import request_context
     from openjarvis.tools.user_profile_manage import UserProfileManageTool
 
     path = tmp_path / "legacy.md"
@@ -121,6 +172,11 @@ def test_legacy_invalid_utf8_is_not_truncated(tmp_path: Path, kind: str) -> None
         if kind == "memory"
         else UserProfileManageTool(user_path=path)
     )
-    with pytest.raises(UnicodeDecodeError):
-        tool.execute(action="add", entry="New fact")
+    with request_context(
+        requester_id="rest:local",
+        explicit_memory_write=True,
+        explicit_memory_action="store",
+    ):
+        with pytest.raises(UnicodeDecodeError):
+            tool.execute(action="add", entry="New fact")
     assert path.read_bytes() == original

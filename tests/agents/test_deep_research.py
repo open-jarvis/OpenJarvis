@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -11,6 +12,8 @@ from openjarvis.agents._stubs import AgentResult
 from openjarvis.agents.deep_research import DeepResearchAgent
 from openjarvis.connectors.store import KnowledgeStore
 from openjarvis.core.registry import AgentRegistry
+from openjarvis.core.types import ToolResult
+from openjarvis.tools._stubs import BaseTool, ToolSpec
 from openjarvis.tools.knowledge_search import KnowledgeSearchTool
 
 # ---------------------------------------------------------------------------
@@ -143,6 +146,188 @@ def test_agent_uses_knowledge_search(mock_engine, store):
     assert "migration" in result.content.lower() or "Kubernetes" in result.content
 
 
+def test_agent_composes_outer_execution_deadline(mock_engine, store):
+    from openjarvis.tools.request_context import execution_deadline
+
+    agent = DeepResearchAgent(
+        mock_engine,
+        "test-model",
+        tools=[KnowledgeSearchTool(store=store)],
+    )
+    with execution_deadline(0.01):
+        result = agent.run(
+            "Keep researching",
+            timeout=5.0,
+        )
+
+    assert result.metadata.get("timed_out") is True
+
+
+def test_agent_composes_nested_remaining_execution_deadline(mock_engine, store):
+    from openjarvis.tools.request_context import execution_deadline
+
+    mock_engine.generate.return_value = _make_engine_response(
+        "The Kubernetes migration was approved."
+    )
+    agent = DeepResearchAgent(
+        mock_engine,
+        "test-model",
+        tools=[KnowledgeSearchTool(store=store)],
+    )
+
+    with execution_deadline(1.2):
+        with execution_deadline(1.1):
+            result = agent.run(
+                "Keep researching",
+                timeout=5.0,
+            )
+
+    assert "migration" in result.content.lower()
+    call_kwargs = mock_engine.generate.call_args.kwargs
+    assert call_kwargs["timeout"] is not None
+    assert call_kwargs["timeout"] <= 1.1
+
+
+def test_agent_honors_overall_timeout_before_tool_execution(mock_engine, store):
+    def slow_tool_response(*args, **kwargs):
+        time.sleep(0.02)
+        return _make_engine_response(
+            "",
+            tool_calls=[
+                {
+                    "id": "call_timeout",
+                    "type": "function",
+                    "function": {
+                        "name": "knowledge_search",
+                        "arguments": json.dumps({"query": "Kubernetes migration"}),
+                    },
+                }
+            ],
+        )
+
+    mock_engine.generate.side_effect = slow_tool_response
+    ks_tool = KnowledgeSearchTool(store=store)
+    agent = DeepResearchAgent(mock_engine, "test-model", tools=[ks_tool])
+
+    result = agent.run(
+        "Keep researching until the deadline",
+        timeout=0.01,
+    )
+
+    assert result.metadata.get("timed_out") is True
+    assert result.tool_results == []
+    assert "finish" in result.content.lower() or "סיים" in result.content
+
+
+def test_agent_honors_overall_timeout_during_tool_execution(mock_engine):
+    class SlowTool(BaseTool):
+        tool_id = "slow_tool"
+
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name="slow_tool",
+                description="Slow test tool",
+                timeout_seconds=1.0,
+            )
+
+        def execute(self, **params):
+            time.sleep(5.0)
+            return ToolResult(
+                tool_name="slow_tool",
+                content="too late",
+                success=True,
+            )
+
+    mock_engine.generate.return_value = _make_engine_response(
+        "",
+        tool_calls=[
+            {
+                "id": "call_slow",
+                "type": "function",
+                "function": {
+                    "name": "slow_tool",
+                    "arguments": "{}",
+                },
+            }
+        ],
+    )
+    agent = DeepResearchAgent(
+        mock_engine,
+        "test-model",
+        tools=[SlowTool()],
+    )
+
+    result = agent.run(
+        "Run the slow tool",
+        timeout=0.05,
+    )
+
+    assert result.metadata.get("timed_out") is True
+
+
+def test_agent_cooperative_tool_stops_when_cancel_event_is_set(mock_engine):
+    side_effect_count = 0
+
+    class CooperativeTool(BaseTool):
+        tool_id = "cooperative_tool"
+
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name="cooperative_tool",
+                description="Cooperative cancellation test tool",
+                timeout_seconds=1.0,
+            )
+
+        def execute(self, **params):
+            nonlocal side_effect_count
+            del params
+            from openjarvis.tools.request_context import get_tool_cancel_event
+
+            while True:
+                cancel_event = get_tool_cancel_event()
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                side_effect_count += 1
+                time.sleep(0.005)
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+
+            return ToolResult(
+                tool_name="cooperative_tool",
+                content="cancelled",
+                success=True,
+            )
+
+    mock_engine.generate.return_value = _make_engine_response(
+        "",
+        tool_calls=[
+            {
+                "id": "call_cooperative",
+                "type": "function",
+                "function": {
+                    "name": "cooperative_tool",
+                    "arguments": "{}",
+                },
+            }
+        ],
+    )
+    agent = DeepResearchAgent(
+        mock_engine,
+        "test-model",
+        tools=[CooperativeTool()],
+    )
+
+    result = agent.run(
+        "Run the cooperative tool",
+        timeout=1.05,
+    )
+
+    assert result.metadata.get("timed_out") is True
+    assert side_effect_count > 0
+
+
 def test_agent_respects_max_turns(mock_engine, store):
     """Engine always returns tool_calls; verify turns <= max_turns."""
     always_search = _make_engine_response(
@@ -183,6 +368,66 @@ def test_agent_system_prompt_mentions_research(mock_engine, store):
     assert system_msg.role.value == "system"
     assert "research" in system_msg.content.lower()
     assert "source" in system_msg.content.lower()
+
+
+def test_agent_prompt_persona_is_isolated_across_requester_contexts(
+    mock_engine,
+    tmp_path,
+):
+    from openjarvis.core.config import MemoryFilesConfig
+    from openjarvis.prompt.builder import SystemPromptBuilder
+    from openjarvis.tools.request_context import request_context
+
+    soul = tmp_path / "SOUL.md"
+    memory = tmp_path / "MEMORY.md"
+    user = tmp_path / "USER.md"
+    soul.write_text("public research soul", encoding="utf-8")
+    memory.write_text("PRIVATE RESEARCH MEMORY", encoding="utf-8")
+    user.write_text("PRIVATE RESEARCH PROFILE", encoding="utf-8")
+
+    prompt_builder = SystemPromptBuilder(
+        agent_template="Research agent",
+        memory_files_config=MemoryFilesConfig(
+            soul_path=str(soul),
+            memory_path=str(memory),
+            user_path=str(user),
+        ),
+        include_private_persona=True,
+    )
+    mock_engine.generate.return_value = _make_engine_response("Done.")
+    agent = DeepResearchAgent(
+        mock_engine,
+        "test-model",
+        tools=[],
+        prompt_builder=prompt_builder,
+    )
+
+    agent.run("Local research")
+    with request_context(
+        requester_id="telegram:user:alice",
+        chat_id="-222",
+        lane="interactive",
+    ):
+        agent.run("Alice research")
+    with request_context(
+        requester_id="household:shared",
+        owner_id="rest:local",
+        shared_namespace="household:shared",
+        lane="interactive",
+    ):
+        agent.run("Household research")
+    with request_context(
+        requester_id="rest:local",
+        lane="scheduled",
+    ):
+        agent.run("Scheduled research")
+
+    prompts = [call.args[0][0].content for call in mock_engine.generate.call_args_list]
+    assert "PRIVATE RESEARCH MEMORY" in prompts[0]
+    assert "PRIVATE RESEARCH PROFILE" in prompts[0]
+    for prompt in prompts[1:]:
+        assert "PRIVATE RESEARCH MEMORY" not in prompt
+        assert "PRIVATE RESEARCH PROFILE" not in prompt
 
 
 def test_agent_defaults():

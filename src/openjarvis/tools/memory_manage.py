@@ -15,6 +15,9 @@ SHARED_FILE_WRITE_REFUSAL = (
     "Shared memory files are read-only for channel users. Personal memory is "
     "saved only when the user explicitly asks (e.g. 'remember that ...')."
 )
+EXPLICIT_MEMORY_WRITE_REFUSAL = (
+    "Persistent memory writes require a server-verified explicit memory command."
+)
 
 
 def shared_file_write_blocked() -> bool:
@@ -27,11 +30,86 @@ def shared_file_write_blocked() -> bool:
     (``rest:local``, managed agents) are unaffected.
     """
     from openjarvis.tools.request_context import (
+        get_execution_lane,
         get_requester_id,
         is_request_context_active,
+        is_shared_personal_principal,
     )
 
-    return is_request_context_active() and ":user:" in get_requester_id()
+    if get_execution_lane() == "scheduled":
+        return True
+    requester_id = str(get_requester_id() or "").strip()
+    if requester_id and is_shared_personal_principal(requester_id):
+        return True
+    return is_request_context_active() and ":user:" in requester_id
+
+
+def private_persona_read_blocked() -> bool:
+    """Whether a live request may read global MEMORY.md/USER.md persona data."""
+    try:
+        from openjarvis.tools.request_context import (
+            get_execution_lane,
+            get_requester_id,
+            is_request_context_active,
+            is_shared_personal_principal,
+            is_synthetic_principal,
+        )
+
+        if not is_request_context_active():
+            return False
+        if get_execution_lane() == "scheduled":
+            return True
+        requester_id = str(get_requester_id() or "").strip()
+        if not requester_id:
+            return True
+        if is_shared_personal_principal(requester_id) or is_synthetic_principal(
+            requester_id
+        ):
+            return True
+        return requester_id != "rest:local"
+    except Exception:
+        return True
+
+
+def explicit_memory_write_blocked() -> bool:
+    """Whether the current operation lacks a server-verified explicit marker."""
+    try:
+        from openjarvis.tools.request_context import is_explicit_memory_write
+
+        return not is_explicit_memory_write()
+    except Exception:
+        return True
+
+
+def explicit_memory_action_blocked(
+    action: str,
+    entry: str = "",
+    new_entry: str = "",
+) -> bool:
+    """Whether the action is outside the server-verified memory command."""
+    try:
+        from openjarvis.tools.request_context import (
+            get_explicit_memory_action,
+            get_explicit_memory_fact,
+        )
+
+        authorized_action = get_explicit_memory_action()
+        authorized_fact = get_explicit_memory_fact()
+    except Exception:
+        return True
+    if action in {"add", "update"}:
+        if authorized_action not in {"store", "correct"}:
+            return True
+        candidate = str(new_entry or entry or "").strip()
+        if authorized_fact:
+            normalized_fact = " ".join(authorized_fact.lower().split())
+            normalized_candidate = " ".join(candidate.lower().split())
+            if normalized_candidate != normalized_fact:
+                return True
+        return False
+    if action == "remove":
+        return authorized_action not in {"forget", "forget_bulk"}
+    return True
 
 
 @ToolRegistry.register("memory_manage")
@@ -80,11 +158,30 @@ class MemoryManageTool(BaseTool):
         action = params.get("action", "read")
         entry = params.get("entry", "")
         new_entry = params.get("new_entry", "")
+        if action == "read" and private_persona_read_blocked():
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=(
+                    "Private/global memory profile access is not authorized "
+                    "for this requester."
+                ),
+            )
         if action in ("add", "update", "remove") and shared_file_write_blocked():
             return ToolResult(
                 tool_name=self.spec.name,
                 success=False,
                 content=SHARED_FILE_WRITE_REFUSAL,
+            )
+        if action in ("add", "update", "remove") and explicit_memory_action_blocked(
+            action,
+            entry=entry,
+            new_entry=new_entry,
+        ):
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=EXPLICIT_MEMORY_WRITE_REFUSAL,
             )
         if action == "read":
             return self._read()

@@ -507,8 +507,9 @@ async def _stream_research(
                 chat_id=chat_id or f"rest:{namespace}",
                 correlation_id=correlation_id or uuid.uuid4().hex,
                 owner_id=str(owner_id or namespace).strip() or namespace,
+                deadline_timeout=120.0,
             ):
-                result = agent.run(query)
+                result = agent.run(query, timeout=120.0)
             usage_dict = dict(result.usage)
             totals = sampler.stop()
             # Persist token usage *and* GPU energy/power so /v1/telemetry/energy

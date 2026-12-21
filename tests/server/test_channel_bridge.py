@@ -21,7 +21,7 @@ from openjarvis.channels._stubs import (
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.server.channel_bridge import ChannelBridge
 from openjarvis.server.session_store import SessionStore
-from openjarvis.tools.approval_store import TIER_HIGH, ApprovalStore
+from openjarvis.tools.approval_store import TIER_HIGH, TIER_MEDIUM, ApprovalStore
 
 
 class FakeChannel(BaseChannel):
@@ -241,6 +241,16 @@ class TestCommandParsing:
             permission_key="homeassistant:hassUnlockDoor",
             tier=TIER_HIGH,
             requester_id="user1",
+            chat_id="-222",
+        )
+        other_chat_action = approval_store.queue_action(
+            action_type="homeassistant_hassUnlockDoor",
+            description="Unlock other chat door",
+            payload={"entity_id": "lock.other_door"},
+            permission_key="homeassistant:hassUnlockDoor:other",
+            tier=TIER_HIGH,
+            requester_id="user1",
+            chat_id="-333",
         )
         bridge = ChannelBridge(
             channels={"fake": MagicMock()},
@@ -251,9 +261,79 @@ class TestCommandParsing:
             allowed_senders={"telegram": "user1"},
             require_authorized_senders={"telegram": True},
         )
-        reply = bridge.handle_incoming("user1", "/pending", "telegram")
+        reply = bridge.handle_incoming(
+            "user1",
+            "/pending",
+            "telegram",
+            chat_id="-222",
+            requester_id="user1",
+        )
         assert action.id in reply
         assert "Unlock front door" in reply
+        assert other_chat_action.id not in reply
+        approval_store.close()
+        session_store.close()
+
+    def test_approval_reply_runs_inside_shared_channel_deadline(
+        self,
+        tmp_path,
+        bus,
+        mock_system,
+        monkeypatch,
+    ):
+        from openjarvis.tools.request_context import get_execution_deadline
+
+        session_store = SessionStore(str(tmp_path / "sessions.db"))
+        approval_store = ApprovalStore(str(tmp_path / "approvals.db"))
+        action = approval_store.queue_action(
+            action_type="homeassistant_hassUnlockDoor",
+            description="Unlock deadline door",
+            payload={"entity_id": "lock.front_door"},
+            permission_key="homeassistant:hassUnlockDoor",
+            tier=TIER_MEDIUM,
+            requester_id="telegram:user:111",
+            chat_id="-222",
+        )
+        approval_store.present_action(
+            action.id,
+            requester_id="telegram:user:111",
+            chat_id="-222",
+        )
+        bridge = ChannelBridge(
+            channels={"telegram": MagicMock()},
+            session_store=session_store,
+            bus=bus,
+            system=mock_system,
+            approval_store=approval_store,
+            allowed_senders={"telegram": "111"},
+            require_authorized_senders={"telegram": True},
+        )
+        captured = {}
+
+        def capture_execute(store, approved_action, requester_id):
+            deadline = get_execution_deadline()
+            captured["deadline"] = deadline
+            captured["remaining"] = (
+                deadline - __import__("time").monotonic()
+                if deadline is not None
+                else None
+            )
+            return "approved in deadline"
+
+        monkeypatch.setattr(bridge, "_execute_approved", capture_execute)
+
+        reply = bridge.handle_incoming(
+            sender_id="111",
+            content=f"yes {action.id}",
+            channel_type="telegram",
+            authorization_id="111",
+            chat_id="-222",
+            requester_id="telegram:user:111",
+        )
+
+        assert "approved in deadline" in reply
+        assert captured["deadline"] is not None
+        assert 0 < captured["remaining"] <= 120.0
         approval_store.close()
         session_store.close()
 
@@ -353,8 +433,10 @@ class TestChatRouting:
         mock_system.ask.side_effect = TimeoutError("ollama timeout")
         reply = bridge.handle_incoming("user1", "שלום", "fake")
         assert "לא הספקתי לסיים" in reply
-        assert "60" in reply
+        assert "120" in reply
         assert reply != "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+        _, kwargs = mock_system.ask.call_args
+        assert kwargs["timeout"] == 120.0
 
     def test_timeout_reply_follows_the_user_language(self, bridge, mock_system):
         mock_system.ask.side_effect = TimeoutError("ollama timeout")

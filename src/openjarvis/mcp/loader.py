@@ -31,6 +31,113 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def tag_mcp_tools(
+    tools: list["BaseTool"],
+    server_name: str,
+    server_config: dict[str, Any] | None = None,
+) -> list["BaseTool"]:
+    """Attach server provenance metadata to external MCP tool adapters."""
+    server_name = str(server_name or "").strip()
+    safe_config = dict(server_config or {})
+    safe_server_config = {
+        key: safe_config.get(key)
+        for key in (
+            "name",
+            "url",
+            "command",
+            "type",
+            "server_type",
+            "homeassistant",
+            "ha",
+            "read_only",
+            "allow_mutating",
+        )
+        if safe_config.get(key) is not None
+    }
+    for tool in tools:
+        try:
+            spec = tool.spec
+            metadata = spec.metadata
+            if not isinstance(metadata, dict):
+                metadata = {}
+            metadata["_openjarvis_source"] = "mcp"
+            metadata["_openjarvis_mcp_server"] = server_name
+            metadata["_openjarvis_mcp_tool_name"] = str(spec.name or "").strip()
+            metadata["_openjarvis_mcp_server_config"] = safe_server_config
+            if bool(safe_server_config.get("read_only")):
+                metadata.setdefault("readOnlyHint", True)
+            spec.metadata = metadata
+        except Exception:
+            continue
+    return tools
+
+
+def deduplicate_mcp_tools(
+    existing: list["BaseTool"],
+    discovered: list["BaseTool"],
+    server_name: str,
+) -> list["BaseTool"]:
+    """Keep the first MCP tool for each name across server catalogs."""
+    seen = {
+        str(tool.spec.name or "").strip()
+        for tool in existing
+        if getattr(tool, "spec", None) is not None
+    }
+    unique: list["BaseTool"] = []
+    server_name = str(server_name or "").strip()
+    for tool in discovered:
+        name = str(getattr(getattr(tool, "spec", None), "name", "") or "").strip()
+        if not name:
+            continue
+        if name in seen:
+            logger.warning(
+                "MCP tool catalog collision for '%s': kept earlier source, "
+                "skipping server '%s'",
+                name,
+                server_name or "<unnamed>",
+            )
+            continue
+        seen.add(name)
+        unique.append(tool)
+    return unique
+
+
+def filter_mcp_tools_for_read_only(
+    tools: list["BaseTool"],
+    server_name: str,
+    server_url: str = "",
+    server_type: str = "",
+    server_config: Any = None,
+) -> list["BaseTool"]:
+    """Fail closed: retain only tools the central HA policy classifies read-only."""
+    try:
+        from openjarvis.smart_home.policy import (
+            classify_homeassistant_tool,
+            is_homeassistant_tool,
+            mark_homeassistant_tools,
+        )
+
+        marked = mark_homeassistant_tools(
+            tools,
+            server_name,
+            server_url=server_url,
+            server_type=server_type,
+            server_config=server_config,
+        )
+        return [
+            tool
+            for tool in marked
+            if is_homeassistant_tool(tool)
+            and classify_homeassistant_tool(tool.spec.name) == "read"
+        ]
+    except Exception:
+        logger.warning(
+            "Could not enforce read-only MCP filtering for server '%s'",
+            str(server_name or "").strip() or "<unnamed>",
+        )
+        return []
+
+
 def load_mcp_tools_from_config(
     mcp_cfg: Any,
     *,
@@ -146,10 +253,17 @@ def load_mcp_tools_from_config(
 
             provider = MCPToolProvider(client)
             discovered = provider.discover()
+            tag_mcp_tools(discovered, name, server_config=cfg)
             try:
                 from openjarvis.smart_home.policy import mark_homeassistant_tools
 
-                discovered = mark_homeassistant_tools(discovered, name)
+                discovered = mark_homeassistant_tools(
+                    discovered,
+                    name,
+                    server_url=str(url or ""),
+                    server_type=str(cfg.get("type") or cfg.get("server_type") or ""),
+                    server_config=cfg,
+                )
             except Exception:
                 logger.debug(
                     "Could not tag MCP tools for server '%s'",
@@ -165,8 +279,19 @@ def load_mcp_tools_from_config(
                 discovered = [t for t in discovered if t.spec.name not in exclude_tools]
             if allowed_names and "*" not in allowed_names:
                 discovered = [t for t in discovered if t.spec.name in allowed_names]
+            if bool(cfg.get("read_only", False)):
+                discovered = filter_mcp_tools_for_read_only(
+                    discovered,
+                    name,
+                    server_url=str(url or ""),
+                    server_type=str(
+                        cfg.get("type") or cfg.get("server_type") or ""
+                    ),
+                    server_config=cfg,
+                )
 
-            tools.extend(discovered)
+            unique_discovered = deduplicate_mcp_tools(tools, discovered, name)
+            tools.extend(unique_discovered)
             logger.info(
                 "Discovered %d MCP tools from server '%s'", len(discovered), name
             )

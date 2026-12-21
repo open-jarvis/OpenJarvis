@@ -13,6 +13,11 @@ from openjarvis.tools.storage.ingest import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _test_workspace(monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_WORKSPACE", "/tmp")
+
+
 def test_detect_file_type_markdown(tmp_path: Path):
     p = tmp_path / "readme.md"
     assert detect_file_type(p) == "markdown"
@@ -78,6 +83,20 @@ def test_ingest_single_file(tmp_path: Path):
     chunks = ingest_path(p)
     assert len(chunks) >= 1
     assert chunks[0].source == str(p)
+
+
+def test_ingest_rejects_sensitive_directory_alias(tmp_path: Path):
+    sensitive = tmp_path / ".env"
+    sensitive.mkdir()
+    (sensitive / "secret.txt").write_text("TOP_SECRET=1", encoding="utf-8")
+    alias = tmp_path / "docs_alias"
+    try:
+        alias.symlink_to(sensitive, target_is_directory=True)
+    except OSError:
+        pytest.skip("filesystem does not permit symlinks")
+
+    with pytest.raises(PermissionError, match="sensitive"):
+        ingest_path(alias)
 
 
 def test_ingest_directory_recursive(tmp_path: Path):

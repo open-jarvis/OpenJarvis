@@ -10,7 +10,10 @@ from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 from openjarvis.tools.memory_manage import (
+    EXPLICIT_MEMORY_WRITE_REFUSAL,
     SHARED_FILE_WRITE_REFUSAL,
+    explicit_memory_action_blocked,
+    private_persona_read_blocked,
     shared_file_write_blocked,
 )
 
@@ -59,11 +62,28 @@ class UserProfileManageTool(BaseTool):
         action = params.get("action", "read")
         entry = params.get("entry", "")
         new_entry = params.get("new_entry", "")
+        if action == "read" and private_persona_read_blocked():
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=(
+                    "Private/global user profile access is not authorized "
+                    "for this requester."
+                ),
+            )
         if action in ("add", "update", "remove") and shared_file_write_blocked():
             return ToolResult(
                 tool_name=self.spec.name,
                 success=False,
                 content=SHARED_FILE_WRITE_REFUSAL,
+            )
+        if action in ("add", "update", "remove") and explicit_memory_action_blocked(
+            action
+        ):
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=EXPLICIT_MEMORY_WRITE_REFUSAL,
             )
         if action == "read":
             return self._read()

@@ -404,7 +404,16 @@ class BaseAgent(ABC):
                     content="Continue from where you left off.",
                 ),
             )
-            cont = self._generate(messages, **kwargs)
+            try:
+                cont = self._generate(messages, **kwargs)
+            except Exception as exc:
+                from openjarvis.agents._utility_commands import is_timeout_error
+
+                if is_timeout_error(exc):
+                    result["_continuation_timed_out"] = True
+                    result["finish_reason"] = "timeout"
+                    break
+                raise
             continuation = cont.get("content", "")
             content += continuation
             finish_reason = cont.get("finish_reason", "")

@@ -74,6 +74,24 @@ def index(
         console.print(f"[red]Path not found:[/red] {path}")
         raise SystemExit(1)
 
+    from openjarvis.security.file_policy import (
+        get_workspace_roots,
+        is_path_within_workspace,
+        is_sensitive_file,
+    )
+
+    target = target.expanduser().resolve(strict=False)
+    roots = get_workspace_roots()
+    if not is_path_within_workspace(target, roots):
+        console.print(
+            "[red]Path is outside the allowed workspace directories:[/red] "
+            f"{path}"
+        )
+        raise SystemExit(1)
+    if target.is_file() and is_sensitive_file(target):
+        console.print(f"[red]Refusing to index a sensitive file:[/red] {path}")
+        raise SystemExit(1)
+
     t0 = time.time()
     cfg = ChunkConfig(
         chunk_size=chunk_size,
@@ -81,7 +99,11 @@ def index(
     )
 
     console.print(f"[cyan]Indexing[/cyan] {path} ...")
-    chunks = ingest_path(target, config=cfg)
+    chunks = ingest_path(
+        target,
+        config=cfg,
+        workspace_roots=roots,
+    )
 
     if not chunks:
         console.print("[yellow]No indexable content found.[/yellow]")

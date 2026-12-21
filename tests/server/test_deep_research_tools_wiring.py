@@ -315,7 +315,7 @@ async def test_disconnected_research_stream_keeps_tick_until_worker_finishes(
         def __init__(self, **kwargs):
             self._executor = SimpleNamespace(execute=MagicMock())
 
-        def run(self, query):
+        def run(self, query, **kwargs):
             started.set()
             assert release.wait(5)
             return AgentResult(content="finished")

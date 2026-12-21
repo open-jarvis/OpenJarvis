@@ -21,6 +21,7 @@ def test_base_agent_uses_builder(tmp_path: Path):
             user_path=str(tmp_path / "USER.md"),
         ),
         system_prompt_config=SystemPromptConfig(),
+        include_private_persona=True,
     )
     prompt = builder.build()
     assert "Jarvis" in prompt

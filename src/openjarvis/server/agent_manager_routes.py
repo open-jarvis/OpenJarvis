@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import math
 import re as _re
 import threading
+import time
 import uuid
+from collections.abc import Mapping
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from openjarvis.agents.manager import AgentManager
@@ -34,6 +37,148 @@ except ImportError:
 logger = logging.getLogger("openjarvis.server.agent_manager")
 _MEMORY_BACKEND_LOCK_SETUP = threading.Lock()
 _MCP_LOCK_SETUP = threading.Lock()
+MAX_MANAGED_AGENT_TIMEOUT_SECONDS = 120.0
+_MANAGED_DEADLINE_UNSET = object()
+
+
+def _managed_agent_timeout(raw_timeout: Any) -> float:
+    if isinstance(raw_timeout, bool):
+        return MAX_MANAGED_AGENT_TIMEOUT_SECONDS
+    if isinstance(
+        raw_timeout,
+        (Mapping, list, tuple, set, frozenset, bytes, bytearray),
+    ):
+        return MAX_MANAGED_AGENT_TIMEOUT_SECONDS
+    try:
+        timeout = float(raw_timeout)
+    except Exception:
+        timeout = MAX_MANAGED_AGENT_TIMEOUT_SECONDS
+    if not math.isfinite(timeout) or timeout <= 0:
+        timeout = MAX_MANAGED_AGENT_TIMEOUT_SECONDS
+    return min(timeout, MAX_MANAGED_AGENT_TIMEOUT_SECONDS)
+
+
+def _managed_agent_config(agent_record: Any) -> Dict[str, Any]:
+    """Return only a valid mapping-based managed-agent config."""
+    try:
+        if isinstance(agent_record, Mapping):
+            raw_config = agent_record.get("config", {})
+        else:
+            raw_config = getattr(agent_record, "config", {})
+    except Exception:
+        return {}
+    if not isinstance(raw_config, Mapping):
+        return {}
+    try:
+        return dict(raw_config)
+    except Exception:
+        return {}
+
+
+def _managed_agent_timeout_for_agent(agent_record: Any) -> float:
+    """Resolve the managed-agent wall-clock timeout for one run branch."""
+    config = _managed_agent_config(agent_record)
+    raw_timeout = (
+        config["timeout"]
+        if "timeout" in config
+        else config.get("timeout_seconds", MAX_MANAGED_AGENT_TIMEOUT_SECONDS)
+    )
+    return _managed_agent_timeout(raw_timeout)
+
+
+def _managed_agent_normalize_deadline(deadline: Any) -> Optional[float]:
+    """Normalize a finite absolute monotonic deadline, preserving expiry."""
+    if isinstance(deadline, bool):
+        return None
+    try:
+        normalized = float(deadline)
+    except Exception:
+        return None
+    if not math.isfinite(normalized):
+        return None
+    return normalized
+
+
+def _managed_agent_combine_deadlines(*deadlines: Any) -> Optional[float]:
+    """Return the earliest finite absolute deadline, including past ones."""
+    candidates = [
+        normalized
+        for normalized in (
+            _managed_agent_normalize_deadline(deadline) for deadline in deadlines
+        )
+        if normalized is not None
+    ]
+    return min(candidates) if candidates else None
+
+
+def _managed_agent_outer_request_deadline() -> Optional[float]:
+    """Read the active outer request-context deadline without overriding it."""
+    try:
+        from openjarvis.tools.request_context import get_execution_deadline
+
+        return _managed_agent_normalize_deadline(get_execution_deadline())
+    except Exception:
+        return None
+
+
+def _managed_agent_absolute_deadline(
+    timeout: Any,
+    outer_deadline: Any = _MANAGED_DEADLINE_UNSET,
+) -> float:
+    """Create the managed absolute deadline and combine the outer one."""
+    managed_deadline = time.monotonic() + _managed_agent_timeout(timeout)
+    if outer_deadline is _MANAGED_DEADLINE_UNSET:
+        outer_deadline = _managed_agent_outer_request_deadline()
+    combined_deadline = _managed_agent_combine_deadlines(
+        managed_deadline,
+        outer_deadline,
+    )
+    return managed_deadline if combined_deadline is None else combined_deadline
+
+
+def _managed_agent_remaining_timeout(deadline: Any = None) -> float:
+    """Return the remaining absolute-budget seconds, never negative."""
+    if deadline is None:
+        try:
+            from openjarvis.tools.request_context import get_execution_deadline
+
+            deadline = get_execution_deadline()
+        except Exception:
+            deadline = None
+    try:
+        outer_deadline = _managed_agent_outer_request_deadline()
+    except Exception:
+        outer_deadline = None
+    earliest_deadline = _managed_agent_combine_deadlines(deadline, outer_deadline)
+    if earliest_deadline is None:
+        return 0.0
+    try:
+        remaining = float(earliest_deadline) - time.monotonic()
+    except Exception:
+        return 0.0
+    if not math.isfinite(remaining):
+        return 0.0
+    return min(MAX_MANAGED_AGENT_TIMEOUT_SECONDS, max(0.0, remaining))
+
+
+def _managed_agent_accepts_timeout(
+    callable_obj: Any,
+    timeout_parameter: str = "timeout",
+) -> bool:
+    """Whether an engine/agent/tool callable accepts a timeout budget."""
+    if callable_obj is None:
+        return False
+    try:
+        import inspect
+
+        signature = inspect.signature(callable_obj)
+        parameters = signature.parameters
+        return timeout_parameter in parameters or any(
+            parameter.kind == inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters.values()
+        )
+    except Exception:
+        return False
 
 
 def _get_runtime_event_bus(runtime: Any = None) -> Any:
@@ -110,7 +255,7 @@ def _trusted_requester_id(request: Request) -> str:
 
 
 def _managed_agent_owner(agent: Dict[str, Any]) -> str:
-    config = dict(agent.get("config", {}) or {})
+    config = _managed_agent_config(agent)
     owner_id = str(
         agent.get("owner_id")
         or config.get("_openjarvis_owner_id")
@@ -139,7 +284,7 @@ def _managed_agent_authorized(
     owner_id = _managed_agent_owner(agent)
     if requester_id == owner_id:
         return True
-    config = dict(agent.get("config", {}) or {})
+    config = _managed_agent_config(agent)
     candidates: List[str] = []
     for key in (
         "_openjarvis_authorized_requesters",
@@ -621,12 +766,18 @@ _SAMPLER_PARAM_KEYS = (
 )
 
 
-def _build_managed_system_prompt(system_prompt: str, app_config: Any) -> str:
+def _build_managed_system_prompt(
+    system_prompt: str,
+    app_config: Any,
+    *,
+    requester_id: str = "",
+    user_content: str = "",
+) -> str:
     """Build the streaming managed-agent system prompt via SystemPromptBuilder.
 
     Routes the agent's own ``system_prompt`` through the same builder the
-    CLI/ask path uses, so SOUL.md / MEMORY.md / USER.md persona files are
-    injected for streaming chat too (#431). Returns the assembled prompt
+    CLI/ask path uses, with private MEMORY/USER persona injection disabled
+    for managed and channel identities. Returns the assembled prompt
     (caller decides whether to append a SYSTEM message); an agent with
     neither persona nor template yields an empty string, preserving the
     prior no-SYSTEM-message behavior.
@@ -637,8 +788,24 @@ def _build_managed_system_prompt(system_prompt: str, app_config: Any) -> str:
         agent_template=system_prompt or "",
         memory_files_config=getattr(app_config, "memory_files", None),
         system_prompt_config=getattr(app_config, "system_prompt", None),
+        include_private_persona=False,
+        requester_id=requester_id,
+        lane="interactive",
     )
-    return builder.build()
+    prompt = builder.build()
+    if requester_id and user_content:
+        try:
+            from openjarvis.server.explicit_memory import memory_context_for
+
+            memory_block = memory_context_for(
+                str(requester_id).strip(),
+                str(user_content).strip(),
+            )
+        except Exception:
+            memory_block = ""
+        if memory_block:
+            prompt = f"{prompt}\n\n{memory_block}" if prompt else memory_block
+    return prompt
 
 
 def _sampler_kwargs(config: Dict[str, Any]) -> Dict[str, Any]:
@@ -806,6 +973,77 @@ def _get_mcp_tools_locked(
 
     preloaded = list(getattr(app_state, "mcp_tools", []) or [])
     if preloaded:
+        read_only_server_names = set(
+            getattr(app_state, "_mcp_read_only_server_names", set()) or set()
+        )
+        server_configs = dict(getattr(app_state, "_mcp_server_configs", {}) or {})
+
+        safe_preloaded: List[Any] = []
+        for tool in preloaded:
+            spec = getattr(tool, "spec", None)
+            metadata = getattr(spec, "metadata", None)
+            if not isinstance(metadata, dict):
+                metadata = {}
+            server_name = str(
+                metadata.get("_openjarvis_mcp_server")
+                or metadata.get("mcp_server")
+                or ""
+            ).strip()
+            metadata.setdefault("_openjarvis_source", "mcp")
+            if server_name:
+                metadata.setdefault("_openjarvis_mcp_server", server_name)
+            spec.metadata = metadata
+            try:
+                from openjarvis.smart_home.policy import mark_homeassistant_tools
+
+                server_config = server_configs.get(server_name, {})
+                metadata["_openjarvis_mcp_server_config"] = dict(server_config)
+                if bool(server_config.get("read_only")):
+                    metadata.setdefault("readOnlyHint", True)
+                mark_homeassistant_tools(
+                    [tool],
+                    server_name,
+                    server_url=str(server_config.get("url") or ""),
+                    server_type=str(
+                        server_config.get("type")
+                        or server_config.get("server_type")
+                        or ""
+                    ),
+                    server_config=server_config,
+                )
+            except Exception:
+                pass
+            if read_only_server_names and not server_name:
+                continue
+            if server_name and server_name in read_only_server_names:
+                try:
+                    from openjarvis.mcp.loader import (
+                        filter_mcp_tools_for_read_only,
+                    )
+
+                    safe_preloaded.extend(
+                        filter_mcp_tools_for_read_only(
+                            [tool],
+                            server_name,
+                            server_url=str(
+                                server_configs.get(server_name, {}).get("url") or ""
+                            ),
+                            server_type=str(
+                                server_configs.get(server_name, {}).get("type")
+                                or server_configs.get(server_name, {}).get(
+                                    "server_type"
+                                )
+                                or ""
+                            ),
+                            server_config=server_configs.get(server_name, {}),
+                        )
+                    )
+                    continue
+                except Exception:
+                    continue
+            safe_preloaded.append(tool)
+
+        preloaded = safe_preloaded
         adapters_by_name: Dict[str, Any] = {}
         for tool in preloaded:
             spec = getattr(tool, "spec", None)
@@ -891,9 +1129,25 @@ def _get_mcp_tools_locked(
             provider = MCPToolProvider(client)
             discovered = provider.discover()
             try:
+                from openjarvis.mcp.loader import tag_mcp_tools
+
+                tag_mcp_tools(discovered, name, server_config=cfg)
+            except Exception:
+                logger.debug(
+                    "Could not tag MCP tool provenance for server '%s'",
+                    name,
+                    exc_info=True,
+                )
+            try:
                 from openjarvis.smart_home.policy import mark_homeassistant_tools
 
-                discovered = mark_homeassistant_tools(discovered, name)
+                discovered = mark_homeassistant_tools(
+                    discovered,
+                    name,
+                    server_url=str(cfg.get("url") or ""),
+                    server_type=str(cfg.get("type") or cfg.get("server_type") or ""),
+                    server_config=cfg,
+                )
             except Exception:
                 logger.debug(
                     "Could not tag MCP tools for server '%s'",
@@ -908,6 +1162,26 @@ def _get_mcp_tools_locked(
                 discovered = [t for t in discovered if t.spec.name in include_tools]
             if exclude_tools:
                 discovered = [t for t in discovered if t.spec.name not in exclude_tools]
+            if bool(cfg.get("read_only", False)):
+                try:
+                    from openjarvis.mcp.loader import filter_mcp_tools_for_read_only
+
+                    discovered = filter_mcp_tools_for_read_only(
+                        discovered,
+                        name,
+                        server_url=str(cfg.get("url") or ""),
+                        server_type=str(
+                            cfg.get("type") or cfg.get("server_type") or ""
+                        ),
+                        server_config=cfg,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Could not enforce read-only MCP filtering for server '%s'",
+                        name,
+                        exc_info=True,
+                    )
+                    discovered = []
 
             staged: list[tuple[Any, Any]] = []
             staged_names = set(adapters_by_name)
@@ -1020,6 +1294,7 @@ async def _stream_managed_agent(
     owner_id: str = "",
     chat_id: str = "",
     correlation_id: str = "",
+    request_deadline: float | None = None,
 ) -> StreamingResponse:
     """Run a managed agent with real LLM token streaming via SSE.
 
@@ -1052,7 +1327,18 @@ async def _stream_managed_agent(
         except Exception:
             logger.warning("Managed agent stream cleanup failed", exc_info=True)
 
-    config = agent_record.get("config", {})
+    config = _managed_agent_config(agent_record)
+    agent_timeout = _managed_agent_timeout_for_agent(agent_record)
+    managed_request_deadline = _managed_agent_absolute_deadline(agent_timeout)
+    if request_deadline is None:
+        request_deadline = managed_request_deadline
+    else:
+        combined_deadline = _managed_agent_combine_deadlines(
+            managed_request_deadline,
+            request_deadline,
+        )
+        if combined_deadline is not None:
+            request_deadline = combined_deadline
     requester_id = str(requester_id or "").strip()
     if not requester_id:
         app_api_key = str(getattr(app_state, "api_key", "") or "").strip()
@@ -1087,7 +1373,12 @@ async def _stream_managed_agent(
 
         app_config = load_config()
 
-    final_system_prompt = _build_managed_system_prompt(system_prompt or "", app_config)
+    final_system_prompt = _build_managed_system_prompt(
+        system_prompt or "",
+        app_config,
+        requester_id=requester_id,
+        user_content=user_content,
+    )
 
     if final_system_prompt and final_system_prompt.strip():
         llm_messages.append(
@@ -1204,7 +1495,7 @@ async def _stream_managed_agent(
                 # Wrap the executor to capture tool calls
                 original_execute = dr_agent._executor.execute
 
-                def _tracked_execute(tc):
+                def _tracked_execute(tc, timeout_override=None):
                     tool_name = tc.name
                     full_args = tc.arguments or ""
                     args_str = full_args[:80]
@@ -1238,8 +1529,72 @@ async def _stream_managed_agent(
                         chat_id=chat_id,
                         correlation_id=correlation_id,
                         owner_id=owner_id or _managed_agent_owner(agent_record),
+                        lane="interactive",
                     ):
-                        result = original_execute(tc)
+                        remaining = _managed_agent_remaining_timeout(request_deadline)
+                        if remaining <= 0:
+                            from openjarvis.core.types import ToolResult
+
+                            result = ToolResult(
+                                tool_name=tool_name,
+                                content=(
+                                    "Tool execution blocked: the managed-agent "
+                                    "request deadline has been reached."
+                                ),
+                                success=False,
+                                metadata={"deadline_rejected": True},
+                            )
+                        else:
+                            try:
+                                import inspect
+
+                                execute_signature = inspect.signature(original_execute)
+                                accepts_timeout = (
+                                    "timeout_override" in execute_signature.parameters
+                                    or any(
+                                        parameter.kind == inspect.Parameter.VAR_KEYWORD
+                                        for parameter in (
+                                            execute_signature.parameters.values()
+                                        )
+                                    )
+                                )
+                            except (TypeError, ValueError):
+                                accepts_timeout = False
+                            budget = remaining
+                            if timeout_override is not None:
+                                try:
+                                    budget = min(
+                                        budget,
+                                        float(timeout_override),
+                                    )
+                                except (TypeError, ValueError):
+                                    pass
+                            remaining = _managed_agent_remaining_timeout(
+                                request_deadline
+                            )
+                            if remaining <= 0:
+                                from openjarvis.core.types import ToolResult
+
+                                result = ToolResult(
+                                    tool_name=tool_name,
+                                    content=(
+                                        "Tool execution blocked: the "
+                                        "managed-agent request deadline "
+                                        "has been reached."
+                                    ),
+                                    success=False,
+                                    metadata={"deadline_rejected": True},
+                                )
+                            elif accepts_timeout:
+                                result = original_execute(
+                                    tc,
+                                    timeout_override=max(
+                                        0.001,
+                                        min(budget, remaining),
+                                    ),
+                                )
+                            else:
+                                result = original_execute(tc)
                     _tool_latency_ms = (_dr_time.monotonic() - _tool_start) * 1000
 
                     # Log tool result
@@ -1278,17 +1633,59 @@ async def _stream_managed_agent(
                     try:
                         from openjarvis.tools.request_context import request_context
 
-                        with request_context(
-                            requester_id=requester_id,
-                            chat_id=chat_id,
-                            correlation_id=correlation_id,
-                            owner_id=owner_id or _managed_agent_owner(agent_record),
-                        ):
-                            result = dr_agent.run(user_content)
-                        content = result.content or "No results found."
-                        agent_metadata = result.metadata or {}
+                        remaining = _managed_agent_remaining_timeout(request_deadline)
+                        if remaining <= 0:
+                            content = (
+                                "I couldn't finish before the "
+                                "managed-agent request deadline."
+                            )
+                            agent_metadata = {"timed_out": True}
+                        else:
+                            with request_context(
+                                requester_id=requester_id,
+                                chat_id=chat_id,
+                                correlation_id=correlation_id,
+                                owner_id=owner_id or _managed_agent_owner(agent_record),
+                                lane="interactive",
+                            ):
+                                accepts_timeout = _managed_agent_accepts_timeout(
+                                    dr_agent.run,
+                                    "timeout",
+                                )
+                                remaining = _managed_agent_remaining_timeout(
+                                    request_deadline
+                                )
+                                if remaining <= 0:
+                                    content = (
+                                        "I couldn't finish before the "
+                                        "managed-agent request deadline."
+                                    )
+                                    agent_metadata = {"timed_out": True}
+                                elif accepts_timeout:
+                                    result = dr_agent.run(
+                                        user_content,
+                                        timeout=remaining,
+                                    )
+                                    content = result.content or "No results found."
+                                    agent_metadata = result.metadata or {}
+                                else:
+                                    result = dr_agent.run(user_content)
+                                    content = result.content or "No results found."
+                                    agent_metadata = result.metadata or {}
                     except Exception as exc:
-                        content = f"Error: {exc}"
+                        try:
+                            from openjarvis.agents._utility_commands import (
+                                is_timeout_error,
+                            )
+
+                            timed_out = is_timeout_error(exc)
+                        except Exception:
+                            timed_out = False
+                        content = (
+                            "Managed agent request timed out."
+                            if timed_out
+                            else f"Error: {exc}"
+                        )
                     finally:
                         resolved_toolkit.close()
 
@@ -1356,10 +1753,23 @@ async def _stream_managed_agent(
                 # Stream progress events and final content
                 while True:
                     try:
-                        event = await asyncio.to_thread(progress_q.get, timeout=600)
+                        remaining = _managed_agent_remaining_timeout(request_deadline)
+                        if remaining <= 0:
+                            yield _sse_chunk(
+                                chunk_id,
+                                model,
+                                "Agent timed out.",
+                            )
+                            yield "data: [DONE]\n\n"
+                            break
+                        event = await asyncio.to_thread(
+                            progress_q.get,
+                            timeout=max(0.001, remaining),
+                        )
                     except Exception:
                         # Timeout
                         yield _sse_chunk(chunk_id, model, "Agent timed out.")
+                        yield "data: [DONE]\n\n"
                         break
 
                     if event["type"] == "tool_start":
@@ -1474,11 +1884,26 @@ async def _stream_managed_agent(
                         break
 
             async def guarded_deep_research():
-                try:
-                    async for chunk in generate_deep_research():
-                        yield chunk
-                finally:
-                    _complete_research_response()
+                from openjarvis.tools.request_context import (
+                    request_context,
+                    reset_execution_deadline,
+                    set_execution_deadline,
+                )
+
+                with request_context(
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=owner_id or _managed_agent_owner(agent_record),
+                    lane="interactive",
+                ):
+                    deadline_token = set_execution_deadline(request_deadline)
+                    try:
+                        async for chunk in generate_deep_research():
+                            yield chunk
+                    finally:
+                        reset_execution_deadline(deadline_token)
+                        _complete_research_response()
 
             return StreamingResponse(
                 guarded_deep_research(),
@@ -1578,7 +2003,7 @@ async def _stream_managed_agent(
             finally:
                 _complete_stream()
 
-    async def generate():
+    async def _generate_impl():
         """Async generator yielding SSE-formatted chunks with real token streaming."""
 
         collected_content = ""
@@ -1605,14 +2030,83 @@ async def _stream_managed_agent(
             tool_call_fragments: Dict[int, Dict[str, Any]] = {}
             current_finish_reason = None
 
+            remaining = _managed_agent_remaining_timeout(request_deadline)
+            if remaining <= 0:
+                timeout_data = {
+                    "id": chunk_id,
+                    "object": "chat.completion.chunk",
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "content": (
+                                    "Error: managed-agent request deadline reached"
+                                )
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                yield f"data: {json.dumps(timeout_data)}\n\n"
+                yield "data: [DONE]\n\n"
+                return
+
             try:
+                engine_kwargs = dict(stream_kwargs)
+                if _managed_agent_accepts_timeout(engine.stream_full):
+                    engine_kwargs["timeout"] = remaining
+                remaining = _managed_agent_remaining_timeout(request_deadline)
+                if remaining <= 0:
+                    timeout_data = {
+                        "id": chunk_id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "content": (
+                                        "Error: managed-agent request deadline reached"
+                                    )
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(timeout_data)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
+                if "timeout" in engine_kwargs:
+                    engine_kwargs["timeout"] = remaining
                 async for chunk in engine.stream_full(
                     messages_for_llm,
                     model=model,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    **stream_kwargs,
+                    **engine_kwargs,
                 ):
+                    if _managed_agent_remaining_timeout(request_deadline) <= 0:
+                        timeout_data = {
+                            "id": chunk_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "content": (
+                                            "Error: managed-agent request "
+                                            "deadline reached"
+                                        )
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(timeout_data)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
                     # Stream content tokens immediately to the client
                     if chunk.content:
                         turn_content += chunk.content
@@ -1645,6 +2139,31 @@ async def _stream_managed_agent(
 
             except Exception as exc:
                 logger.error("Managed agent stream error: %s", exc, exc_info=True)
+                try:
+                    from openjarvis.agents._utility_commands import is_timeout_error
+
+                    timed_out = is_timeout_error(exc)
+                except Exception:
+                    timed_out = False
+                if timed_out:
+                    timeout_data = {
+                        "id": chunk_id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "content": "Managed agent request timed out."
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ],
+                        "timed_out": True,
+                    }
+                    yield f"data: {json.dumps(timeout_data)}\n\n"
+                    yield "data: [DONE]\n\n"
+                    return
                 error_data = {
                     "id": chunk_id,
                     "object": "chat.completion.chunk",
@@ -1700,6 +2219,29 @@ async def _stream_managed_agent(
                     tool_result_content = f"Tool '{tool_name}' not available"
                     tool_succeeded = False
 
+                    remaining = _managed_agent_remaining_timeout(request_deadline)
+                    if remaining <= 0:
+                        timeout_data = {
+                            "id": chunk_id,
+                            "object": "chat.completion.chunk",
+                            "model": model,
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": {
+                                        "content": (
+                                            "Error: managed-agent request "
+                                            "deadline reached"
+                                        )
+                                    },
+                                    "finish_reason": "stop",
+                                }
+                            ],
+                        }
+                        yield f"data: {json.dumps(timeout_data)}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
                     _start_payload = json.dumps(
                         {"tool": tool_name, "arguments": tool_args}
                     )
@@ -1717,16 +2259,62 @@ async def _stream_managed_agent(
 
                     try:
                         if tool_name in resolved_by_name:
-                            from openjarvis.tools.request_context import request_context
+                            from openjarvis.tools.request_context import (
+                                is_shared_personal_principal,
+                                request_context,
+                            )
+
+                            try:
+                                from openjarvis.server.explicit_memory import (
+                                    get_explicit_memory_action,
+                                    get_explicit_memory_fact,
+                                    is_explicit_memory_write_command,
+                                )
+
+                                explicit_memory_action = get_explicit_memory_action(
+                                    user_content
+                                )
+                                explicit_memory_fact = get_explicit_memory_fact(
+                                    user_content
+                                )
+                                explicit_memory_write = (
+                                    bool(user_content)
+                                    and not is_shared_personal_principal(requester_id)
+                                    and is_explicit_memory_write_command(user_content)
+                                )
+                            except Exception:
+                                explicit_memory_write = False
+                                explicit_memory_action = ""
+                                explicit_memory_fact = ""
 
                             with request_context(
                                 requester_id=requester_id,
                                 chat_id=chat_id,
                                 correlation_id=correlation_id,
                                 owner_id=owner_id or _managed_agent_owner(agent_record),
+                                lane="interactive",
+                                explicit_memory_write=explicit_memory_write,
+                                explicit_memory_action=explicit_memory_action,
+                                explicit_memory_fact=explicit_memory_fact,
                             ):
-                                result = stream_tool_executor.execute(
-                                    MsgToolCall(
+                                remaining = _managed_agent_remaining_timeout(
+                                    request_deadline
+                                )
+                                if remaining <= 0:
+                                    from openjarvis.core.types import ToolResult
+
+                                    result = ToolResult(
+                                        tool_name=tool_name,
+                                        content=(
+                                            "Tool execution blocked: the "
+                                            "managed-agent request deadline "
+                                            "has been reached."
+                                        ),
+                                        success=False,
+                                        metadata={"deadline_rejected": True},
+                                    )
+                                else:
+                                    tool_call = MsgToolCall(
                                         id=tc["id"],
                                         name=tool_name,
                                         arguments=tool_args,
@@ -1734,7 +2322,36 @@ async def _stream_managed_agent(
                                         chat_id=chat_id,
                                         correlation_id=correlation_id,
                                     )
-                                )
+                                    accepts_timeout = _managed_agent_accepts_timeout(
+                                        stream_tool_executor.execute,
+                                        "timeout_override",
+                                    )
+                                    remaining = _managed_agent_remaining_timeout(
+                                        request_deadline
+                                    )
+                                    if remaining <= 0:
+                                        from openjarvis.core.types import ToolResult
+
+                                        result = ToolResult(
+                                            tool_name=tool_name,
+                                            content=(
+                                                "Tool execution blocked: the "
+                                                "managed-agent request deadline "
+                                                "has been reached."
+                                            ),
+                                            success=False,
+                                            metadata={"deadline_rejected": True},
+                                        )
+                                    elif accepts_timeout:
+                                        result = stream_tool_executor.execute(
+                                            tool_call,
+                                            timeout_override=max(
+                                                0.001,
+                                                remaining,
+                                            ),
+                                        )
+                                    else:
+                                        result = stream_tool_executor.execute(tool_call)
                             tool_result_content = result.content
                             tool_succeeded = bool(result.success)
                         else:
@@ -1828,6 +2445,28 @@ async def _stream_managed_agent(
         }
         yield f"data: {json.dumps(final_data)}\n\n"
         yield "data: [DONE]\n\n"
+
+    async def generate():
+        """Install the exact absolute context for the whole generic stream."""
+        from openjarvis.tools.request_context import (
+            request_context,
+            reset_execution_deadline,
+            set_execution_deadline,
+        )
+
+        with request_context(
+            requester_id=requester_id,
+            chat_id=chat_id,
+            correlation_id=correlation_id,
+            owner_id=owner_id or _managed_agent_owner(agent_record),
+            lane="interactive",
+        ):
+            deadline_token = set_execution_deadline(request_deadline)
+            try:
+                async for chunk in _generate_impl():
+                    yield chunk
+            finally:
+                reset_execution_deadline(deadline_token)
 
     return StreamingResponse(
         generate(),
@@ -1923,7 +2562,7 @@ def create_agent_manager_router(
             kwargs["agent_type"] = req.agent_type
         if req.config is not None:
             owned_config = dict(req.config)
-            current_config = dict(existing.get("config", {}) or {})
+            current_config = _managed_agent_config(existing)
             for key in (
                 "_openjarvis_requester_id",
                 "_openjarvis_chat_id",
@@ -2000,6 +2639,8 @@ def create_agent_manager_router(
             ).strip()
             or uuid.uuid4().hex
         )
+        agent_timeout = _managed_agent_timeout_for_agent(agent)
+        request_deadline = _managed_agent_absolute_deadline(agent_timeout)
 
         # Auto-recover from error/needs_attention state
         if agent["status"] in ("error", "needs_attention"):
@@ -2023,57 +2664,132 @@ def create_agent_manager_router(
         server_bus = _get_runtime_event_bus(app_state)
 
         def _run_tick():
-            try:
-                from openjarvis.agents.executor import AgentExecutor
+            from openjarvis.tools.request_context import request_context
 
-                _ts = getattr(app_state, "trace_store", None)
-                executor = AgentExecutor(
-                    manager=manager,
-                    event_bus=server_bus,
-                    trace_store=_ts,
-                )
-                system = _make_lightweight_system(
-                    server_engine,
-                    server_model,
-                    server_config,
-                    app_state,
-                )
-                executor.set_system(system)
-                # The route handler above already called start_tick() to
-                # serialize concurrent POSTs; tell the executor not to
-                # re-acquire, otherwise it bails on its own guard and the
-                # tick never runs.
-                executor.execute_tick(
-                    agent_id,
-                    lock_already_held=True,
-                    requester_id=requester_id,
-                    chat_id=chat_id,
-                    correlation_id=correlation_id,
-                    owner_id=_managed_agent_owner(agent),
-                )
-            except Exception as exc:
-                logger.error(
-                    "Run-tick failed for agent %s: %s",
-                    agent_id,
-                    exc,
-                    exc_info=True,
-                )
+            with request_context(
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=_managed_agent_owner(agent),
+                lane="interactive",
+            ):
+                if _managed_agent_remaining_timeout(request_deadline) <= 0:
+                    try:
+                        manager.end_tick(agent_id)
+                    except Exception:
+                        pass
+                    return
                 try:
-                    manager.end_tick(agent_id)
-                except Exception:
-                    pass
-                manager.update_agent(agent_id, status="error")
-                manager.update_summary_memory(
-                    agent_id,
-                    f"ERROR: {exc}",
-                )
+                    from openjarvis.agents.executor import AgentExecutor
+
+                    _ts = getattr(app_state, "trace_store", None)
+                    executor = AgentExecutor(
+                        manager=manager,
+                        event_bus=server_bus,
+                        trace_store=_ts,
+                    )
+                    system = _make_lightweight_system(
+                        server_engine,
+                        server_model,
+                        server_config,
+                        app_state,
+                    )
+                    if _managed_agent_remaining_timeout(request_deadline) <= 0:
+                        try:
+                            manager.end_tick(agent_id)
+                        except Exception:
+                            pass
+                        return
+                    executor.set_system(system)
+                    # The route handler above already called start_tick() to
+                    # serialize concurrent POSTs; tell the executor not to
+                    # re-acquire, otherwise it bails on its own guard and the
+                    # tick never runs.
+                    remaining = _managed_agent_remaining_timeout(request_deadline)
+                    if remaining <= 0:
+                        try:
+                            manager.end_tick(agent_id)
+                        except Exception:
+                            pass
+                        return
+                    execute_kwargs: Dict[str, Any] = {}
+                    if _managed_agent_accepts_timeout(
+                        executor.execute_tick,
+                        "timeout",
+                    ):
+                        remaining = _managed_agent_remaining_timeout(request_deadline)
+                        if remaining <= 0:
+                            try:
+                                manager.end_tick(agent_id)
+                            except Exception:
+                                pass
+                            return
+                        execute_kwargs["timeout"] = remaining
+                    executor.execute_tick(
+                        agent_id,
+                        lock_already_held=True,
+                        requester_id=requester_id,
+                        chat_id=chat_id,
+                        correlation_id=correlation_id,
+                        owner_id=_managed_agent_owner(agent),
+                        **execute_kwargs,
+                    )
+                except Exception as exc:
+                    try:
+                        from openjarvis.agents._utility_commands import is_timeout_error
+
+                        timed_out = is_timeout_error(exc)
+                    except Exception:
+                        timed_out = False
+                    if timed_out:
+                        logger.warning(
+                            "Managed agent tick timed out for %s",
+                            agent_id,
+                        )
+                        try:
+                            manager.end_tick(agent_id)
+                        except Exception:
+                            pass
+                    else:
+                        logger.error(
+                            "Run-tick failed for agent %s: %s",
+                            agent_id,
+                            exc,
+                            exc_info=True,
+                        )
+                    try:
+                        manager.end_tick(agent_id)
+                    except Exception:
+                        pass
+                    manager.update_agent(agent_id, status="error")
+                    manager.update_summary_memory(
+                        agent_id,
+                        f"ERROR: {exc}",
+                    )
 
         try:
-            _start_managed_worker(
-                app_state,
-                _run_tick,
-                name=f"managed-agent-run-{agent_id}",
+            from openjarvis.tools.request_context import (
+                request_context,
+                reset_execution_deadline,
+                set_execution_deadline,
             )
+
+            with request_context(
+                requester_id=requester_id,
+                chat_id=chat_id,
+                correlation_id=correlation_id,
+                owner_id=_managed_agent_owner(agent),
+                lane="interactive",
+            ):
+                deadline_token = set_execution_deadline(request_deadline)
+                try:
+                    _start_managed_worker(
+                        app_state,
+                        _run_tick,
+                        name=f"managed-agent-run-{agent_id}",
+                    )
+                finally:
+                    reset_execution_deadline(deadline_token)
         except RuntimeError as exc:
             try:
                 manager.end_tick(agent_id)
@@ -2286,13 +3002,65 @@ def create_agent_manager_router(
                                         if owner_id
                                         else f"imessage:user:{identifier}"
                                     )
+                                    agent_timeout = _managed_agent_timeout_for_agent(
+                                        agent_record
+                                    )
+                                    managed_request_deadline = (
+                                        _managed_agent_absolute_deadline(agent_timeout)
+                                    )
                                     with request_context(
                                         requester_id=requester_id,
                                         chat_id=str(identifier or "").strip(),
                                         correlation_id=uuid.uuid4().hex,
                                         owner_id=owner_id,
+                                        lane="interactive",
                                     ):
-                                        result = agent_inst.run(text)
+                                        from openjarvis.tools.request_context import (
+                                            reset_execution_deadline,
+                                            set_execution_deadline,
+                                        )
+
+                                        deadline_token = set_execution_deadline(
+                                            managed_request_deadline
+                                        )
+                                        try:
+                                            remaining = (
+                                                _managed_agent_remaining_timeout(
+                                                    managed_request_deadline
+                                                )
+                                            )
+                                            if remaining <= 0:
+                                                return (
+                                                    "I couldn't finish before the "
+                                                    "managed-agent request "
+                                                    "deadline."
+                                                )
+                                            accepts_timeout = (
+                                                _managed_agent_accepts_timeout(
+                                                    agent_inst.run,
+                                                    "timeout",
+                                                )
+                                            )
+                                            remaining = (
+                                                _managed_agent_remaining_timeout(
+                                                    managed_request_deadline
+                                                )
+                                            )
+                                            if remaining <= 0:
+                                                return (
+                                                    "I couldn't finish before the "
+                                                    "managed-agent request "
+                                                    "deadline."
+                                                )
+                                            if accepts_timeout:
+                                                result = agent_inst.run(
+                                                    text,
+                                                    timeout=remaining,
+                                                )
+                                            else:
+                                                result = agent_inst.run(text)
+                                        finally:
+                                            reset_execution_deadline(deadline_token)
                                     return result.content or "No results."
 
                                 # Spawn a real subprocess.  Its own PID is
@@ -2518,6 +3286,10 @@ def create_agent_manager_router(
             ).strip()
             or uuid.uuid4().hex
         )
+        managed_agent_timeout = _managed_agent_timeout_for_agent(agent_record)
+        managed_request_deadline = _managed_agent_absolute_deadline(
+            managed_agent_timeout
+        )
 
         # Auto-recover error-state agents on immediate messages
         if req.mode == "immediate" and agent_record["status"] in (
@@ -2579,67 +3351,133 @@ def create_agent_manager_router(
             _srv_bus = _get_runtime_event_bus(_app_state)
 
             def _immediate_tick():
-                _start = _time.time()
-                logger.info(
-                    "Immediate tick starting for agent %s (model=%s)",
-                    agent_id,
-                    _srv_model,
-                )
-                try:
-                    _ts2 = getattr(_app_state, "trace_store", None)
-                    executor = AgentExecutor(
-                        manager=manager,
-                        event_bus=_srv_bus,
-                        trace_store=_ts2,
-                    )
-                    system = _make_lightweight_system(
-                        _srv_engine,
+                from openjarvis.tools.request_context import request_context
+
+                with request_context(
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=_managed_agent_owner(agent_record),
+                    lane="interactive",
+                ):
+                    if _managed_agent_remaining_timeout(managed_request_deadline) <= 0:
+                        try:
+                            manager.end_tick(agent_id)
+                        except Exception:
+                            pass
+                        return
+                    _start = _time.time()
+                    logger.info(
+                        "Immediate tick starting for agent %s (model=%s)",
+                        agent_id,
                         _srv_model,
-                        _srv_config,
-                        _app_state,
-                    )
-                    executor.set_system(system)
-                    logger.info(
-                        "Immediate tick: system ready in %.1fs, "
-                        "executing tick for agent %s",
-                        _time.time() - _start,
-                        agent_id,
-                    )
-                    executor.execute_tick(
-                        agent_id,
-                        requester_id=requester_id,
-                        chat_id=chat_id,
-                        correlation_id=correlation_id,
-                        owner_id=_managed_agent_owner(agent_record),
-                    )
-                    logger.info(
-                        "Immediate tick completed for agent %s in %.1fs",
-                        agent_id,
-                        _time.time() - _start,
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "Immediate tick failed for agent %s: %s",
-                        agent_id,
-                        exc,
-                        exc_info=True,
                     )
                     try:
-                        manager.end_tick(agent_id)
-                    except Exception:
-                        pass
-                    manager.update_agent(agent_id, status="error")
-                    manager.update_summary_memory(
-                        agent_id,
-                        f"ERROR: {exc}",
-                    )
+                        _ts2 = getattr(_app_state, "trace_store", None)
+                        executor = AgentExecutor(
+                            manager=manager,
+                            event_bus=_srv_bus,
+                            trace_store=_ts2,
+                        )
+                        system = _make_lightweight_system(
+                            _srv_engine,
+                            _srv_model,
+                            _srv_config,
+                            _app_state,
+                        )
+                        if (
+                            _managed_agent_remaining_timeout(managed_request_deadline)
+                            <= 0
+                        ):
+                            try:
+                                manager.end_tick(agent_id)
+                            except Exception:
+                                pass
+                            return
+                        executor.set_system(system)
+                        logger.info(
+                            "Immediate tick: system ready in %.1fs, "
+                            "executing tick for agent %s",
+                            _time.time() - _start,
+                            agent_id,
+                        )
+                        remaining = _managed_agent_remaining_timeout(
+                            managed_request_deadline
+                        )
+                        if remaining <= 0:
+                            try:
+                                manager.end_tick(agent_id)
+                            except Exception:
+                                pass
+                            return
+                        execute_kwargs: Dict[str, Any] = {}
+                        if _managed_agent_accepts_timeout(
+                            executor.execute_tick,
+                            "timeout",
+                        ):
+                            remaining = _managed_agent_remaining_timeout(
+                                managed_request_deadline
+                            )
+                            if remaining <= 0:
+                                try:
+                                    manager.end_tick(agent_id)
+                                except Exception:
+                                    pass
+                                return
+                            execute_kwargs["timeout"] = remaining
+                        executor.execute_tick(
+                            agent_id,
+                            requester_id=requester_id,
+                            chat_id=chat_id,
+                            correlation_id=correlation_id,
+                            owner_id=_managed_agent_owner(agent_record),
+                            **execute_kwargs,
+                        )
+                        logger.info(
+                            "Immediate tick completed for agent %s in %.1fs",
+                            agent_id,
+                            _time.time() - _start,
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "Immediate tick failed for agent %s: %s",
+                            agent_id,
+                            exc,
+                            exc_info=True,
+                        )
+                        try:
+                            manager.end_tick(agent_id)
+                        except Exception:
+                            pass
+                        manager.update_agent(agent_id, status="error")
+                        manager.update_summary_memory(
+                            agent_id,
+                            f"ERROR: {exc}",
+                        )
 
             try:
-                _start_managed_worker(
-                    _app_state,
-                    _immediate_tick,
-                    name=f"managed-agent-immediate-{agent_id}",
+                from openjarvis.tools.request_context import (
+                    request_context,
+                    reset_execution_deadline,
+                    set_execution_deadline,
                 )
+
+                with request_context(
+                    requester_id=requester_id,
+                    chat_id=chat_id,
+                    correlation_id=correlation_id,
+                    owner_id=_managed_agent_owner(agent_record),
+                    lane="interactive",
+                ):
+                    deadline_token = set_execution_deadline(managed_request_deadline)
+                    try:
+                        _start_managed_worker(
+                            _app_state,
+                            _immediate_tick,
+                            name=f"managed-agent-immediate-{agent_id}",
+                        )
+                    finally:
+                        reset_execution_deadline(deadline_token)
             except RuntimeError as exc:
                 raise HTTPException(status_code=503, detail=str(exc))
             return msg
@@ -2679,20 +3517,38 @@ def create_agent_manager_router(
                 ).strip()
                 or uuid.uuid4().hex
             )
-            return await _stream_managed_agent(
-                manager=manager,
-                agent_record=agent_record,
-                user_content=req.content,
-                message_id=msg["id"],
-                engine=engine,
-                bus=bus,
-                app_state=request.app.state,
-                on_complete=lambda: manager.end_tick(agent_id),
+            from openjarvis.tools.request_context import (
+                request_context,
+                reset_execution_deadline,
+                set_execution_deadline,
+            )
+
+            with request_context(
                 requester_id=requester_id,
-                owner_id=_managed_agent_owner(agent_record),
                 chat_id=chat_id,
                 correlation_id=correlation_id,
-            )
+                owner_id=_managed_agent_owner(agent_record),
+                lane="interactive",
+            ):
+                deadline_token = set_execution_deadline(managed_request_deadline)
+                try:
+                    return await _stream_managed_agent(
+                        manager=manager,
+                        agent_record=agent_record,
+                        user_content=req.content,
+                        message_id=msg["id"],
+                        engine=engine,
+                        bus=bus,
+                        app_state=request.app.state,
+                        on_complete=lambda: manager.end_tick(agent_id),
+                        requester_id=requester_id,
+                        owner_id=_managed_agent_owner(agent_record),
+                        chat_id=chat_id,
+                        correlation_id=correlation_id,
+                        request_deadline=managed_request_deadline,
+                    )
+                finally:
+                    reset_execution_deadline(deadline_token)
         except Exception:
             if stream_tick_acquired:
                 manager.end_tick(agent_id)

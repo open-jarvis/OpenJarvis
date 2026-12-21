@@ -332,6 +332,7 @@ def chat(
                         agent_template=config.agent.default_system_prompt or "",
                         memory_files_config=effective_mf,
                         system_prompt_config=config.system_prompt,
+                        include_private_persona=True,
                     )
 
                 agent = agent_cls(engine, model, **kwargs)
@@ -426,6 +427,7 @@ def chat(
             agent_template=config.agent.default_system_prompt or "",
             memory_files_config=effective_mf,
             system_prompt_config=config.system_prompt,
+            include_private_persona=True,
         )
         system_prompt = builder.build()
 

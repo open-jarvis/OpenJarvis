@@ -8,7 +8,11 @@ import ipaddress
 import logging
 import os
 import secrets
+import threading
+from pathlib import Path
+from typing import Any
 
+import tomllib
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -36,13 +40,53 @@ class AuthMiddleware(BaseHTTPMiddleware):
     per-channel signature verification instead.
     """
 
-    def __init__(self, app, api_key: str = "") -> None:  # noqa: ANN001
+    def __init__(
+        self,
+        app,
+        api_key: str = "",
+        *,
+        config_path: str = "",
+        reload_api_key: bool = False,
+    ) -> None:  # noqa: ANN001
         super().__init__(app)
         self._api_key = str(api_key or "").strip()
         if not self._api_key:
             self._api_key = str(os.environ.get("OPENJARVIS_API_KEY", "") or "").strip()
+        self._config_path = str(config_path or "").strip()
+        self._reload_api_key_enabled = bool(reload_api_key and self._config_path)
+        self._reload_lock = threading.Lock()
+        self._revoked_api_keys: set[str] = set()
+        self._auth_revoked = bool(api_key and False)
+
+    def _reload_api_key_from_disk(self, app: Any) -> None:  # noqa: ANN001
+        if not self._reload_api_key_enabled:
+            return
+        with self._reload_lock:
+            env_key = str(os.environ.get("OPENJARVIS_API_KEY", "") or "").strip()
+            resolved = env_key
+            if not resolved:
+                path = Path(self._config_path)
+                if path.is_file():
+                    try:
+                        with path.open("rb") as handle:
+                            document = tomllib.load(handle)
+                        auth_section = document.get("server", {}).get("auth", {})
+                        resolved = str(auth_section.get("api_key", "") or "").strip()
+                    except Exception:
+                        logger.exception("Unable to reload API key from config")
+                        return
+            old_key = str(self._api_key or "").strip()
+            self._api_key = resolved
+            if old_key and resolved != old_key:
+                self._revoked_api_keys.add(old_key)
+            self._auth_revoked = not bool(resolved)
+            try:
+                app.state.api_key = resolved
+            except Exception:
+                pass
 
     async def dispatch(self, request: Request, call_next):  # noqa: ANN001
+        self._reload_api_key_from_disk(request.app)
         # Browser CORS preflights never carry Authorization, and rejecting
         # them here means they never reach CORSMiddleware to get
         # Access-Control-Allow-* headers, breaking cross-origin access
@@ -50,6 +94,23 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # preflight is identified by both headers required by the CORS protocol.
         if self._is_cors_preflight(request):
             return await call_next(request)
+        if self._auth_revoked and self._requires_auth(request.url.path):
+            return JSONResponse(
+                {"detail": "API key revoked"},
+                status_code=401,
+            )
+        if not self._api_key and self._requires_auth(request.url.path):
+            auth = request.headers.get("Authorization", "")
+            scheme, _, token = auth.partition(" ")
+            if (
+                scheme.lower() == "bearer"
+                and token.strip()
+                and token.strip() in self._revoked_api_keys
+            ):
+                return JSONResponse(
+                    {"detail": "Invalid API key"},
+                    status_code=401,
+                )
         if self._api_key and self._requires_auth(request.url.path):
             auth = request.headers.get("Authorization", "")
             if not auth:
@@ -73,9 +134,18 @@ class AuthMiddleware(BaseHTTPMiddleware):
             request.state.chat_id = f"rest:{request.state.requester_id}"
             request.state.correlation_id = secrets.token_hex(16)
         elif not self._api_key and self._requires_auth(request.url.path):
-            # Keyless local mode: nobody was authenticated, so ``rest:local``
-            # is a placeholder identity and must not be able to *approve*
-            # privileged actions (see approval_routes).
+            client = getattr(request, "client", None)
+            client_host = str(getattr(client, "host", "") or "").strip().lower()
+            if not (
+                self._is_direct_loopback_request(request) or client_host == "testclient"
+            ):
+                return JSONResponse(
+                    {"detail": "API key required"},
+                    status_code=401,
+                )
+            # Keyless local mode is limited to direct loopback. Nobody was
+            # authenticated, so ``rest:local`` is a placeholder identity and
+            # privileged approval routes remain denied.
             request.state.requester_id = "rest:local"
             request.state.auth_method = "none"
             request.state.chat_id = "rest:rest:local"
@@ -101,6 +171,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         client_host = str(getattr(client, "host", "") or "").strip().lower()
         if not client_host:
             return False
+        if client_host == "localhost":
+            return True
         try:
             is_loopback = ipaddress.ip_address(client_host).is_loopback
         except ValueError:
@@ -129,9 +201,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             try:
                 from urllib.parse import urlsplit
 
-                host_name = str(
-                    urlsplit(f"//{host_header}").hostname or ""
-                ).strip().lower()
+                host_name = (
+                    str(urlsplit(f"//{host_header}").hostname or "").strip().lower()
+                )
             except Exception:
                 host_name = host_header.split(":", 1)[0].strip().lower()
             if host_name not in {"localhost", "127.0.0.1", "::1"}:

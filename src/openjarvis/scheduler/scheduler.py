@@ -624,6 +624,7 @@ class TaskScheduler:
                     chat_id=chat_id or f"rest:{requester_id}",
                     correlation_id=correlation_id,
                     owner_id=owner_id,
+                    lane="scheduled",
                 ):
                     result_text = self._system.ask(
                         task.prompt,

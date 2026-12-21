@@ -48,6 +48,59 @@ def _knowledge_owner() -> str:
     return get_owner_id() or get_requester_id() or "rest:local"
 
 
+def _explicit_memory_write_blocked(
+    tool_name: str,
+    candidate: str = "",
+) -> ToolResult | None:
+    """Require a server-verified explicit-memory command for graph writes."""
+    try:
+        from openjarvis.tools.request_context import (
+            get_explicit_memory_action,
+            get_explicit_memory_fact,
+            is_explicit_memory_write,
+            is_scheduled_lane,
+        )
+
+        if is_scheduled_lane():
+            return ToolResult(
+                tool_name=tool_name,
+                content="Scheduled tasks cannot mutate persistent knowledge.",
+                success=False,
+            )
+        if not is_explicit_memory_write() or get_explicit_memory_action() not in {
+            "store",
+            "correct",
+        }:
+            return ToolResult(
+                tool_name=tool_name,
+                content=(
+                    "Persistent knowledge writes require a server-verified "
+                    "explicit memory command."
+                ),
+                success=False,
+            )
+    except Exception:
+        return ToolResult(
+            tool_name=tool_name,
+            content="Could not verify explicit-memory authorization; write denied.",
+            success=False,
+        )
+    fact = get_explicit_memory_fact()
+    if fact:
+        normalized_fact = " ".join(fact.lower().split())
+        normalized_candidate = " ".join(str(candidate or "").lower().split())
+        if normalized_candidate != normalized_fact:
+            return ToolResult(
+                tool_name=tool_name,
+                content=(
+                    "Knowledge write does not match the exact "
+                    "server-verified explicit-memory fact."
+                ),
+                success=False,
+            )
+    return None
+
+
 @ToolRegistry.register("kg_add_entity")
 class KGAddEntityTool(BaseTool):
     """Add an entity to the knowledge graph."""
@@ -91,6 +144,12 @@ class KGAddEntityTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        explicit_error = _explicit_memory_write_blocked(
+            "kg_add_entity",
+            params.get("name", ""),
+        )
+        if explicit_error is not None:
+            return explicit_error
         if not self._backend or not hasattr(
             self._backend,
             "add_entity",
@@ -169,6 +228,15 @@ class KGAddRelationTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
+        explicit_error = _explicit_memory_write_blocked(
+            "kg_add_relation",
+            " ".join(
+                str(params.get(key, "") or "")
+                for key in ("source_id", "relation_type", "target_id")
+            ),
+        )
+        if explicit_error is not None:
+            return explicit_error
         if not self._backend or not hasattr(
             self._backend,
             "add_relation",

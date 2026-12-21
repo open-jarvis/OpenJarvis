@@ -246,7 +246,8 @@ class TestMemoryHandle:
         handle.close()
         handle.close()  # should not raise
 
-    def test_index_file(self, tmp_path):
+    def test_index_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENJARVIS_WORKSPACE", str(tmp_path))
         # Create a test file with enough content to produce chunks
         test_file = tmp_path / "test.txt"
         words = " ".join(f"word{i}" for i in range(100))
@@ -264,6 +265,16 @@ class TestMemoryHandle:
         assert result["chunks"] > 0
         assert "doc_ids" in result
         handle.close()
+
+    def test_index_refuses_sensitive_file(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OPENJARVIS_WORKSPACE", str(tmp_path))
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("API_KEY=secret")
+        handle = MemoryHandle(JarvisConfig())
+        handle._backend = MagicMock()
+
+        with pytest.raises(PermissionError, match="sensitive"):
+            handle.index(str(sensitive))
 
     def test_search_returns_results(self):
         mock_backend = MagicMock()

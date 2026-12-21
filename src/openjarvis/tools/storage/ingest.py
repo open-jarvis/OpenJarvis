@@ -6,7 +6,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 from xml.etree import ElementTree
 
 from openjarvis.tools.storage.chunking import Chunk, ChunkConfig, chunk_text
@@ -228,6 +228,7 @@ def ingest_path(
     path: Path,
     *,
     config: Optional[ChunkConfig] = None,
+    workspace_roots: Iterable[Path] | None = None,
 ) -> List[Chunk]:
     """Ingest a file or directory into chunks.
 
@@ -235,22 +236,38 @@ def ingest_path(
     If *path* is a directory, recursively walks it (skipping hidden and
     common non-content directories) and chunks each file.
     """
-    if not path.exists():
-        raise FileNotFoundError(f"Path not found: {path}")
+    from openjarvis.security.file_policy import (
+        is_path_within_workspace,
+        is_sensitive_file,
+    )
 
-    if path.is_file():
-        text, _meta = read_document(path)
-        return chunk_text(text, source=str(path), config=config)
+    roots = tuple(workspace_roots) if workspace_roots is not None else None
+    original = path.expanduser()
+    target = original.resolve(strict=False)
+    if not target.exists():
+        raise FileNotFoundError(f"Path not found: {path}")
+    if is_sensitive_file(original) or is_sensitive_file(target):
+        raise PermissionError("Refusing to index a sensitive file or directory.")
+    if roots is not None and not is_path_within_workspace(target, roots):
+        raise PermissionError("Path is outside the allowed workspace directories.")
+
+    if target.is_file():
+        if is_sensitive_file(target):
+            raise PermissionError("Refusing to index a sensitive file.")
+        text, _meta = read_document(target)
+        return chunk_text(text, source=str(target), config=config)
 
     # Directory: recursive walk
     all_chunks: List[Chunk] = []
-    for child in sorted(path.rglob("*")):
+    for child in sorted(target.rglob("*")):
         # Skip directories themselves — rglob yields files too
         if child.is_dir():
             continue
+        if roots is not None and not is_path_within_workspace(child, roots):
+            continue
 
         # Check if any parent directory should be skipped
-        rel = child.relative_to(path)
+        rel = child.relative_to(target)
         skip = False
         for part in rel.parts[:-1]:
             if _should_skip_dir(part):

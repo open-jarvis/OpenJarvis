@@ -15,6 +15,26 @@ from openjarvis.core.types import Role  # noqa: E402
 from openjarvis.server.app import create_app  # noqa: E402
 
 
+def test_direct_engine_receive_300_second_timeout():
+    from openjarvis.server.models import ChatCompletionRequest, ChatMessage
+    from openjarvis.server.routes import _handle_direct
+
+    engine = MagicMock()
+    engine.generate.return_value = {
+        "content": "ok",
+        "usage": {},
+        "finish_reason": "stop",
+    }
+    req = ChatCompletionRequest(
+        model="test-model",
+        messages=[ChatMessage(role="user", content="hello")],
+    )
+
+    _handle_direct(engine, "test-model", req)
+
+    assert engine.generate.call_args.kwargs["timeout"] == 300.0
+
+
 def test_bypass_keeps_live_home_assistant_reads_on_agent():
     from openjarvis.server.models import ComplexityInfo
     from openjarvis.server.routes import _should_bypass_server_agent
@@ -31,14 +51,18 @@ def test_bypass_keeps_live_home_assistant_reads_on_agent():
     ):
         assert _should_bypass_server_agent(query, complexity) is False
     assert _should_bypass_server_agent("good morning", complexity) is True
-    assert _should_bypass_server_agent(
-        "ומה בסלון?",
-        complexity,
-        prior_messages=[
-            {"role": "user", "content": "מה מצב המזגן?"},
-            {"role": "assistant", "content": "המזגן בסלון פועל."},
-        ],
-    ) is False
+    assert (
+        _should_bypass_server_agent(
+            "ומה בסלון?",
+            complexity,
+            prior_messages=[
+                {"role": "user", "content": "מה מצב המזגן?"},
+                {"role": "assistant", "content": "המזגן בסלון פועל."},
+            ],
+        )
+        is False
+    )
+
 
 # ---------------------------------------------------------------------------
 # Helpers

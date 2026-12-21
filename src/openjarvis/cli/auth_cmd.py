@@ -116,15 +116,12 @@ def revoke_key() -> None:
     load_config.cache_clear()
     env_key = str(os.environ.get("OPENJARVIS_API_KEY", "") or "").strip()
     click.echo(
-        "Configured API key revoked. A running server does not reload config "
-        "automatically."
+        "Configured API key revoked. Active HTTP/WebSocket authentication "
+        "reloads the config key on the next request."
     )
     if env_key:
         click.echo(
             "WARNING: OPENJARVIS_API_KEY is still set and overrides config. "
-            "The active server will keep accepting that environment key "
-            "until it is cleared and the server is restarted."
+            "The active server will keep accepting that environment key until "
+            "the environment is cleared and the process is restarted."
         )
-    click.echo(
-        "Restart or reload Jarvis for revoke/rotation to apply to the active process."
-    )

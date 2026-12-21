@@ -29,6 +29,7 @@ def test_build_frozen_prefix(memory_dir: Path):
             user_path=str(memory_dir / "USER.md"),
         ),
         system_prompt_config=SystemPromptConfig(),
+        include_private_persona=True,
     )
     prompt = builder.build()
     assert "Jarvis" in prompt
@@ -169,6 +170,7 @@ def test_sections_expose_prompt_metadata(memory_dir: Path):
         system_prompt_config=SystemPromptConfig(),
         session_context="Platform: CLI | Session: abc123",
         previous_state="Last task: summarize telemetry.",
+        include_private_persona=True,
     )
 
     sections = builder.sections()

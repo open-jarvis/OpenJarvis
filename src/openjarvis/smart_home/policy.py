@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import concurrent.futures
+import contextvars
 import hashlib
 import json
 import re
@@ -11,6 +13,7 @@ import time
 from typing import Any, Iterable, Optional, Tuple
 
 from openjarvis.core.types import ToolResult
+from openjarvis.tools._stubs import _BoundedToolRunner
 from openjarvis.tools.approval_store import (
     EXECUTION_LEASE_SECONDS,
     TIER_HIGH,
@@ -24,6 +27,19 @@ _HA_SERVER_NAMES = frozenset(
     {"homeassistant", "home_assistant", "home-assistant", "ha", "ha-mcp", "hass"}
 )
 
+# Process-wide HA calls use a bounded daemon pool so repeated timed-out external
+# operations cannot create a fresh, unbounded thread set.  This is separate
+# from the general ToolExecutor pool so a stuck HA call cannot starve ordinary
+# tools or vice versa.
+_MAX_HA_TOOL_WORKERS = 4
+_MAX_PENDING_HA_TOOL_CALLS = 8
+_HA_TOOL_RUNNER = _BoundedToolRunner(
+    max_workers=_MAX_HA_TOOL_WORKERS,
+    max_pending=_MAX_PENDING_HA_TOOL_CALLS,
+    thread_name_prefix="openjarvis-ha-tool",
+)
+atexit.register(_HA_TOOL_RUNNER.shutdown)
+
 
 def _looks_like_homeassistant_tool(tool: Any) -> bool:
     name = str(getattr(getattr(tool, "spec", None), "name", "")).lower()
@@ -33,6 +49,9 @@ def _looks_like_homeassistant_tool(tool: Any) -> bool:
 def mark_homeassistant_tools(
     tools: Iterable[Any],
     server_name: str,
+    server_url: str = "",
+    server_type: str = "",
+    server_config: Any = None,
 ) -> list[Any]:
     """Mark Home Assistant MCP tools so every executor applies the HA policy.
 
@@ -41,7 +60,21 @@ def mark_homeassistant_tools(
     leave HA writes unguarded. This function never raises.
     """
     marked = list(tools)
-    server_is_ha = str(server_name).strip().lower() in _HA_SERVER_NAMES
+    config = server_config if isinstance(server_config, dict) else {}
+    server_name_normalized = str(server_name).strip().lower()
+    server_type_normalized = (
+        str(server_type or config.get("type") or config.get("server_type") or "")
+        .strip()
+        .lower()
+    )
+    server_url_normalized = str(server_url or config.get("url") or "").strip().lower()
+    server_is_ha = (
+        server_name_normalized in _HA_SERVER_NAMES
+        or server_type_normalized in _HA_SERVER_NAMES
+        or bool(config.get("homeassistant"))
+        or bool(config.get("ha"))
+        or "/api/mcp" in server_url_normalized
+    )
     for tool in marked:
         try:
             if not (server_is_ha or _looks_like_homeassistant_tool(tool)):
@@ -242,7 +275,10 @@ def looks_like_homeassistant_follow_up(
     follow_up = re.search(
         r"^(?:ומה\b|מה\s+לגבי\b|ואיך\b|איך\s+ב|"
         r"what\s+about\b|how\s+about\b|and\s+what\s+about\b|"
-        r"and\s+in\b|what\s+is\s+happening\s+with\b)",
+        r"and\s+in\b|what\s+is\s+happening\s+with\b|"
+        r"what\s+is\s+it\b|is\s+it\b|are\s+they\b|what\s+about\s+it\b|"
+        r"this\b|that\b|the\s+previous\b|previous\b|"
+        r"זה\b|זאת\b|הקודם\b|הקודמת\b|אותו\b|אותה\b)",
         text,
     )
     if follow_up is None:
@@ -324,10 +360,19 @@ def looks_like_homeassistant_follow_up(
         "שם",
         "אותו",
         "אותה",
+        "אותם",
+        "אותן",
         "זה",
         "זאת",
+        "הוא",
+        "היא",
+        "הם",
+        "הן",
+        "שניהם",
         "it",
         "that",
+        "this",
+        "they",
         "there",
     )
     if not any(marker in text for marker in deictic_markers):
@@ -335,23 +380,105 @@ def looks_like_homeassistant_follow_up(
 
     subject_count = sum(
         1
-        for marker in (
-            "מזגן",
-            "air conditioner",
-            "climate",
-            "אור",
-            "light",
-            "תאורה",
-            "מכשיר",
-            "device",
-            "חיישן",
-            "sensor",
-            "טלוויזיה",
-            "tv",
+        for markers in (
+            ("מזגן", "air conditioner", "climate", "thermostat"),
+            ("אור", "light", "תאורה"),
+            ("מכשיר", "device"),
+            ("חיישן", "sensor"),
+            ("טלוויזיה", "tv"),
         )
-        if marker in prior_text
+        if any(marker in prior_text for marker in markers)
     )
-    return subject_count == 1
+    if subject_count == 1:
+        return True
+    if subject_count > 1 and any(marker in text for marker in deictic_markers):
+        return True
+    return False
+
+
+def resolve_homeassistant_follow_up_context(
+    query: str,
+    prior_messages: Any,
+) -> dict[str, Any]:
+    """Resolve a short HA follow-up against the latest HA conversation context.
+
+    Returns only unambiguous server-derived context. If two or more entity IDs
+    appear in prior context, the resolver leaves entity resolution empty instead
+    of guessing.
+    """
+    text = str(query or "").strip()
+    prior_content: list[str] = []
+    if isinstance(prior_messages, (list, tuple)):
+        for message in prior_messages[-6:]:
+            if isinstance(message, dict):
+                prior_content.append(str(message.get("content", "") or "").lower())
+            else:
+                prior_content.append(
+                    str(
+                        getattr(message, "content", "")
+                        or getattr(message, "text", "")
+                        or ""
+                    ).lower()
+                )
+    prior_text = " ".join(prior_content)
+
+    entity_ids: list[str] = []
+    if prior_text:
+        entity_pattern = re.compile(
+            r"\b(?:light|switch|climate|sensor|binary_sensor|automation|"
+            r"cover|fan|media_player|alarm_control_panel|lock)\."
+            r"[a-zA-Z0-9_-]+\b"
+        )
+        seen: set[str] = set()
+        for match in entity_pattern.finditer(prior_text):
+            entity_id = match.group(0).strip()
+            if entity_id and entity_id not in seen:
+                seen.add(entity_id)
+                entity_ids.append(entity_id)
+
+    room = infer_homeassistant_room(prior_text) if prior_text else ""
+    domains = infer_homeassistant_read_domains(prior_text) if prior_text else tuple()
+
+    prior_room = room
+    current_room = infer_homeassistant_room(text)
+    if current_room:
+        room = current_room
+        if prior_room and current_room != prior_room:
+            entity_ids = []
+
+    explicit_domains: set[str] = set()
+    lowered = text.lower()
+    if any(marker in lowered for marker in ("climate", "מזגן", "thermostat")):
+        explicit_domains.add("climate")
+    if any(marker in lowered for marker in ("light", "אור", "תאורה", "נורה")):
+        explicit_domains.add("light")
+    if any(marker in lowered for marker in ("switch", "מפסק")):
+        explicit_domains.add("switch")
+    if any(marker in lowered for marker in ("sensor", "חיישן")):
+        explicit_domains.add("sensor")
+    if any(marker in lowered for marker in ("tv", "טלוויזיה", "media player")):
+        explicit_domains.add("media_player")
+    if explicit_domains and domains:
+        if explicit_domains.isdisjoint(set(domains)):
+            entity_ids = []
+
+    return {
+        "entity_ids": entity_ids,
+        "unique_entity_id": entity_ids[0] if len(entity_ids) == 1 else "",
+        "room": room,
+        "domains": domains,
+        "ambiguous": len(entity_ids) > 1,
+        "pronoun": bool(
+            re.search(
+                r"(?i)\b(?:it|that|this|the previous(?: one)?|previous)\b",
+                text,
+            )
+            or re.search(
+                r"(?:\bזה\b|\bזאת\b|\bאותו\b|\bאותה\b|\bהקודם\b|\bהקודמת\b)",
+                text,
+            )
+        ),
+    }
 
 
 def is_temperature_query(query: str) -> bool:
@@ -374,7 +501,10 @@ def infer_homeassistant_room(query: str) -> str:
     """Infer a single explicit room name from a natural-language follow-up."""
     text = str(query or "").strip().lower()
     room_markers = (
-        ("סלון", ("סלון", "living room")),
+        (
+            "סלון",
+            ("סלון", "living room", "living-room", "livingroom", "living_room"),
+        ),
         ("ממד", ("ממד",)),
         ("מטבח", ("מטבח", "kitchen")),
         ("חדר שינה", ("חדר שינה", "bedroom")),
@@ -655,12 +785,33 @@ _TRANSITIONAL_HA_STATES = frozenset(
 def classify_homeassistant_tool(tool_name: str) -> str:
     """Classify an HA tool as read-only, normal mutating, or sensitive."""
     compact = re.sub(r"[^a-z0-9]", "", str(tool_name).lower())
-    if any(pattern in compact for pattern in _READ_PATTERNS):
+
+    # Exact proxy names remain stable even if future read/write names share
+    # a common prefix. Unknown names fail closed rather than becoming reads.
+    if compact in {
+        "hacallreadtool",
+        "hagetstate",
+        "hassgetstate",
+        "hasearch",
+        "hagetoverview",
+        "hassgetoverview",
+        "hasssearch",
+        "homeassistantgetlivecontext",
+        "hassgetlivecontext",
+        "getlivecontext",
+    }:
         return "read"
+    if compact == "hacallwritetool":
+        return "normal"
+    if compact == "hacalldeletetool":
+        return "sensitive"
+
     if any(pattern in compact for pattern in _SENSITIVE_PATTERNS):
         return "sensitive"
     if any(pattern in compact for pattern in _NORMAL_MUTATING_PATTERNS):
         return "normal"
+    if any(pattern in compact for pattern in _READ_PATTERNS):
+        return "read"
     return "sensitive"
 
 
@@ -737,23 +888,27 @@ def _unwrap_nested_arguments(arguments: dict[str, Any]) -> tuple[str, dict[str, 
     inner_args = arguments
     if not isinstance(arguments, dict):
         return inner_name, {}
-    nested = arguments.get("arguments")
-    if nested is None:
-        nested = arguments.get("tool_arguments")
-    if isinstance(nested, str):
-        stripped = nested.strip()
-        if stripped.startswith("{") or stripped.startswith("["):
-            try:
-                parsed = json.loads(stripped)
-            except Exception:
-                parsed = None
-            if isinstance(parsed, dict):
-                nested = parsed
-    if isinstance(nested, dict):
+    current = arguments
+    for _ in range(4):
+        nested = current.get("arguments")
+        if nested is None:
+            nested = current.get("tool_arguments")
+        if isinstance(nested, str):
+            stripped = nested.strip()
+            if stripped.startswith("{") or stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                except Exception:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    nested = parsed
+        if not isinstance(nested, dict):
+            break
+        name = str(current.get("name") or current.get("tool_name") or "").strip()
+        if name:
+            inner_name = name
         inner_args = nested
-        inner_name = str(
-            arguments.get("name") or arguments.get("tool_name") or ""
-        ).strip()
+        current = nested
     return inner_name, inner_args
 
 
@@ -873,8 +1028,7 @@ def _validate_climate_arguments(service: str, inner_args: dict[str, Any]) -> str
             return f"{key} is not a number"
         if not AC_MIN_TEMP_C <= number <= AC_MAX_TEMP_C:
             return (
-                f"טמפרטורה מחוץ לטווח המותר "
-                f"({AC_MIN_TEMP_C:.0f}–{AC_MAX_TEMP_C:.0f}°C)"
+                f"טמפרטורה מחוץ לטווח המותר ({AC_MIN_TEMP_C:.0f}–{AC_MAX_TEMP_C:.0f}°C)"
             )
     low = data.get("target_temp_low")
     high = data.get("target_temp_high")
@@ -1032,6 +1186,55 @@ def _validate_ha_read_arguments(
 ) -> str:
     """Reads are allowed for any entity; only reject inconsistent arguments."""
     inner_name, inner_args = _unwrap_nested_arguments(arguments)
+    candidate_name = inner_name or tool_name
+    if classify_homeassistant_tool(candidate_name) != "read":
+        return "read tool wraps a mutating or sensitive action"
+
+    action_keys = {"action", "operation", "method", "service"}
+
+    def _inspect_nested(value: Any, depth: int = 0) -> str:
+        if depth > 6:
+            return "read payload nesting exceeds validation depth"
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("{") or stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                except (json.JSONDecodeError, TypeError):
+                    parsed = None
+                if parsed is not None:
+                    return _inspect_nested(parsed, depth + 1)
+            return ""
+        if isinstance(value, list):
+            for item in value:
+                error = _inspect_nested(item, depth + 1)
+                if error:
+                    return error
+            return ""
+        if not isinstance(value, dict):
+            return ""
+        for key, item in value.items():
+            key_text = str(key or "").strip().lower()
+            if key_text in action_keys:
+                action_text = str(item or "").strip()
+                if action_text and classify_homeassistant_tool(action_text) != "read":
+                    return f"read payload contains mutating or sensitive {key_text}"
+            if key_text in {"name", "tool_name"}:
+                tool_text = str(item or "").strip()
+                if tool_text and classify_homeassistant_tool(tool_text) != "read":
+                    return "read payload wraps a mutating or sensitive tool"
+            error = _inspect_nested(item, depth + 1)
+            if error:
+                return error
+        return ""
+
+    nested_error = _inspect_nested(arguments)
+    if nested_error:
+        return nested_error
+    for key in ("action", "operation", "method", "service"):
+        value = str(arguments.get(key) or inner_args.get(key) or "").strip()
+        if value and classify_homeassistant_tool(value) != "read":
+            return f"read tool contains mutating or sensitive {key}"
     for key in ("entity_id", "state", "domain", "service"):
         top = str(arguments.get(key, "") or "").strip().lower()
         nested = str(inner_args.get(key, "") or "").strip().lower()
@@ -1055,9 +1258,8 @@ def classify_ha_write_tier(
     service = str(service or "").strip().lower()
     if domain in _T3_DOMAINS or any(m in service for m in _T3_SERVICE_MARKERS):
         return HA_TIER_T3
-    if (
-        entity_id in allowed_entity_ids
-        and service in _T1_SERVICES.get(domain, frozenset())
+    if entity_id in allowed_entity_ids and service in _T1_SERVICES.get(
+        domain, frozenset()
     ):
         return HA_TIER_T1
     return HA_TIER_T2
@@ -1251,11 +1453,33 @@ class SmartHomeToolPolicy:
             or ""
         ).strip()
         try:
-            from openjarvis.tools.request_context import get_requester_id
+            from openjarvis.tools.request_context import (
+                get_requester_id,
+                is_request_context_active,
+            )
 
             context_requester = get_requester_id()
+            live_context_active = is_request_context_active()
         except Exception:
             context_requester = ""
+            live_context_active = False
+        if live_context_active and not context_requester:
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                content="Missing live requester identity.",
+            )
+        if (
+            live_context_active
+            and explicit_requester
+            and context_requester
+            and explicit_requester != context_requester
+        ):
+            return ToolResult(
+                tool_name=tool_name,
+                success=False,
+                content="Requester identity conflicts with the live request context.",
+            )
         return self.evaluate(
             tool_name,
             arguments,
@@ -1270,6 +1494,7 @@ class SmartHomeToolPolicy:
     ) -> bool | ToolResult:
         """Decide one call: ``True`` to run, or a denial/pending ``ToolResult``."""
         from openjarvis.tools.request_context import (
+            get_chat_id,
             is_shared_personal_principal,
             is_synthetic_principal,
         )
@@ -1342,6 +1567,30 @@ class SmartHomeToolPolicy:
 
         fingerprint = _action_fingerprint(tool_name, arguments)
         permission_key = f"homeassistant:{fingerprint}"
+        if tier != HA_TIER_T3:
+            try:
+                from openjarvis.tools.approval_store import (
+                    DECISION_ALWAYS_APPROVE,
+                    DECISION_ALWAYS_DENY,
+                )
+
+                remembered = self.store.get_permission(
+                    permission_key,
+                    requester_id=requester_id,
+                )
+                if remembered is not None:
+                    if remembered.decision == DECISION_ALWAYS_APPROVE:
+                        return True
+                    if remembered.decision == DECISION_ALWAYS_DENY:
+                        return ToolResult(
+                            tool_name=tool_name,
+                            success=False,
+                            content="פעולת בית חכם נדחתה לפי זיכרון ההרשאות.",
+                        )
+            except Exception:
+                # Permission memory is an acceleration only. A store failure
+                # must fall back to explicit approval, never to an allow.
+                pass
 
         action = self.store.queue_or_get_pending(
             action_type=f"homeassistant_{tool_name}",
@@ -1353,6 +1602,7 @@ class SmartHomeToolPolicy:
             permission_key=permission_key,
             tier=TIER_HIGH if tier == HA_TIER_T3 else TIER_MEDIUM,
             requester_id=requester_id,
+            chat_id=str(get_chat_id() or "").strip(),
             ttl_minutes=(
                 HA_T3_APPROVAL_TTL_MINUTES
                 if tier == HA_TIER_T3
@@ -1381,24 +1631,116 @@ def _execute_tool_with_timeout(
     timeout_seconds: float = 30.0,
     **kwargs: Any,
 ) -> ToolResult:
-    executor = concurrent.futures.ThreadPoolExecutor(
-        max_workers=1,
-        thread_name_prefix="ha-approval-exec",
-    )
+    """Execute an HA call on the process-wide bounded tool runner.
+
+    Python cannot cancel an already-running thread, so timed-out calls are
+    marked through a cooperative cancellation event and must never create a
+    fresh executor thread per invocation.  Context variables are copied into
+    the worker so the tool retains the requester/lane/deadline context that
+    was active at dispatch.
+    """
     try:
-        future = executor.submit(tool.execute, **kwargs)
-        try:
-            return future.result(timeout=timeout_seconds)
-        except concurrent.futures.TimeoutError:
-            future.cancel()
+        timeout_seconds = float(timeout_seconds)
+    except (TypeError, ValueError):
+        timeout_seconds = 30.0
+    if timeout_seconds <= 0:
+        timeout_seconds = 0.001
+    try:
+        from openjarvis.tools.request_context import get_execution_deadline
+
+        execution_deadline = get_execution_deadline()
+    except Exception:
+        execution_deadline = None
+    if execution_deadline is not None:
+        remaining = max(0.001, float(execution_deadline) - time.monotonic())
+        if remaining <= 0.001:
+            try:
+                from openjarvis.tools.request_context import get_tool_cancel_event
+
+                outer_cancel_event = get_tool_cancel_event()
+            except Exception:
+                outer_cancel_event = None
+            cancel_event = (
+                outer_cancel_event
+                if isinstance(outer_cancel_event, threading.Event)
+                else threading.Event()
+            )
+            cancel_event.set()
             return ToolResult(
                 tool_name=tool.spec.name,
-                content="Home Assistant operation timed out",
+                content="Home Assistant operation deadline reached",
                 success=False,
                 metadata={"error_kind": "timeout"},
             )
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+        timeout_seconds = min(timeout_seconds, remaining)
+    try:
+        from openjarvis.tools.request_context import get_tool_cancel_event
+
+        outer_cancel_event = get_tool_cancel_event()
+    except Exception:
+        outer_cancel_event = None
+    cancel_event = (
+        outer_cancel_event
+        if isinstance(outer_cancel_event, threading.Event)
+        else threading.Event()
+    )
+    tool_context = contextvars.copy_context()
+    try:
+        from openjarvis.tools.request_context import set_tool_cancel_event
+
+        tool_context.run(set_tool_cancel_event, cancel_event)
+    except Exception:
+        pass
+
+    def execute_with_context() -> ToolResult:
+        try:
+            from openjarvis.tools.request_context import set_tool_cancel_event
+
+            tool_context.run(set_tool_cancel_event, cancel_event)
+        except Exception:
+            pass
+        return tool_context.run(tool.execute, **kwargs)
+
+    try:
+        # Reuse a process-wide bounded daemon pool instead of creating one
+        # non-daemon ThreadPoolExecutor for every timed-out HA call.
+        future = _HA_TOOL_RUNNER.submit(
+            execute_with_context,
+            _context=tool_context,
+            _tool_name=tool.spec.name,
+        )
+    except Exception as exc:
+        cancel_event.set()
+        return ToolResult(
+            tool_name=tool.spec.name,
+            content=f"Home Assistant operation could not be started: {exc}",
+            success=False,
+            metadata={"error_kind": "timeout"},
+        )
+
+    if future is None:
+        cancel_event.set()
+        return ToolResult(
+            tool_name=tool.spec.name,
+            content=(
+                "Home Assistant operation timed out because the shared "
+                "tool execution capacity is exhausted"
+            ),
+            success=False,
+            metadata={"error_kind": "timeout"},
+        )
+
+    try:
+        return future.result(timeout=timeout_seconds)
+    except concurrent.futures.TimeoutError:
+        future.cancel()
+        cancel_event.set()
+        return ToolResult(
+            tool_name=tool.spec.name,
+            content="Home Assistant operation timed out",
+            success=False,
+            metadata={"error_kind": "timeout"},
+        )
 
 
 def _payload_entity_id(payload: Any) -> str:
@@ -1770,9 +2112,7 @@ def execute_homeassistant_action(
     if not isinstance(tool_arguments, dict):
         return outcomes.not_executed("Invalid Home Assistant action arguments")
     canonical_action_type = f"homeassistant_{tool_name}"
-    declared_action_type = str(
-        getattr(action, "action_type", "") or ""
-    ).strip().lower()
+    declared_action_type = str(getattr(action, "action_type", "") or "").strip().lower()
     if declared_action_type != canonical_action_type.lower():
         return outcomes.not_executed(
             "Declared action type does not match the canonical Home Assistant payload"
@@ -1818,9 +2158,7 @@ def execute_homeassistant_action(
                 "Entity-less Home Assistant write requires TIER_HIGH approval"
             )
     expected_states = (
-        expected_ha_states(entity_id, service, inner_args)
-        if entity_id
-        else frozenset()
+        expected_ha_states(entity_id, service, inner_args) if entity_id else frozenset()
     )
     expected_temperature = expected_ha_temperature(service, inner_args)
     can_verify = bool(entity_id) and (

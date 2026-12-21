@@ -622,6 +622,52 @@ class TestOperativeAgent:
         assert result.content == "Final answer after tool use."
         assert result.turns == 2
 
+    def test_run_tool_receives_remaining_request_deadline(self):
+        from openjarvis.agents.operative import OperativeAgent
+        from openjarvis.core.types import ToolResult
+        from openjarvis.tools._stubs import BaseTool
+
+        tool = MagicMock(spec=BaseTool)
+        tool.spec = MagicMock()
+        tool.spec.name = "think"
+        tool.spec.description = "Think about something"
+        tool.spec.parameters = {}
+        tool.spec.timeout_seconds = 30
+        tool.spec.required_capabilities = []
+        tool.spec.taint_labels = []
+        tool.execute.return_value = ToolResult(
+            tool_name="think",
+            content="Thought result",
+            success=True,
+        )
+
+        engine = FakeEngine(
+            [
+                {
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "name": "think",
+                            "arguments": '{"thought": "test"}',
+                        },
+                    ],
+                },
+                {"content": "Final answer after tool use."},
+            ]
+        )
+        agent = OperativeAgent(engine, "test-model", tools=[tool])
+        wrapped_execute = MagicMock(wraps=agent._executor.execute)
+        agent._executor.execute = wrapped_execute
+
+        result = agent.run("Do something", timeout=5.0)
+
+        assert result.content == "Final answer after tool use."
+        assert wrapped_execute.call_count >= 1
+        override = wrapped_execute.call_args_list[0].kwargs.get("timeout_override")
+        assert override is not None
+        assert 0 < override <= 5.0
+
     def test_run_without_persistence(self):
         from openjarvis.agents.operative import OperativeAgent
 
@@ -632,6 +678,7 @@ class TestOperativeAgent:
 
     def test_run_auto_persists_state(self):
         from openjarvis.agents.operative import OperativeAgent
+        from openjarvis.tools.request_context import request_context
 
         memory = FakeMemoryBackend()
 
@@ -642,11 +689,36 @@ class TestOperativeAgent:
             operator_id="persist_test",
             memory_backend=memory,
         )
-        agent.run("Execute tick")
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=True,
+            explicit_memory_action="store",
+        ):
+            agent.run("Remember that Execute tick")
 
         # State should be auto-persisted
         state = memory.retrieve("operator:persist_test:state")
         assert "Tick complete." in state
+
+    def test_run_does_not_auto_persist_implicit_state(self):
+        from openjarvis.agents.operative import OperativeAgent
+
+        memory = FakeMemoryBackend()
+        engine = FakeEngine([{"content": "Ordinary response."}])
+        agent = OperativeAgent(
+            engine,
+            "test-model",
+            operator_id="no_auto_persist",
+            memory_backend=memory,
+        )
+
+        agent.run("What is the weather?")
+
+        assert (
+            memory.retrieve("operator:no_auto_persist:state")
+            == ""
+        )
 
     def test_blank_result_preserves_previous_state(self):
         from openjarvis.agents.operative import OperativeAgent

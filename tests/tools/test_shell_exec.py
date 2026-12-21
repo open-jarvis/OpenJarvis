@@ -93,6 +93,22 @@ class TestShellExecTool:
         assert "error_msg" in result.content
         assert "=== STDERR ===" in result.content
 
+    def test_outer_execution_deadline_stops_shell(self):
+        from openjarvis.tools.request_context import execution_deadline
+
+        tool = ShellExecTool()
+        start = time.monotonic()
+        with execution_deadline(0.05):
+            result = tool.execute(
+                command=_python_cmd("import time; time.sleep(30)"),
+                timeout=300,
+            )
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 10
+        assert result.success is False
+        assert "timed out" in result.content.lower()
+
     def test_timeout_exceeded(self):
         tool = ShellExecTool()
         start = time.monotonic()

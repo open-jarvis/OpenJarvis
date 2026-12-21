@@ -766,6 +766,8 @@ class AgentExecutor:
                     ),
                     memory_files_config=getattr(cfg, "memory_files", None),
                     system_prompt_config=getattr(cfg, "system_prompt", None),
+                    include_private_persona=False,
+                    lane="scheduled",
                 )
 
         try:

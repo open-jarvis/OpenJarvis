@@ -16,10 +16,16 @@ small. Anything that wants tracing or registry integration can wrap it.
 
 from __future__ import annotations
 
+import contextvars
+import concurrent.futures
+import inspect
 import json
 import logging
+import queue
 import re
 import sys
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -27,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from openjarvis.connectors.hybrid_search import HybridSearch, SearchHit
 from openjarvis.core.types import Message, Role, ToolCall
 from openjarvis.engine._base import InferenceEngine
+from openjarvis.tools._stubs import _TOOL_RUNNER
 
 logger = logging.getLogger(__name__)
 
@@ -507,9 +514,19 @@ class ResearchAgent:
         # even as the user connects new connectors mid-session.
         self._available_sources_override = available_sources
 
-    def _emit(self, event: Dict[str, Any]) -> None:
+    def _emit(
+        self,
+        event: Dict[str, Any],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
         """Fire ``self._on_event`` if set; swallow callback errors."""
         if self._on_event is None:
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if deadline is not None and time.monotonic() >= deadline:
             return
         try:
             self._on_event(event)
@@ -539,7 +556,13 @@ class ResearchAgent:
             return None
         return (start, end)
 
-    def _execute_search(self, args: Dict[str, Any]) -> ToolInvocation:
+    def _execute_search(
+        self,
+        args: Dict[str, Any],
+        remaining_timeout: float = 0.0,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> ToolInvocation:
         query = str(args.get("query", "") or "")
         person = args.get("person") or None
         time_range = self._parse_time_range(args.get("time_range"))
@@ -549,13 +572,164 @@ class ResearchAgent:
         limit = int(args.get("limit", 20) or 20)
         limit = max(1, min(limit, 20))
 
-        hits = self._search.search(
-            query,
-            person=person,
-            time_range=time_range,
-            sources=sources,
-            limit=limit,
-        )
+        if cancel_event is None:
+            cancel_event = threading.Event()
+        try:
+            from openjarvis.tools.request_context import get_execution_deadline
+
+            outer_deadline = get_execution_deadline()
+        except Exception:
+            outer_deadline = None
+        effective_deadline = deadline
+        if outer_deadline is not None:
+            effective_deadline = (
+                outer_deadline
+                if effective_deadline is None
+                else min(outer_deadline, effective_deadline)
+            )
+        if effective_deadline is None and remaining_timeout and remaining_timeout > 0:
+            effective_deadline = time.monotonic() + remaining_timeout
+
+        if effective_deadline is not None:
+            remaining_timeout = max(
+                0.0,
+                effective_deadline - time.monotonic(),
+            )
+
+        if cancel_event.is_set():
+            cancel_event.set()
+            hits = []
+        elif effective_deadline is not None and (
+            remaining_timeout <= 0 or time.monotonic() >= effective_deadline
+        ):
+            cancel_event.set()
+            hits = []
+        elif effective_deadline is not None:
+            search_context = contextvars.copy_context()
+            try:
+                from openjarvis.tools.request_context import (
+                    set_execution_deadline,
+                    set_tool_cancel_event,
+                )
+
+                search_context.run(set_execution_deadline, effective_deadline)
+                search_context.run(set_tool_cancel_event, cancel_event)
+            except Exception:
+                pass
+            def _run_search() -> Tuple[str, Any]:
+                try:
+                    from openjarvis.tools.request_context import (
+                        set_execution_deadline,
+                        set_tool_cancel_event,
+                    )
+
+                    set_execution_deadline(effective_deadline)
+                    set_tool_cancel_event(cancel_event)
+                except Exception:
+                    pass
+                if cancel_event.is_set():
+                    return ("cancelled", None)
+                if (
+                    effective_deadline is not None
+                    and time.monotonic() >= effective_deadline
+                ):
+                    cancel_event.set()
+                    return ("cancelled", None)
+                try:
+                    search_kwargs: Dict[str, Any] = {
+                        "person": person,
+                        "time_range": time_range,
+                        "sources": sources,
+                        "limit": limit,
+                    }
+                    try:
+                        search_signature = inspect.signature(self._search.search)
+                        search_params = search_signature.parameters
+                        accepts_kwargs = any(
+                            parameter.kind == inspect.Parameter.VAR_KEYWORD
+                            for parameter in search_params.values()
+                        )
+                        if "cancel_event" in search_params or accepts_kwargs:
+                            search_kwargs["cancel_event"] = cancel_event
+                        if "deadline" in search_params or accepts_kwargs:
+                            search_kwargs["deadline"] = effective_deadline
+                        if "timeout" in search_params or accepts_kwargs:
+                            search_kwargs["timeout"] = remaining_timeout
+                        if "timeout_seconds" in search_params:
+                            search_kwargs["timeout_seconds"] = remaining_timeout
+                    except (TypeError, ValueError):
+                        pass
+                    found = self._search.search(query, **search_kwargs)
+                    if cancel_event.is_set():
+                        return ("cancelled", None)
+                    if (
+                        effective_deadline is not None
+                        and time.monotonic() >= effective_deadline
+                    ):
+                        cancel_event.set()
+                        return ("cancelled", None)
+                    return ("ok", found)
+                except BaseException as exc:
+                    if not cancel_event.is_set():
+                        return ("error", exc)
+                    return ("cancelled", None)
+
+            try:
+                future = _TOOL_RUNNER.submit(
+                    _run_search,
+                    _context=search_context,
+                    _tool_name="research_search",
+                )
+            except RuntimeError:
+                cancel_event.set()
+                future = None
+            if future is None:
+                cancel_event.set()
+                hits = []
+            else:
+                try:
+                    worker_result = future.result(
+                        timeout=max(0.001, remaining_timeout)
+                    )
+                except concurrent.futures.TimeoutError:
+                    future.cancel()
+                    cancel_event.set()
+                    outcome, payload = ("cancelled", None)
+                except BaseException as exc:
+                    outcome, payload = ("error", exc)
+                else:
+                    if (
+                        hasattr(worker_result, "metadata")
+                        and isinstance(
+                            getattr(worker_result, "metadata", None),
+                            dict,
+                        )
+                        and getattr(worker_result, "metadata", {}).get(
+                            "deadline_expired"
+                        )
+                        is True
+                    ):
+                        cancel_event.set()
+                        outcome, payload = ("cancelled", None)
+                    else:
+                        outcome, payload = worker_result
+            if cancel_event.is_set() or (
+                effective_deadline is not None
+                and time.monotonic() >= effective_deadline
+            ):
+                hits = []
+            else:
+                if outcome == "error":
+                    raise payload
+                hits = payload if outcome == "ok" else []
+        else:
+            hits = self._search.search(
+                query,
+                person=person,
+                time_range=time_range,
+                sources=sources,
+                limit=limit,
+            )
         titles = [h.title or (h.content_snippet[:60] + "…") for h in hits[:5]]
         return ToolInvocation(
             tool_name="search",
@@ -582,7 +756,13 @@ class ResearchAgent:
             raw_hits=hits,
         )
 
-    def _execute_clarify(self, args: Dict[str, Any]) -> ToolInvocation:
+    def _execute_clarify(
+        self,
+        args: Dict[str, Any],
+        remaining_timeout: float = 0.0,
+        cancel_event: Optional[threading.Event] = None,
+        deadline: Optional[float] = None,
+    ) -> ToolInvocation:
         question = str(args.get("question", "") or "").strip()
         if not question:
             return ToolInvocation(
@@ -590,7 +770,152 @@ class ResearchAgent:
                 arguments={"question": ""},
                 response="(no question provided by agent — skipping clarify)",
             )
-        answer = self._clarify_handler(question)
+        if cancel_event is None:
+            cancel_event = threading.Event()
+        try:
+            from openjarvis.tools.request_context import get_execution_deadline
+
+            outer_deadline = get_execution_deadline()
+        except Exception:
+            outer_deadline = None
+        effective_deadline = deadline
+        if outer_deadline is not None:
+            effective_deadline = (
+                outer_deadline
+                if effective_deadline is None
+                else min(outer_deadline, effective_deadline)
+            )
+        if effective_deadline is None and remaining_timeout and remaining_timeout > 0:
+            effective_deadline = time.monotonic() + remaining_timeout
+        if effective_deadline is not None:
+            remaining_timeout = max(
+                0.0,
+                effective_deadline - time.monotonic(),
+            )
+
+        if cancel_event.is_set():
+            cancel_event.set()
+            answer = "(clarification cancelled)"
+        elif effective_deadline is not None and (
+            remaining_timeout <= 0 or time.monotonic() >= effective_deadline
+        ):
+            cancel_event.set()
+            answer = "(clarification timed out)"
+        elif effective_deadline is not None:
+            clarify_context = contextvars.copy_context()
+            try:
+                from openjarvis.tools.request_context import (
+                    set_execution_deadline,
+                    set_tool_cancel_event,
+                )
+
+                clarify_context.run(set_execution_deadline, effective_deadline)
+                clarify_context.run(set_tool_cancel_event, cancel_event)
+            except Exception:
+                pass
+            def _run_clarify() -> Tuple[str, Any]:
+                try:
+                    from openjarvis.tools.request_context import (
+                        set_execution_deadline,
+                        set_tool_cancel_event,
+                    )
+
+                    set_execution_deadline(effective_deadline)
+                    set_tool_cancel_event(cancel_event)
+                except Exception:
+                    pass
+                if cancel_event.is_set():
+                    return ("cancelled", None)
+                if (
+                    effective_deadline is not None
+                    and time.monotonic() >= effective_deadline
+                ):
+                    cancel_event.set()
+                    return ("cancelled", None)
+                try:
+                    handler_kwargs: Dict[str, Any] = {}
+                    try:
+                        handler_signature = inspect.signature(self._clarify_handler)
+                        handler_params = handler_signature.parameters
+                        accepts_kwargs = any(
+                            parameter.kind == inspect.Parameter.VAR_KEYWORD
+                            for parameter in handler_params.values()
+                        )
+                        if "cancel_event" in handler_params or accepts_kwargs:
+                            handler_kwargs["cancel_event"] = cancel_event
+                        if "deadline" in handler_params or accepts_kwargs:
+                            handler_kwargs["deadline"] = effective_deadline
+                        if "timeout" in handler_params or accepts_kwargs:
+                            handler_kwargs["timeout"] = remaining_timeout
+                        if "timeout_seconds" in handler_params:
+                            handler_kwargs["timeout_seconds"] = remaining_timeout
+                    except (TypeError, ValueError):
+                        pass
+                    response = self._clarify_handler(question, **handler_kwargs)
+                    if cancel_event.is_set():
+                        return ("cancelled", None)
+                    if (
+                        effective_deadline is not None
+                        and time.monotonic() >= effective_deadline
+                    ):
+                        cancel_event.set()
+                        return ("cancelled", None)
+                    return ("ok", response)
+                except BaseException as exc:
+                    if not cancel_event.is_set():
+                        return ("error", exc)
+                    return ("cancelled", None)
+
+            try:
+                future = _TOOL_RUNNER.submit(
+                    _run_clarify,
+                    _context=clarify_context,
+                    _tool_name="research_clarify",
+                )
+            except RuntimeError:
+                cancel_event.set()
+                future = None
+            if future is None:
+                cancel_event.set()
+                answer = "(clarification timed out)"
+            else:
+                try:
+                    worker_result = future.result(
+                        timeout=max(0.001, remaining_timeout)
+                    )
+                except concurrent.futures.TimeoutError:
+                    future.cancel()
+                    cancel_event.set()
+                    outcome, payload = ("cancelled", None)
+                except BaseException as exc:
+                    outcome, payload = ("error", exc)
+                else:
+                    if (
+                        hasattr(worker_result, "metadata")
+                        and isinstance(
+                            getattr(worker_result, "metadata", None),
+                            dict,
+                        )
+                        and getattr(worker_result, "metadata", {}).get(
+                            "deadline_expired"
+                        )
+                        is True
+                    ):
+                        cancel_event.set()
+                        outcome, payload = ("cancelled", None)
+                    else:
+                        outcome, payload = worker_result
+            if cancel_event.is_set() or (
+                effective_deadline is not None
+                and time.monotonic() >= effective_deadline
+            ):
+                answer = "(clarification timed out)"
+            else:
+                if outcome == "error":
+                    raise payload
+                answer = payload if outcome == "ok" else "(clarification timed out)"
+        else:
+            answer = self._clarify_handler(question)
         return ToolInvocation(
             tool_name="clarify",
             arguments={"question": question},
@@ -628,8 +953,81 @@ class ResearchAgent:
             logger.debug("distinct_sources() failed: %s", exc)
             return []
 
-    def run(self, query: str) -> ResearchResult:
+    def run(self, query: str, **kwargs: Any) -> ResearchResult:
         """Run the loop end-to-end and return the synthesis plus a trace."""
+        overall_timeout = kwargs.get("timeout")
+        try:
+            overall_timeout = (
+                float(overall_timeout) if overall_timeout is not None else None
+            )
+        except (TypeError, ValueError):
+            overall_timeout = None
+        deadline = (
+            time.monotonic() + overall_timeout
+            if overall_timeout is not None and overall_timeout > 0
+            else None
+        )
+        try:
+            from openjarvis.tools.request_context import get_execution_deadline
+
+            outer_deadline = get_execution_deadline()
+        except Exception:
+            outer_deadline = None
+        if outer_deadline is not None:
+            deadline = (
+                outer_deadline if deadline is None else min(outer_deadline, deadline)
+            )
+        cancel_event = threading.Event()
+
+        def _effective_deadline() -> Optional[float]:
+            effective = deadline
+            try:
+                from openjarvis.tools.request_context import get_execution_deadline
+
+                outer = get_execution_deadline()
+            except Exception:
+                outer = None
+            if outer is not None:
+                effective = outer if effective is None else min(outer, effective)
+            return effective
+
+        def _deadline_reached() -> bool:
+            if cancel_event.is_set():
+                return True
+            effective = _effective_deadline()
+            if effective is not None and time.monotonic() >= effective:
+                cancel_event.set()
+                return True
+            return False
+
+        def _remaining_timeout() -> float:
+            if cancel_event.is_set():
+                return 0.0
+            effective = _effective_deadline()
+            if effective is None:
+                return 0.0
+            return effective - time.monotonic()
+
+        def _timeout_result(
+            iterations: int,
+            invocations: List[ToolInvocation],
+            usage: Dict[str, int],
+        ) -> ResearchResult:
+            cancel_event.set()
+            timeout_usage = dict(usage)
+            timeout_usage["timed_out"] = True
+            timeout_usage["timeout_seconds"] = overall_timeout
+            return ResearchResult(
+                answer=(
+                    f"Research timed out after {overall_timeout:.0f} seconds."
+                    if overall_timeout is not None
+                    else "Research timed out."
+                ),
+                iterations=iterations,
+                tool_calls=invocations,
+                usage=timeout_usage,
+            )
+
         sources_list = self._resolve_available_sources()
         if sources_list:
             sources_blurb = ", ".join(sources_list)
@@ -663,19 +1061,48 @@ class ResearchAgent:
         iterations = 0
         for _ in range(self._max_iterations + 1):
             iterations += 1
+            if _deadline_reached():
+                return _timeout_result(iterations, invocations, total_usage)
             tools_arg = (
                 [SEARCH_TOOL_SPEC, CLARIFY_TOOL_SPEC]
                 if len(invocations) < self._max_iterations
                 else None
             )
-            result = self._engine.generate(
-                messages,
-                model=self._model,
-                temperature=self._temperature,
-                max_tokens=self._max_tokens,
-                num_ctx=self._num_ctx,
-                tools=tools_arg,
-            )
+            gen_kwargs: Dict[str, Any] = {
+                "model": self._model,
+                "temperature": self._temperature,
+                "max_tokens": self._max_tokens,
+                "num_ctx": self._num_ctx,
+                "tools": tools_arg,
+            }
+            effective = _effective_deadline()
+            if effective is not None:
+                remaining = _remaining_timeout()
+                if remaining <= 0:
+                    return _timeout_result(
+                        iterations,
+                        invocations,
+                        total_usage,
+                    )
+                gen_kwargs["timeout"] = max(0.001, remaining)
+            try:
+                result = self._engine.generate(messages, **gen_kwargs)
+            except Exception as exc:
+                from openjarvis.agents._utility_commands import is_timeout_error
+
+                if is_timeout_error(exc):
+                    return _timeout_result(
+                        iterations,
+                        invocations,
+                        total_usage,
+                    )
+                raise
+            if _deadline_reached():
+                return _timeout_result(
+                    iterations,
+                    invocations,
+                    total_usage,
+                )
             for k in total_usage:
                 total_usage[k] += int(result.get("usage", {}).get(k, 0))
 
@@ -690,7 +1117,9 @@ class ResearchAgent:
                             "type": "final_answer",
                             "text": answer,
                             "sources": final_sources,
-                        }
+                        },
+                        cancel_event=cancel_event,
+                        deadline=_effective_deadline(),
                     )
                     return ResearchResult(
                         answer=answer,
@@ -712,7 +1141,11 @@ class ResearchAgent:
                     )
                     continue
                 fallback = "(model returned no content and no tool calls)"
-                self._emit({"type": "final_answer", "text": fallback, "sources": []})
+                self._emit(
+                    {"type": "final_answer", "text": fallback, "sources": []},
+                    cancel_event=cancel_event,
+                    deadline=_effective_deadline(),
+                )
                 return ResearchResult(
                     answer=fallback,
                     iterations=iterations,
@@ -735,6 +1168,12 @@ class ResearchAgent:
             messages.append(assistant_msg)
 
             for tc in tool_calls_raw:
+                if _deadline_reached():
+                    return _timeout_result(
+                        iterations,
+                        invocations,
+                        total_usage,
+                    )
                 name = tc.get("name", "")
                 raw_args = tc.get("arguments", "{}") or "{}"
                 try:
@@ -750,9 +1189,32 @@ class ResearchAgent:
                     # Guard against the planner pre-empting clarify before any
                     # search has run — silently accept; the rule lives in the
                     # system prompt as guidance, not enforcement.
-                    self._emit({"type": "search_call", "arguments": args})
-                    inv = self._execute_search(args)
+                    effective = _effective_deadline()
+                    self._emit(
+                        {"type": "search_call", "arguments": args},
+                        cancel_event=cancel_event,
+                        deadline=effective,
+                    )
+                    if _deadline_reached():
+                        return _timeout_result(
+                            iterations,
+                            invocations,
+                            total_usage,
+                        )
+                    remaining = _remaining_timeout() if effective is not None else 0.0
+                    inv = self._execute_search(
+                        args,
+                        remaining_timeout=remaining,
+                        cancel_event=cancel_event,
+                        deadline=effective,
+                    )
                     invocations.append(inv)
+                    if _deadline_reached():
+                        return _timeout_result(
+                            iterations,
+                            invocations,
+                            total_usage,
+                        )
                     offset = next_ref - 1
                     sources_for_search = build_sources_for_client(
                         inv.raw_hits, ref_offset=offset
@@ -763,7 +1225,9 @@ class ResearchAgent:
                             "num_hits": inv.num_results,
                             "top_titles": inv.top_titles,
                             "sources": sources_for_search,
-                        }
+                        },
+                        cancel_event=cancel_event,
+                        deadline=_effective_deadline(),
                     )
                     for src in sources_for_search:
                         ref_to_source[int(src["ref"])] = src
@@ -789,16 +1253,41 @@ class ResearchAgent:
                             }
                         )
                     else:
+                        effective = _effective_deadline()
                         self._emit(
                             {
                                 "type": "clarify_call",
                                 "question": str(args.get("question", "")),
-                            }
+                            },
+                            cancel_event=cancel_event,
+                            deadline=effective,
                         )
-                        inv = self._execute_clarify(args)
+                        if _deadline_reached():
+                            return _timeout_result(
+                                iterations,
+                                invocations,
+                                total_usage,
+                            )
+                        remaining = (
+                            _remaining_timeout() if effective is not None else 0.0
+                        )
+                        inv = self._execute_clarify(
+                            args,
+                            remaining_timeout=remaining,
+                            cancel_event=cancel_event,
+                            deadline=effective,
+                        )
                         invocations.append(inv)
+                        if _deadline_reached():
+                            return _timeout_result(
+                                iterations,
+                                invocations,
+                                total_usage,
+                            )
                         self._emit(
-                            {"type": "clarify_response", "response": inv.response}
+                            {"type": "clarify_response", "response": inv.response},
+                            cancel_event=cancel_event,
+                            deadline=_effective_deadline(),
                         )
                         tool_output = json.dumps(
                             {
@@ -855,14 +1344,47 @@ class ResearchAgent:
             )
         )
         iterations += 1
-        final = self._engine.generate(
-            messages,
-            model=self._model,
-            temperature=self._temperature,
-            max_tokens=self._max_tokens,
-            num_ctx=self._num_ctx,
-            tools=None,
-        )
+        if _deadline_reached():
+            return _timeout_result(
+                iterations,
+                invocations,
+                total_usage,
+            )
+        final_kwargs: Dict[str, Any] = {
+            "model": self._model,
+            "temperature": self._temperature,
+            "max_tokens": self._max_tokens,
+            "num_ctx": self._num_ctx,
+            "tools": None,
+        }
+        effective = _effective_deadline()
+        if effective is not None:
+            remaining = _remaining_timeout()
+            if remaining <= 0:
+                return _timeout_result(
+                    iterations,
+                    invocations,
+                    total_usage,
+                )
+            final_kwargs["timeout"] = max(0.001, remaining)
+        try:
+            final = self._engine.generate(messages, **final_kwargs)
+        except Exception as exc:
+            from openjarvis.agents._utility_commands import is_timeout_error
+
+            if is_timeout_error(exc):
+                return _timeout_result(
+                    iterations,
+                    invocations,
+                    total_usage,
+                )
+            raise
+        if _deadline_reached():
+            return _timeout_result(
+                iterations,
+                invocations,
+                total_usage,
+            )
         for k in total_usage:
             total_usage[k] += int(final.get("usage", {}).get(k, 0))
         answer = (final.get("content", "") or "").strip()
@@ -872,7 +1394,11 @@ class ResearchAgent:
                 "and the model returned no text response)"
             )
         answer, final_sources = _finalize(answer)
-        self._emit({"type": "final_answer", "text": answer, "sources": final_sources})
+        self._emit(
+            {"type": "final_answer", "text": answer, "sources": final_sources},
+            cancel_event=cancel_event,
+            deadline=_effective_deadline(),
+        )
         return ResearchResult(
             answer=answer,
             iterations=iterations,

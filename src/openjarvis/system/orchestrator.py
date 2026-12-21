@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from openjarvis.core.types import Message, Role, ToolCall, extract_current_turn
@@ -84,6 +85,7 @@ class QueryOrchestrator:
         self,
         query: str,
         prior_messages: Optional[List[Message]] = None,
+        timeout_override: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Resolve read-only HA state queries before model inference."""
         s = self._system
@@ -101,15 +103,22 @@ class QueryOrchestrator:
                 is_temperature_query,
                 looks_like_homeassistant_follow_up,
                 looks_like_homeassistant_read,
+                resolve_homeassistant_follow_up_context,
             )
         except Exception:
             return None
         intent_detected = looks_like_homeassistant_read(current_query)
+        resolved_context: dict[str, Any] = {}
         if not intent_detected:
             intent_detected = looks_like_homeassistant_follow_up(
                 current_query,
                 prior_messages,
             )
+            if intent_detected:
+                resolved_context = resolve_homeassistant_follow_up_context(
+                    current_query,
+                    prior_messages,
+                )
         if not intent_detected:
             return None
 
@@ -119,6 +128,31 @@ class QueryOrchestrator:
             current_query,
         )
         entity_id = entity_match.group(0) if entity_match else ""
+        if not entity_id and resolved_context:
+            entity_id = str(resolved_context.get("unique_entity_id") or "").strip()
+
+        if (
+            not entity_id
+            and resolved_context
+            and bool(resolved_context.get("ambiguous"))
+            and bool(resolved_context.get("pronoun"))
+        ):
+            hebrew = bool(re.search(r"[א-ת]", current_query))
+            return {
+                "content": (
+                    "לא ברור לאיזה מכשיר או ישות הכוונה. ציין בדיוק למשל "
+                    '"המזגן בסלון" או "האור במטבח".'
+                    if hebrew
+                    else "It is unclear which device or entity you mean. "
+                    "Please specify, for example 'the living-room air conditioner' "
+                    "or 'the kitchen light'."
+                ),
+                "usage": {},
+                "model": "home-assistant-deterministic-read",
+                "engine": "home_assistant",
+                "tool_results": [],
+                "turns": 1,
+            }
 
         if not entity_id:
             search_tool = self._find_mcp_tool("ha_search")
@@ -143,6 +177,29 @@ class QueryOrchestrator:
             tool_results: list[dict] = []
             domains = infer_homeassistant_read_domains(current_query)
             room = infer_homeassistant_room(current_query)
+            if resolved_context:
+                if not room:
+                    room = str(resolved_context.get("room") or "").strip()
+                resolved_domains = tuple(resolved_context.get("domains") or ())
+                explicit_domain_markers = (
+                    "light",
+                    "אור",
+                    "תאורה",
+                    "climate",
+                    "מזגן",
+                    "switch",
+                    "מפסק",
+                    "sensor",
+                    "חיישן",
+                    "tv",
+                    "טלוויזיה",
+                    "media",
+                )
+                if resolved_domains and not any(
+                    marker in current_query.lower()
+                    for marker in explicit_domain_markers
+                ):
+                    domains = resolved_domains
             for domain in domains:
                 arguments = {
                     "query": room,
@@ -163,7 +220,10 @@ class QueryOrchestrator:
                         name="ha_search",
                         arguments=json.dumps(arguments, ensure_ascii=False),
                     )
-                    search_result = tool_executor.execute(search_call)
+                    search_result = tool_executor.execute(
+                        search_call,
+                        timeout_override=timeout_override,
+                    )
                 else:
                     search_result = search_tool.execute(**arguments)
 
@@ -178,9 +238,7 @@ class QueryOrchestrator:
                     continue
                 payload = self._parse_tool_payload(search_result.content)
                 domain_entities = (
-                    payload.get("entities", [])
-                    if isinstance(payload, dict)
-                    else []
+                    payload.get("entities", []) if isinstance(payload, dict) else []
                 )
                 if isinstance(domain_entities, list):
                     entities.extend(
@@ -190,7 +248,8 @@ class QueryOrchestrator:
             entities = filter_homeassistant_appliances(entities)
             if room:
                 entities = [
-                    item for item in entities
+                    item
+                    for item in entities
                     if homeassistant_entity_in_room(item, room)
                 ]
 
@@ -231,7 +290,10 @@ class QueryOrchestrator:
                             ),
                         )
                         if tool_executor is not None:
-                            read_result = tool_executor.execute(read_call)
+                            read_result = tool_executor.execute(
+                                read_call,
+                                timeout_override=timeout_override,
+                            )
                         else:
                             read_result = read_proxy.execute(
                                 name="ha_get_state",
@@ -352,7 +414,10 @@ class QueryOrchestrator:
                     ensure_ascii=False,
                 ),
             )
-            state_result = tool_executor.execute(state_call)
+            state_result = tool_executor.execute(
+                state_call,
+                timeout_override=timeout_override,
+            )
         else:
             state_result = read_proxy.execute(
                 name="ha_get_state",
@@ -553,7 +618,10 @@ class QueryOrchestrator:
     ) -> Dict[str, Any]:
         """Execute a query through the system and return a result dict."""
         s = self._system
-        from openjarvis.tools.request_context import request_context
+        from openjarvis.tools.request_context import (
+            get_execution_deadline,
+            request_context,
+        )
 
         requester_id = str(requester_id or "").strip()
         if not requester_id:
@@ -564,21 +632,48 @@ class QueryOrchestrator:
         correlation_id = str(correlation_id or "").strip()
         owner_id = str(owner_id or "").strip() or requester_id
         is_shared = requester_id.startswith("rest:key:")
+        try:
+            from openjarvis.server.explicit_memory import (
+                get_explicit_memory_action,
+                get_explicit_memory_fact,
+                is_explicit_memory_write_command,
+            )
+
+            explicit_memory_action = get_explicit_memory_action(query)
+            explicit_memory_fact = get_explicit_memory_fact(query)
+            explicit_memory_write = not is_shared and is_explicit_memory_write_command(
+                query
+            )
+        except Exception:
+            explicit_memory_write = False
+            explicit_memory_action = ""
+            explicit_memory_fact = ""
 
         with request_context(
             requester_id=requester_id,
             chat_id=chat_id,
             correlation_id=correlation_id,
             owner_id=owner_id,
+            deadline_timeout=timeout,
+            explicit_memory_write=explicit_memory_write,
+            explicit_memory_action=explicit_memory_action,
+            explicit_memory_fact=explicit_memory_fact,
         ):
             if temperature is None:
                 temperature = s.config.intelligence.temperature
             if max_tokens is None:
                 max_tokens = s.config.intelligence.max_tokens
 
+            deadline = get_execution_deadline()
+            timeout_override = (
+                max(0.0, float(deadline) - time.monotonic())
+                if deadline is not None
+                else None
+            )
             ha_read = self._try_home_assistant_read(
                 query,
                 prior_messages=prior_messages,
+                timeout_override=timeout_override,
             )
             if ha_read is not None:
                 return ha_read
@@ -652,12 +747,32 @@ class QueryOrchestrator:
                 *direct_messages,
                 *regular_messages,
             ]
+            direct_deadline = get_execution_deadline()
+            if timeout is not None:
+                try:
+                    local_deadline = time.monotonic() + float(timeout)
+                except (TypeError, ValueError):
+                    local_deadline = None
+                direct_deadline = (
+                    local_deadline
+                    if direct_deadline is None
+                    else (
+                        min(direct_deadline, local_deadline)
+                        if local_deadline is not None
+                        else direct_deadline
+                    )
+                )
+            direct_remaining = (
+                max(0.001, direct_deadline - time.monotonic())
+                if direct_deadline is not None
+                else timeout
+            )
             result = s.engine.generate(
                 direct_messages,
                 model=s.model,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                timeout=timeout,
+                timeout=direct_remaining,
                 top_p=getattr(s.config.intelligence, "top_p", None),
                 top_k=getattr(s.config.intelligence, "top_k", None),
                 repetition_penalty=getattr(
@@ -685,7 +800,14 @@ class QueryOrchestrator:
                         model=s.model,
                         temperature=temperature,
                         max_tokens=max_tokens,
-                        timeout=timeout,
+                        timeout=(
+                            max(
+                                0.001,
+                                direct_deadline - time.monotonic(),
+                            )
+                            if direct_deadline is not None
+                            else timeout
+                        ),
                         top_p=getattr(s.config.intelligence, "top_p", None),
                         top_k=getattr(s.config.intelligence, "top_k", None),
                         repetition_penalty=getattr(
@@ -854,6 +976,10 @@ class QueryOrchestrator:
                 agent_template=s.config.agent.default_system_prompt or "",
                 memory_files_config=s.config.memory_files,
                 system_prompt_config=s.config.system_prompt,
+                include_private_persona=False,
+                requester_id=requester_id,
+                owner_id=owner_id,
+                lane="interactive",
             )
 
         try:

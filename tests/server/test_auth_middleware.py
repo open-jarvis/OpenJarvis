@@ -53,6 +53,59 @@ def client():
     return TestClient(_make_app("oj_sk_test123"))
 
 
+def test_public_keyless_server_is_rejected(monkeypatch):
+    monkeypatch.delenv("OPENJARVIS_API_KEY", raising=False)
+    middleware = object.__new__(AuthMiddleware)
+    middleware._api_key = ""
+    middleware._auth_revoked = False
+    middleware._revoked_api_keys = set()
+    middleware._reload_api_key_enabled = False
+
+    request = MagicMock()
+    request.url.path = "/v1/models"
+    request.client = MagicMock(host="203.0.113.10")
+    assert middleware._is_direct_loopback_request(request) is False
+
+
+def test_revoked_config_key_is_rejected_without_restart(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENJARVIS_API_KEY", raising=False)
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        '[server.auth]\napi_key = "oj_sk_old"\n',
+        encoding="utf-8",
+    )
+    app = FastAPI()
+    app.add_middleware(
+        AuthMiddleware,
+        api_key="oj_sk_old",
+        config_path=str(config_path),
+        reload_api_key=True,
+    )
+
+    @app.get("/v1/models")
+    async def models():
+        return {"models": []}
+
+    client = TestClient(app)
+    assert (
+        client.get(
+            "/v1/models",
+            headers={"Authorization": "Bearer oj_sk_old"},
+        ).status_code
+        == 200
+    )
+
+    config_path.write_text(
+        '[server.auth]\napi_key = ""\n',
+        encoding="utf-8",
+    )
+    response = client.get(
+        "/v1/models",
+        headers={"Authorization": "Bearer oj_sk_old"},
+    )
+    assert response.status_code == 401
+
+
 def test_oauth_callback_is_not_bearer_gated():
     assert (
         AuthMiddleware._requires_auth("/v1/connectors/gdrive/oauth/callback") is False

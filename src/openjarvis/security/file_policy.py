@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Iterable, Iterator, List, Union
 
@@ -39,6 +40,53 @@ DEFAULT_SENSITIVE_PATTERNS: frozenset[str] = frozenset(
         "passwords.txt",
     }
 )
+
+
+def get_workspace_roots() -> tuple[Path, ...]:
+    """Resolve the configured indexing workspace roots.
+
+    When OPENJARVIS_WORKSPACE is unset, the current working directory is the
+    fail-closed default. This prevents memory indexing from becoming an
+    arbitrary-filesystem read primitive.
+    """
+    workspace = os.environ.get("OPENJARVIS_WORKSPACE", "").strip()
+    candidates = (
+        workspace.split(os.pathsep)
+        if workspace
+        else (str(Path.cwd()),)
+    )
+    roots: list[Path] = []
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        try:
+            root = Path(candidate).expanduser().resolve(strict=False)
+        except (OSError, RuntimeError):
+            continue
+        if root not in roots:
+            roots.append(root)
+    return tuple(roots)
+
+
+def is_path_within_workspace(
+    path: Union[str, Path],
+    roots: Iterable[Union[str, Path]] | None = None,
+) -> bool:
+    """Whether a resolved path is contained by an allowed workspace root."""
+    try:
+        target = Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    workspace_roots = (
+        tuple(Path(root).expanduser().resolve(strict=False) for root in roots)
+        if roots is not None
+        else get_workspace_roots()
+    )
+    return any(
+        target == root or root in target.parents
+        for root in workspace_roots
+    )
 
 
 def is_sensitive_file(path: Union[str, Path]) -> bool:
@@ -107,5 +155,7 @@ def filter_sensitive_paths(paths: Iterable[Union[str, Path]]) -> List[Path]:
 __all__ = [
     "DEFAULT_SENSITIVE_PATTERNS",
     "filter_sensitive_paths",
+    "get_workspace_roots",
     "is_sensitive_file",
+    "is_path_within_workspace",
 ]

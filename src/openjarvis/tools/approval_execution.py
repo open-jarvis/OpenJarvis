@@ -146,18 +146,72 @@ def execute_approved_action(
             type(exc).__name__,
         )
         result = uncertain(f"{type(exc).__name__}: {str(exc)[:160]}")
-    recorded = store.finish_execution(
-        action_id,
-        requester_id=requester_id,
-        outcome=result.outcome,
-        detail=result[1],
-    )
+    settlement_reason = "finish_execution returned a rejected outcome"
+    try:
+        recorded = store.finish_execution(
+            action_id,
+            requester_id=requester_id,
+            outcome=result.outcome,
+            detail=result[1],
+        )
+    except Exception as exc:  # noqa: BLE001 - never turn a settlement exception into success
+        settlement_reason = (
+            f"finish_execution raised {type(exc).__name__}: {str(exc)[:160]}"
+        )
+        logger.warning(
+            "approved action %s could not settle its execution because "
+            "finish_execution raised %s",
+            action_id,
+            type(exc).__name__,
+        )
+        recorded = False
     if not recorded:
         logger.warning(
             "approved action %s finished as %s but the state could not be recorded",
             action_id,
             result.outcome,
         )
+        original_outcome = result.outcome
+        # A false or late result is never sufficient evidence that the
+        # state-machine lease was settled.  Whether the executor proved
+        # not_executed/failed or simply reported success, a rejected/raised
+        # settlement is conservative evidence only of uncertainty.
+        if result.outcome == OUTCOME_EXECUTED:
+            detail = str(result[1]).strip()
+            result = uncertain(
+                "late successful result was not recorded"
+                + (f": {detail}" if detail else "")
+            )
+        else:
+            detail = str(result[1]).strip()
+            result = uncertain(
+                "execution result was not recorded" + (f": {detail}" if detail else "")
+            )
+        fallback = getattr(store, "settle_execution_uncertain", None)
+        if callable(fallback):
+            try:
+                fallback_detail = (
+                    f"{settlement_reason}; original outcome {original_outcome}"
+                    + (f": {str(result[1]).strip()}" if str(result[1]).strip() else "")
+                )
+                fallback_recorded = fallback(
+                    action_id,
+                    requester_id=requester_id,
+                    detail=fallback_detail,
+                )
+                if fallback_recorded:
+                    recorded = True
+                    logger.warning(
+                        "approved action %s persisted terminal uncertain "
+                        "through the atomic store fallback",
+                        action_id,
+                    )
+            except Exception as fallback_exc:  # noqa: BLE001
+                logger.warning(
+                    "approved action %s uncertain-store fallback raised %s",
+                    action_id,
+                    type(fallback_exc).__name__,
+                )
     return ExecutionReport(
         action_id, result.outcome, result[1], claimed=True, recorded=recorded
     )

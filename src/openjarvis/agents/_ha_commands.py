@@ -505,13 +505,22 @@ class HomeCommandMixin:
         tool = self._ha_tool("ha_search")
         if tool is None:
             return [], [], True
-        result = tool.execute(
-            query=query,
-            domain_filter=domain,
-            area_filter=area or None,
-            exact_match=False,
-            limit=limit,
-            result_fields=_SEARCH_FIELDS,
+        result = self._executor.execute(
+            ToolCall(
+                id=f"ha_search_{domain}",
+                name="ha_search",
+                arguments=json.dumps(
+                    {
+                        "query": query,
+                        "domain_filter": domain,
+                        "area_filter": area or None,
+                        "exact_match": False,
+                        "limit": limit,
+                        "result_fields": _SEARCH_FIELDS,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
         )
         if not result.success:
             return [], [result], True

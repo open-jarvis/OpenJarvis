@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from openjarvis.core.events import EventBus, EventType  # noqa: E402
 from openjarvis.security.capabilities import CapabilityPolicy  # noqa: E402
 from openjarvis.server.api_routes import (  # noqa: E402
+    _memory_requester_namespace,
     include_all_routes,
     memory_index,
     memory_search,
@@ -53,6 +54,29 @@ def test_upload_namespace_allows_explicit_household_shared_namespace():
     )
 
     assert _upload_namespace(request) == "household:shared"
+
+
+@pytest.mark.parametrize(
+    "requester_id",
+    [
+        "household:shared",
+        "shared:family",
+        "synthetic:probe",
+        "process:scheduled",
+        "daemon:cron",
+        "worker:operative",
+    ],
+)
+def test_memory_namespace_rejects_shared_and_synthetic_principals(requester_id):
+    request = SimpleNamespace(
+        state=SimpleNamespace(requester_id=requester_id),
+        app=SimpleNamespace(state=SimpleNamespace(api_key="shared-key")),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        _memory_requester_namespace(request)  # type: ignore[arg-type]
+
+    assert exc.value.status_code == 403
 
 
 def test_shared_api_key_cannot_access_personal_chat():
@@ -292,6 +316,27 @@ class TestMemoryRoutes:
             == 403
         )
 
+    @pytest.mark.parametrize(
+        ("path", "payload"),
+        [
+            ("store", {"content": "must not persist"}),
+            ("index", {"path": "."}),
+        ],
+    )
+    def test_synthetic_principal_cannot_write_personal_memory(self, path, payload):
+        app = FastAPI()
+        include_all_routes(app)
+        app.state.api_key = "shared-key"
+
+        @app.middleware("http")
+        async def synthetic_identity(request, call_next):
+            request.state.requester_id = "synthetic:scheduled"
+            return await call_next(request)
+
+        client = TestClient(app)
+        resp = client.post(f"/v1/memory/{path}", json=payload)
+        assert resp.status_code == 403
+
 
 class TestMemorySQLiteFallback:
     """Regression: missing Rust acceleration must use the SQLite fallback."""
@@ -315,6 +360,7 @@ class TestMemorySQLiteFallback:
 
     def test_index_uses_sqlite_fallback(self, monkeypatch, tmp_path):
         (tmp_path / "note.txt").write_text("hello world some content here")
+        monkeypatch.setenv("OPENJARVIS_WORKSPACE", str(tmp_path))
         client = self._client(monkeypatch)
         resp = client.post("/v1/memory/index", json={"path": str(tmp_path)})
         assert resp.status_code == 200

@@ -176,6 +176,56 @@ class TestHomeAssistantReadRouting:
         assert result["engine"] == "home_assistant"
         assert result["tool_results"][0]["success"] is True
 
+    def test_exact_entity_read_receives_shared_deadline(self):
+        engine = _FakeEngine({"content": "stale model answer"})
+        captured: Dict[str, Any] = {}
+
+        class _FakeReadProxy:
+            spec = SimpleNamespace(name="ha_call_read_tool")
+
+            def execute(self, **params):
+                return ToolResult(
+                    tool_name="ha_call_read_tool",
+                    success=True,
+                    content=(
+                        '{"data":{"entity_id":"light.khnyvn_garage_light",'
+                        '"state":"off","friendly_name":"Garage Light"}}'
+                    ),
+                )
+
+        class _DeadlineExecutor:
+            def execute(self, call, timeout_override=None):
+                captured["call"] = call
+                captured["timeout_override"] = timeout_override
+                return ToolResult(
+                    tool_name="ha_call_read_tool",
+                    success=True,
+                    content=(
+                        '{"data":{"entity_id":"light.khnyvn_garage_light",'
+                        '"state":"off","friendly_name":"Garage Light"}}'
+                    ),
+                )
+
+        system = _FakeSystem(
+            engine=engine,
+            agent_name="none",
+            tools=[_FakeReadProxy()],
+        )
+        system.tool_executor = _DeadlineExecutor()
+
+        result = QueryOrchestrator(system).ask(
+            "מה מצב light.khnyvn_garage_light?",
+            context=False,
+            timeout=5.0,
+        )
+
+        assert engine.calls == []
+        assert captured["call"].name == "ha_call_read_tool"
+        override = captured["timeout_override"]
+        assert override is not None
+        assert 0 < override <= 5.0
+        assert result["engine"] == "home_assistant"
+
     def test_general_hebrew_on_devices_bypass_llm(self):
         engine = _FakeEngine({"content": "stale model answer"})
         calls: List[Dict[str, Any]] = []

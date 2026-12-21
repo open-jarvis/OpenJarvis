@@ -317,6 +317,30 @@ class TestExecuteTask:
         assert logs[0]["success"] == 1
         assert logs[0]["result"] == "result text"
 
+    def test_execute_marks_scheduled_lane(self, store):
+        mock_system = MagicMock()
+
+        def scheduled_lane_ask(*args, **kwargs):
+            from openjarvis.tools.request_context import get_execution_lane
+
+            return get_execution_lane()
+
+        mock_system.ask.side_effect = scheduled_lane_ask
+        sched = TaskScheduler(store, system=mock_system, poll_interval=1)
+        task = sched.create_task(
+            "scheduled lane",
+            "once",
+            "2026-01-01T00:00:00+00:00",
+            requester_id="alice",
+            chat_id="-111",
+        )
+
+        sched._execute_task(task)
+
+        logs = store.get_run_logs(task.id)
+        assert len(logs) == 1
+        assert logs[0]["result"] == "scheduled"
+
     def test_execute_without_system(self, store):
         sched = TaskScheduler(store, poll_interval=1)
         task = sched.create_task("dry run", "once", "2026-01-01T00:00:00+00:00")

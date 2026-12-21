@@ -19,8 +19,10 @@ from openjarvis.server.explicit_memory import (
     MAX_ENTRIES_PER_REQUESTER,
     ExplicitMemoryStore,
     MemoryEntry,
+    get_explicit_memory_action,
     guard_false_memory_claim,
     handle_memory_command,
+    is_explicit_memory_write_command,
     memory_context_for,
     unsupported_memory_intent_reply,
 )
@@ -49,6 +51,35 @@ UNUSABLE_REQUESTERS = [
     "telegram:user:None",
     "tele\ngram:user:1",
 ]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Remember that Paris is blue", True),
+        ("Actually, Paris is blue, not red", True),
+        ("What do you remember about Paris?", False),
+        ("Forget the Paris memory", False),
+        ("List my memories", False),
+    ],
+)
+def test_explicit_memory_write_marker_is_mutation_only(text, expected):
+    assert is_explicit_memory_write_command(text) is expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Remember that Paris is blue", "store"),
+        ("Actually, Paris is blue, not red", "correct"),
+        ("Forget the Paris memory", "forget"),
+        ("Forget all memories", "forget_bulk"),
+        ("What do you remember about Paris?", ""),
+        ("List my memories", ""),
+    ],
+)
+def test_explicit_memory_action_is_operation_specific(text, expected):
+    assert get_explicit_memory_action(text) == expected
 
 
 @pytest.fixture
@@ -380,7 +411,7 @@ def test_forget_without_match_says_nothing_found(store):
 
 def test_forget_ambiguous_asks_to_be_specific_and_deletes_nothing(store):
     _say(store, "תזכור שהכלב שלי נקרא רקס")
-    _say(store, "תזכור שהרופא של הכלב הוא ד\"ר כהן")
+    _say(store, 'תזכור שהרופא של הכלב הוא ד"ר כהן')
     reply = _say(store, "תשכח ש הכלב")
     assert "ולא מחקתי כלום" in reply
     assert "רקס" in reply and "כהן" in reply  # candidates are shown
@@ -930,9 +961,7 @@ def test_correction_that_raises_is_reported_without_success_wording(db_path):
     broken = _RaisingWriteStore(db_path)
     try:
         ExplicitMemoryStore.upsert(broken, ALICE, "my dog's name is Rex", "dog name")
-        reply = handle_memory_command(
-            "תתקן: הכלב שלי נקרא מקס", ALICE, store=broken
-        )
+        reply = handle_memory_command("תתקן: הכלב שלי נקרא מקס", ALICE, store=broken)
         # (Hebrew command, English fact stored: no match -> honest "nothing to correct")
         assert reply is not None and not SUCCESS_WORDS.search(reply)
         reply = handle_memory_command(
@@ -1391,7 +1420,7 @@ def test_role_markers_and_chat_tokens_are_stripped(store, stored):
     for marker in (*markers, "```"):
         assert marker not in body
     assert not re.search(r"(?i)(?:system|assistant|user)\s*:", body)
-    assert "\n" not in "".join(line[len('- note: "'):] for line in _note_lines(block))
+    assert "\n" not in "".join(line[len('- note: "') :] for line in _note_lines(block))
     assert len(_note_lines(block)) == 1  # embedded newlines cannot forge extra lines
 
 
@@ -2284,8 +2313,10 @@ def test_memory_claims_are_left_alone_when_something_was_stored(reply):
 )
 def test_cue_and_cueless_claims_get_the_same_honest_notice(reply):
     cueless = CUELESS_HE_USER if HEBREW.search(reply) else CUELESS_EN_USER
-    cued = ("תזכור ש" + CUELESS_HE_USER) if HEBREW.search(reply) else (
-        "remember that " + CUELESS_EN_USER
+    cued = (
+        ("תזכור ש" + CUELESS_HE_USER)
+        if HEBREW.search(reply)
+        else ("remember that " + CUELESS_EN_USER)
     )
     assert _guard(cueless, reply) == _guard(cued, reply)
 
@@ -2548,4 +2579,3 @@ def test_hebrew_remember_verbs_are_cues_even_when_the_fact_mentions_a_file():
     # שמור / תרשום stay subject to the object check: they also mean guard / write
     assert not explicit_memory._has_memory_cue("תשמור את הקובץ")
     assert not explicit_memory._has_memory_cue("תשמור על עצמך")
-

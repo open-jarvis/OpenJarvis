@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Iterator
@@ -30,6 +31,30 @@ _request_context_active: ContextVar[bool] = ContextVar(
     "openjarvis_request_context_active",
     default=False,
 )
+_execution_lane: ContextVar[str] = ContextVar(
+    "openjarvis_execution_lane",
+    default="",
+)
+_tool_cancel_event: ContextVar[object | None] = ContextVar(
+    "openjarvis_tool_cancel_event",
+    default=None,
+)
+_execution_deadline: ContextVar[float | None] = ContextVar(
+    "openjarvis_execution_deadline",
+    default=None,
+)
+_explicit_memory_write: ContextVar[bool] = ContextVar(
+    "openjarvis_explicit_memory_write",
+    default=False,
+)
+_explicit_memory_action: ContextVar[str] = ContextVar(
+    "openjarvis_explicit_memory_action",
+    default="",
+)
+_explicit_memory_fact: ContextVar[str] = ContextVar(
+    "openjarvis_explicit_memory_fact",
+    default="",
+)
 
 LOCAL_REQUESTER_ID = "rest:local"
 SHARED_HOUSEHOLD_REQUESTER_ID = "household:shared"
@@ -53,6 +78,133 @@ def get_owner_id() -> str:
 
 def get_shared_namespace() -> str:
     return str(_shared_namespace.get() or "").strip()
+
+
+def get_execution_lane() -> str:
+    """Return the explicit execution lane for the current request."""
+    lane = str(_execution_lane.get() or "").strip().lower()
+    return lane if lane in {"interactive", "scheduled"} else ""
+
+
+def get_execution_deadline() -> float | None:
+    """Return the earliest active wall-clock request deadline."""
+    return _execution_deadline.get()
+
+
+def is_explicit_memory_write() -> bool:
+    """Whether this request carries a server-verified explicit memory command."""
+    return bool(_explicit_memory_write.get())
+
+
+def set_explicit_memory_write(enabled: bool) -> object:
+    """Set the explicit-memory-write marker and return its context token."""
+    return _explicit_memory_write.set(bool(enabled))
+
+
+def reset_explicit_memory_write(token: object) -> None:
+    """Restore the explicit-memory-write marker from a context token."""
+    _explicit_memory_write.reset(token)
+
+
+def get_explicit_memory_action() -> str:
+    """Return the server-verified explicit-memory action, if any."""
+    return str(_explicit_memory_action.get() or "").strip().lower()
+
+
+def set_explicit_memory_action(action: str) -> object:
+    """Set the explicit-memory action and return its context token."""
+    normalized = str(action or "").strip().lower()
+    return _explicit_memory_action.set(
+        normalized
+        if normalized in {"store", "correct", "forget", "forget_bulk"}
+        else ""
+    )
+
+
+def reset_explicit_memory_action(token: object) -> None:
+    """Restore the explicit-memory action from a context token."""
+    _explicit_memory_action.reset(token)
+
+
+def get_explicit_memory_fact() -> str:
+    """Return the exact server-parsed fact authorized by the explicit command."""
+    return str(_explicit_memory_fact.get() or "").strip()
+
+
+def set_explicit_memory_fact(fact: str) -> object:
+    """Set the exact server-parsed explicit-memory fact for this request."""
+    return _explicit_memory_fact.set(str(fact or "").strip())
+
+
+def reset_explicit_memory_fact(token: object) -> None:
+    """Restore the explicit-memory fact from a context token."""
+    _explicit_memory_fact.reset(token)
+
+
+def set_execution_deadline(deadline: float | None) -> object:
+    """Set the active wall-clock deadline and return its context token."""
+    if deadline is None:
+        return _execution_deadline.set(None)
+    try:
+        normalized = float(deadline)
+    except (TypeError, ValueError):
+        normalized = 0.0
+    if normalized <= 0:
+        return _execution_deadline.set(None)
+    return _execution_deadline.set(normalized)
+
+
+def reset_execution_deadline(token: object) -> None:
+    """Restore the execution deadline from a context token."""
+    _execution_deadline.reset(token)
+
+
+@contextmanager
+def execution_deadline(timeout: float | None) -> Iterator[float | None]:
+    """Install the shared request deadline, preserving any earlier deadline."""
+    deadline: float | None = None
+    try:
+        timeout_value = float(timeout) if timeout is not None else None
+    except (TypeError, ValueError):
+        timeout_value = None
+    if timeout_value is not None and timeout_value > 0:
+        deadline = time.monotonic() + timeout_value
+
+    active_deadline = get_execution_deadline()
+    if active_deadline is not None:
+        deadline = (
+            active_deadline if deadline is None else min(active_deadline, deadline)
+        )
+
+    token = set_execution_deadline(deadline)
+    try:
+        yield get_execution_deadline()
+    finally:
+        reset_execution_deadline(token)
+
+
+def set_execution_lane(lane: str) -> None:
+    normalized = str(lane or "").strip().lower()
+    _execution_lane.set(
+        normalized if normalized in {"interactive", "scheduled"} else ""
+    )
+
+
+def is_interactive_lane() -> bool:
+    return get_execution_lane() == "interactive"
+
+
+def is_scheduled_lane() -> bool:
+    return get_execution_lane() == "scheduled"
+
+
+def get_tool_cancel_event() -> object | None:
+    """Return the cooperative cancellation event for the current tool call."""
+    return _tool_cancel_event.get()
+
+
+def set_tool_cancel_event(cancel_event: object | None) -> None:
+    _tool_cancel_event.set(cancel_event)
 
 
 def is_request_context_active() -> bool:
@@ -198,16 +350,66 @@ def request_context(
     correlation_id: str = "",
     owner_id: str = "",
     shared_namespace: str = "",
+    lane: str = "",
+    explicit_memory_write: bool = False,
+    explicit_memory_action: str = "",
+    explicit_memory_fact: str = "",
+    deadline_timeout: float | None = None,
 ) -> Iterator[None]:
+    normalized_lane = str(lane or "").strip().lower()
+    if normalized_lane not in {"interactive", "scheduled"}:
+        normalized_lane = str(_execution_lane.get() or "").strip().lower()
+    outer_lane = str(_execution_lane.get() or "").strip().lower()
+    if outer_lane and normalized_lane and outer_lane != normalized_lane:
+        raise RuntimeError("Execution lane conflicts with the active request context")
+
     active_token = _request_context_active.set(True)
     requester_token = _requester_id.set(str(requester_id or "").strip())
     chat_token = _chat_id.set(str(chat_id or "").strip())
     correlation_token = _correlation_id.set(str(correlation_id or "").strip())
     owner_token = _owner_id.set(str(owner_id or "").strip())
     shared_namespace_token = _shared_namespace.set(str(shared_namespace or "").strip())
+    lane_token = _execution_lane.set(
+        normalized_lane if normalized_lane in {"interactive", "scheduled"} else ""
+    )
+    explicit_memory_token = _explicit_memory_write.set(bool(explicit_memory_write))
+    explicit_action_token = _explicit_memory_action.set(
+        str(explicit_memory_action or "").strip().lower()
+        if str(explicit_memory_action or "").strip().lower()
+        in {"store", "correct", "forget", "forget_bulk"}
+        else ""
+    )
+    explicit_fact_token = _explicit_memory_fact.set(
+        str(explicit_memory_fact or "").strip()
+    )
+    deadline: float | None = None
+    try:
+        deadline_seconds = (
+            float(deadline_timeout) if deadline_timeout is not None else None
+        )
+    except (TypeError, ValueError):
+        deadline_seconds = None
+    if deadline_seconds is not None and deadline_seconds > 0:
+        deadline = time.monotonic() + deadline_seconds
+    active_deadline = _execution_deadline.get()
+    if active_deadline is not None:
+        deadline = (
+            active_deadline if deadline is None else min(active_deadline, deadline)
+        )
+    deadline_context_token = _execution_deadline.set(deadline)
+    # Preserve a cancellation event installed by an outer request context.
+    # Nested context managers must not silently detach child tools from the
+    # outer 300-second Telegram/REST cancellation boundary.
+    cancel_token = _tool_cancel_event.set(_tool_cancel_event.get())
     try:
         yield
     finally:
+        _execution_deadline.reset(deadline_context_token)
+        _explicit_memory_fact.reset(explicit_fact_token)
+        _explicit_memory_action.reset(explicit_action_token)
+        _explicit_memory_write.reset(explicit_memory_token)
+        _tool_cancel_event.reset(cancel_token)
+        _execution_lane.reset(lane_token)
         _shared_namespace.reset(shared_namespace_token)
         _owner_id.reset(owner_token)
         _correlation_id.reset(correlation_token)

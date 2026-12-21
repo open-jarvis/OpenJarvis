@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -88,6 +89,7 @@ class TestSchema:
             "channel_update_receipts",
             "channel_notification_deliveries",
             "channel_delivery_ledger",
+            "channel_request_jobs",
         } <= tables
 
     def test_reopening_is_idempotent_and_keeps_rows(self, db_path):
@@ -102,6 +104,68 @@ class TestSchema:
         assert row is not None and row["state"] == "reply_generated"
         second.close()
         third.close()
+
+    def test_pending_notification_process_is_rebound_on_reopen(self, db_path):
+        first = SessionStore(db_path=str(db_path))
+        assert first.queue_notification(
+            "restart:notification",
+            "telegram",
+            CHAT,
+            "restart-safe",
+            requester_id=REQUESTER,
+            owner_id=REQUESTER,
+            process_id="process:999999",
+        )
+        first.close()
+
+        second = SessionStore(db_path=str(db_path))
+        row = second._db.execute(
+            "SELECT process_id FROM channel_notification_deliveries "
+            "WHERE dedup_key = ?",
+            ("restart:notification",),
+        ).fetchone()
+        assert row is not None
+        assert row["process_id"] == f"process:{os.getpid()}"
+        assert second.mark_notification_status(
+            "restart:notification",
+            "sent",
+            process_id=f"process:{os.getpid()}",
+        )
+        second.close()
+
+    def test_notification_claim_is_scoped_to_one_process(self, db_path):
+        store = SessionStore(db_path=str(db_path))
+        assert store.queue_notification(
+            "claim:notification",
+            "telegram",
+            CHAT,
+            "claim-safe",
+            requester_id=REQUESTER,
+            owner_id=REQUESTER,
+            process_id="process:first",
+        )
+        store._db.execute(
+            "UPDATE channel_notification_deliveries "
+            "SET process_id = ? WHERE dedup_key = ?",
+            ("process:first", "claim:notification"),
+        )
+        store._db.commit()
+
+        assert store.claim_notification(
+            "claim:notification",
+            "process:first",
+            requester_id=REQUESTER,
+            owner_id=REQUESTER,
+            recipient=CHAT,
+        )
+        assert not store.claim_notification(
+            "claim:notification",
+            "process:second",
+            requester_id=REQUESTER,
+            owner_id=REQUESTER,
+            recipient=CHAT,
+        )
+        store.close()
 
     def test_database_without_the_ledger_is_upgraded_in_place(self, db_path):
         """The live DB predates the ledger: opening it adds the table and loses
@@ -328,9 +392,7 @@ class TestTransitions:
         assert store.get_delivery("tg-open") is not None
         assert store.get_delivery("tg-new") is not None
 
-    def test_a_recycled_update_id_after_the_receipt_window_is_a_new_update(
-        self, store
-    ):
+    def test_a_recycled_update_id_after_the_receipt_window_is_a_new_update(self, store):
         begin(store)
         drive(store, ["processing", "reply_generated", "send_attempted", "delivered"])
         # Inside the duplicate window the same id is still a duplicate ...

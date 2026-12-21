@@ -56,6 +56,12 @@ class TestMCPClient:
         for t in tools:
             assert "properties" in t.parameters
 
+    def test_list_tools_propagate_annotation_metadata(self, client):
+        client.initialize()
+        tools = client.list_tools()
+        calculator = next(t for t in tools if t.name == "calculator")
+        assert calculator.metadata.get("readOnlyHint") is True
+
     def test_call_tool_calculator(self, client):
         result = client.call_tool("calculator", {"expression": "10 + 5"})
         assert result["isError"] is False

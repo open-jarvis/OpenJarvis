@@ -23,6 +23,118 @@ def manager():
         mgr.close()
 
 
+@pytest.mark.parametrize(
+    ("raw_timeout", "expected"),
+    [
+        (30.0, 30.0),
+        (120.0, 120.0),
+        (600.0, 120.0),
+        (0.0, 120.0),
+        (-1.0, 120.0),
+        (float("nan"), 120.0),
+        (float("inf"), 120.0),
+        ("invalid", 120.0),
+        (True, 120.0),
+        (False, 120.0),
+    ],
+)
+def test_managed_agent_timeout_is_bounded(raw_timeout, expected):
+    from openjarvis.server.agent_manager_routes import _managed_agent_timeout
+
+    assert _managed_agent_timeout(raw_timeout) == expected
+
+
+@pytest.mark.parametrize(
+    ("config_value", "expected"),
+    [
+        (600.0, 120.0),
+        ("invalid", 120.0),
+        (-1.0, 120.0),
+        (True, 120.0),
+        (False, 120.0),
+        ({"seconds": 30}, 120.0),
+        ([30], 120.0),
+    ],
+)
+def test_managed_agent_config_timeout_resolves_to_120(config_value, expected):
+    from openjarvis.server.agent_manager_routes import (
+        _managed_agent_timeout_for_agent,
+    )
+
+    assert (
+        _managed_agent_timeout_for_agent({"config": {"timeout": config_value}})
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    "agent_record",
+    [
+        {"config": None},
+        {"config": "not-a-mapping"},
+        {"config": ["not", "a", "mapping"]},
+        {"config": 42},
+        {"config": {"timeout": True}},
+        {"config": {"timeout": False}},
+        {"config": {"timeout": {"seconds": 30}}},
+        {"config": {"timeout_seconds": {"seconds": 30}}},
+        SimpleNamespace(config=[]),
+        SimpleNamespace(config={"timeout": True}),
+    ],
+)
+def test_managed_agent_malformed_config_defaults_to_120(agent_record):
+    from openjarvis.server.agent_manager_routes import (
+        _managed_agent_timeout_for_agent,
+    )
+
+    assert _managed_agent_timeout_for_agent(agent_record) == 120.0
+
+
+def test_managed_agent_remaining_budget_is_absolute(monkeypatch):
+    from openjarvis.server import agent_manager_routes as amr
+
+    monkeypatch.setattr(
+        amr.time,
+        "monotonic",
+        lambda: 70.0,
+    )
+    assert amr._managed_agent_remaining_timeout(100.0) == 30.0
+    monkeypatch.setattr(
+        amr.time,
+        "monotonic",
+        lambda: 101.0,
+    )
+    assert amr._managed_agent_remaining_timeout(100.0) == 0.0
+
+
+def test_managed_agent_absolute_deadline_uses_outer_short_deadline(monkeypatch):
+    from openjarvis.server import agent_manager_routes as amr
+    from openjarvis.tools.request_context import request_context
+
+    monkeypatch.setattr(amr.time, "monotonic", lambda: 100.0)
+    with request_context(deadline_timeout=10.0):
+        deadline = amr._managed_agent_absolute_deadline(120.0)
+
+    assert deadline == 110.0
+
+
+def test_managed_agent_remaining_budget_uses_outer_short_deadline(monkeypatch):
+    from openjarvis.server import agent_manager_routes as amr
+    from openjarvis.tools.request_context import (
+        reset_execution_deadline,
+        set_execution_deadline,
+    )
+
+    monkeypatch.setattr(amr.time, "monotonic", lambda: 105.0)
+    deadline_token = set_execution_deadline(110.0)
+    try:
+        remaining = amr._managed_agent_remaining_timeout(120.0)
+    finally:
+        reset_execution_deadline(deadline_token)
+
+    assert remaining == 5.0
+
+
 try:
     from fastapi.testclient import TestClient
 
@@ -394,6 +506,7 @@ class TestAgentManagerRoutes:
         from openjarvis.agents import executor as executor_module
 
         captured = []
+        captured_ticks = []
 
         class _CapturingExecutor:
             def __init__(self, **kwargs):
@@ -403,7 +516,7 @@ class TestAgentManagerRoutes:
                 captured.append(system)
 
             def execute_tick(self, *args, **kwargs):
-                pass
+                captured_ticks.append(kwargs)
 
         policy = object()
         limiter = object()
@@ -431,6 +544,175 @@ class TestAgentManagerRoutes:
         assert len(captured) == 1
         assert captured[0].capability_policy is policy
         assert captured[0].rate_limiter is limiter
+        assert len(captured_ticks) == 1
+        assert captured_ticks[0]["requester_id"] == "rest:local"
+        assert captured_ticks[0]["owner_id"] == "rest:local"
+        assert captured_ticks[0]["chat_id"] == "rest:rest:local"
+        assert captured_ticks[0]["correlation_id"]
+
+    @pytest.mark.parametrize("route_kind", ["run", "immediate"])
+    def test_expired_outer_deadline_blocks_direct_executor(
+        self,
+        manager,
+        monkeypatch,
+        route_kind,
+    ):
+        import time
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from openjarvis.agents import executor as executor_module
+        from openjarvis.server.agent_manager_routes import (
+            create_agent_manager_router,
+        )
+        from openjarvis.tools.request_context import (
+            request_context,
+            reset_execution_deadline,
+            set_execution_deadline,
+        )
+
+        executor_constructed = []
+
+        class _MustNotConstructExecutor:
+            def __init__(self, **kwargs):
+                executor_constructed.append(True)
+
+            def set_system(self, system):
+                pass
+
+            def execute_tick(self, *args, **kwargs):
+                pass
+
+        app = FastAPI()
+        app.state.engine = MagicMock()
+        app.state.model = "test-model"
+        app.state.config = None
+        app.state.bus = None
+        for router in create_agent_manager_router(manager):
+            app.include_router(router)
+
+        @app.middleware("http")
+        async def expired_request_context(request, call_next):
+            with request_context(
+                requester_id="rest:local",
+                chat_id="rest:rest:local",
+                correlation_id="expired-direct",
+                owner_id="rest:local",
+                lane="interactive",
+            ):
+                deadline_token = set_execution_deadline(time.monotonic() - 1.0)
+                try:
+                    return await call_next(request)
+                finally:
+                    reset_execution_deadline(deadline_token)
+
+        monkeypatch.setattr(
+            executor_module,
+            "AgentExecutor",
+            _MustNotConstructExecutor,
+        )
+        monkeypatch.setattr(
+            "openjarvis.server.agent_manager_routes._start_managed_worker",
+            lambda state, target, **kwargs: target(),
+        )
+
+        client = TestClient(app)
+        agent = manager.create_agent(
+            name=f"expired-direct-{route_kind}",
+            agent_type="simple",
+        )
+        if route_kind == "run":
+            response = client.post(f"/v1/managed-agents/{agent['id']}/run")
+        else:
+            response = client.post(
+                f"/v1/managed-agents/{agent['id']}/messages",
+                json={
+                    "content": "now",
+                    "mode": "immediate",
+                    "stream": False,
+                },
+            )
+
+        assert response.status_code == 200
+        assert executor_constructed == []
+
+    @pytest.mark.parametrize("route_kind", ["run", "immediate"])
+    def test_setup_delay_blocks_direct_executor(
+        self,
+        manager,
+        monkeypatch,
+        route_kind,
+    ):
+        import time
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from openjarvis.agents import executor as executor_module
+        from openjarvis.server import agent_manager_routes as amr
+        from openjarvis.server.agent_manager_routes import (
+            create_agent_manager_router,
+        )
+
+        executor_calls = []
+
+        class _DelayedSetupExecutor:
+            def __init__(self, **kwargs):
+                pass
+
+            def set_system(self, system):
+                pass
+
+            def execute_tick(self, *args, **kwargs):
+                executor_calls.append(kwargs)
+
+        def _slow_system_setup(*args, **kwargs):
+            time.sleep(0.05)
+            return SimpleNamespace(
+                capability_policy=None,
+                rate_limiter=None,
+            )
+
+        app = FastAPI()
+        app.state.engine = MagicMock()
+        app.state.model = "test-model"
+        app.state.config = None
+        app.state.bus = None
+        for router in create_agent_manager_router(manager):
+            app.include_router(router)
+
+        monkeypatch.setattr(amr, "_make_lightweight_system", _slow_system_setup)
+        monkeypatch.setattr(
+            executor_module,
+            "AgentExecutor",
+            _DelayedSetupExecutor,
+        )
+        monkeypatch.setattr(
+            "openjarvis.server.agent_manager_routes._start_managed_worker",
+            lambda state, target, **kwargs: target(),
+        )
+
+        client = TestClient(app)
+        agent = manager.create_agent(
+            name=f"delayed-direct-{route_kind}",
+            agent_type="simple",
+            config={"timeout": 0.001},
+        )
+        if route_kind == "run":
+            response = client.post(f"/v1/managed-agents/{agent['id']}/run")
+        else:
+            response = client.post(
+                f"/v1/managed-agents/{agent['id']}/messages",
+                json={
+                    "content": "now",
+                    "mode": "immediate",
+                    "stream": False,
+                },
+            )
+
+        assert response.status_code == 200
+        assert executor_calls == []
 
 
 def test_run_agent_concurrent_returns_409(tmp_path):
@@ -519,6 +801,699 @@ class TestAgentManagerStreaming:
         assert len(data_lines) > 0
         # Last data line must be [DONE]
         assert data_lines[-1].strip() == "data: [DONE]"
+
+    def test_generic_stream_passes_remaining_budget(
+        self,
+        manager,
+        stream_client,
+        _mock_engine,
+    ):
+        from openjarvis.engine._stubs import StreamChunk
+
+        captured = {}
+
+        async def _capturing_stream_full(messages, *, model, **kwargs):
+            captured["timeout"] = kwargs.get("timeout")
+            yield StreamChunk(content="ok")
+            yield StreamChunk(finish_reason="stop")
+
+        _mock_engine.stream_full = _capturing_stream_full
+        agent = manager.create_agent(
+            name="bounded-stream",
+            agent_type="simple",
+            config={"timeout": 600},
+        )
+
+        resp = stream_client.post(
+            f"/v1/managed-agents/{agent['id']}/messages",
+            json={"content": "hello", "stream": True},
+        )
+
+        assert resp.status_code == 200
+        assert captured["timeout"] is not None
+        assert 0 < captured["timeout"] <= 120.0
+
+    def test_generic_stream_timeout_exception_is_reported(
+        self,
+        manager,
+        stream_client,
+        _mock_engine,
+    ):
+        import httpx
+
+        from openjarvis.engine._base import EngineConnectionError
+        from openjarvis.engine._stubs import StreamChunk
+
+        async def _timeout_stream_full(messages, *, model, **kwargs):
+            try:
+                raise httpx.ReadTimeout("read timed out")
+            except httpx.ReadTimeout as exc:
+                raise EngineConnectionError("managed agent engine timed out") from exc
+            yield StreamChunk(content="unreachable")
+
+        _mock_engine.stream_full = _timeout_stream_full
+        agent = manager.create_agent(
+            name="timeout-stream",
+            agent_type="simple",
+            config={"timeout": 600},
+        )
+
+        resp = stream_client.post(
+            f"/v1/managed-agents/{agent['id']}/messages",
+            json={"content": "hello", "stream": True},
+        )
+
+        assert resp.status_code == 200
+        assert "timed out" in resp.text.lower()
+        assert '"timed_out": true' in resp.text.lower()
+
+    def test_generic_stream_falls_back_when_engine_rejects_timeout(
+        self,
+        manager,
+        stream_client,
+        _mock_engine,
+    ):
+        from openjarvis.engine._stubs import StreamChunk
+
+        captured = {}
+
+        async def _capturing_stream_full(
+            messages,
+            *,
+            model,
+            temperature=None,
+            max_tokens=None,
+        ):
+            captured["called"] = True
+            yield StreamChunk(content="ok")
+            yield StreamChunk(finish_reason="stop")
+
+        _mock_engine.stream_full = _capturing_stream_full
+        agent = manager.create_agent(
+            name="generic-stream-no-timeout",
+            agent_type="simple",
+            config={"timeout": 30},
+        )
+
+        resp = stream_client.post(
+            f"/v1/managed-agents/{agent['id']}/messages",
+            json={"content": "hello", "stream": True},
+        )
+
+        assert resp.status_code == 200
+        assert captured["called"] is True
+
+    @pytest.mark.asyncio
+    async def test_generic_stream_propagates_remaining_budget_to_tool(
+        self,
+        monkeypatch,
+    ):
+        import time
+
+        from openjarvis.core.types import ToolResult
+        from openjarvis.engine._stubs import StreamChunk
+        from openjarvis.server import agent_manager_routes as amr
+
+        captured = {}
+
+        class _ToolCallingEngine:
+            def __init__(self):
+                self.calls = 0
+
+            async def stream_full(self, messages, *, model, **kwargs):
+                self.calls += 1
+                captured.setdefault("engine_timeout", kwargs.get("timeout"))
+                if self.calls == 1:
+                    yield StreamChunk(
+                        tool_calls=[
+                            {
+                                "index": 0,
+                                "id": "call-probe",
+                                "function": {
+                                    "name": "probe",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                        finish_reason="tool_calls",
+                    )
+                else:
+                    yield StreamChunk(content="done")
+                    yield StreamChunk(finish_reason="stop")
+
+        class _CapturingToolExecutor:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def begin_session(self, messages):
+                pass
+
+            def execute(self, tool_call, timeout_override=None):
+                captured["tool_timeout"] = timeout_override
+                return ToolResult(
+                    tool_name=tool_call.name,
+                    content="ok",
+                    success=True,
+                )
+
+        engine = _ToolCallingEngine()
+        toolkit = SimpleNamespace(
+            openai_specs=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "probe",
+                        "description": "probe",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+            instances=[],
+            by_name={"probe": object()},
+            mcp_clients=[],
+            close=lambda: None,
+        )
+        monkeypatch.setattr(amr, "resolve_agent_tools", lambda *a, **k: toolkit)
+        monkeypatch.setattr(
+            amr,
+            "_get_or_create_memory_backend",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "openjarvis.tools._stubs.ToolExecutor",
+            _CapturingToolExecutor,
+        )
+
+        manager = MagicMock()
+        manager.list_messages.return_value = []
+        manager.add_learning_log.return_value = None
+        manager.mark_message_delivered.return_value = None
+        app_state = SimpleNamespace(
+            config=None,
+            model="test-model",
+            engine=engine,
+            bus=None,
+            memory_backend=None,
+        )
+        response = await amr._stream_managed_agent(
+            manager=manager,
+            agent_record={
+                "id": "tool-budget",
+                "name": "Tool budget",
+                "agent_type": "simple",
+                "config": {
+                    "timeout": 600,
+                    "mcp_tools": False,
+                    "max_turns": 3,
+                },
+            },
+            user_content="use probe",
+            message_id="message-tool-budget",
+            engine=engine,
+            bus=None,
+            app_state=app_state,
+            requester_id="rest:local",
+            owner_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="correlation-tool-budget",
+            request_deadline=time.monotonic() + 120.0,
+        )
+
+        async for _ in response.body_iterator:
+            pass
+
+        assert captured["engine_timeout"] is not None
+        assert 0 < captured["engine_timeout"] <= 120.0
+        assert captured["tool_timeout"] is not None
+        assert 0 < captured["tool_timeout"] <= captured["engine_timeout"]
+
+    @pytest.mark.asyncio
+    async def test_direct_stream_falls_back_when_engine_and_tool_reject_timeout(
+        self,
+        monkeypatch,
+    ):
+        from openjarvis.core.types import ToolResult
+        from openjarvis.engine._stubs import StreamChunk
+        from openjarvis.server import agent_manager_routes as amr
+
+        captured = {"engine": 0, "tool": 0}
+
+        class _ToolCallingEngine:
+            def __init__(self):
+                self.calls = 0
+
+            async def stream_full(
+                self,
+                messages,
+                *,
+                model,
+                temperature=None,
+                max_tokens=None,
+                tools=None,
+            ):
+                captured["engine"] += 1
+                self.calls += 1
+                if self.calls == 1:
+                    yield StreamChunk(
+                        tool_calls=[
+                            {
+                                "index": 0,
+                                "id": "call-fallback",
+                                "function": {
+                                    "name": "fallback_probe",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                        finish_reason="tool_calls",
+                    )
+                else:
+                    yield StreamChunk(content="done")
+                    yield StreamChunk(finish_reason="stop")
+
+        class _FallbackToolExecutor:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def begin_session(self, messages):
+                pass
+
+            def execute(self, tool_call):
+                captured["tool"] += 1
+                return ToolResult(
+                    tool_name=tool_call.name,
+                    content="ok",
+                    success=True,
+                )
+
+        engine = _ToolCallingEngine()
+        toolkit = SimpleNamespace(
+            openai_specs=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "fallback_probe",
+                        "description": "fallback probe",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+            instances=[],
+            by_name={"fallback_probe": object()},
+            mcp_clients=[],
+            close=lambda: None,
+        )
+        monkeypatch.setattr(amr, "resolve_agent_tools", lambda *a, **k: toolkit)
+        monkeypatch.setattr(
+            amr,
+            "_get_or_create_memory_backend",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "openjarvis.tools._stubs.ToolExecutor",
+            _FallbackToolExecutor,
+        )
+
+        manager = MagicMock()
+        manager.list_messages.return_value = []
+        manager.add_learning_log.return_value = None
+        manager.mark_message_delivered.return_value = None
+        app_state = SimpleNamespace(
+            config=None,
+            model="test-model",
+            engine=engine,
+            bus=None,
+            memory_backend=None,
+        )
+        response = await amr._stream_managed_agent(
+            manager=manager,
+            agent_record={
+                "id": "direct-stream-fallback",
+                "name": "Direct stream fallback",
+                "agent_type": "simple",
+                "config": {
+                    "timeout": 30,
+                    "mcp_tools": False,
+                    "max_turns": 3,
+                },
+            },
+            user_content="use fallback",
+            message_id="message-direct-fallback",
+            engine=engine,
+            bus=None,
+            app_state=app_state,
+            requester_id="rest:local",
+            owner_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="correlation-direct-fallback",
+        )
+
+        async for _ in response.body_iterator:
+            pass
+
+        assert captured["engine"] == 2
+        assert captured["tool"] == 1
+
+    @pytest.mark.asyncio
+    async def test_post_deadline_stream_does_not_call_engine(self, monkeypatch):
+        import time
+
+        from openjarvis.engine._stubs import StreamChunk
+        from openjarvis.server import agent_manager_routes as amr
+
+        class _ExpiredEngine:
+            def __init__(self):
+                self.calls = 0
+
+            async def stream_full(self, messages, *, model, **kwargs):
+                self.calls += 1
+                yield StreamChunk(content="should-not-run")
+                yield StreamChunk(finish_reason="stop")
+
+        engine = _ExpiredEngine()
+        toolkit = SimpleNamespace(
+            openai_specs=[],
+            instances=[],
+            by_name={},
+            mcp_clients=[],
+            close=lambda: None,
+        )
+        monkeypatch.setattr(amr, "resolve_agent_tools", lambda *a, **k: toolkit)
+        monkeypatch.setattr(
+            amr,
+            "_get_or_create_memory_backend",
+            lambda *a, **k: None,
+        )
+        manager = MagicMock()
+        manager.list_messages.return_value = []
+        manager.mark_message_delivered.return_value = None
+        app_state = SimpleNamespace(
+            config=None,
+            model="test-model",
+            engine=engine,
+            bus=None,
+            memory_backend=None,
+        )
+        response = await amr._stream_managed_agent(
+            manager=manager,
+            agent_record={
+                "id": "expired-stream",
+                "name": "Expired stream",
+                "agent_type": "simple",
+                "config": {"timeout": 600, "mcp_tools": False},
+            },
+            user_content="hello",
+            message_id="message-expired",
+            engine=engine,
+            bus=None,
+            app_state=app_state,
+            requester_id="rest:local",
+            owner_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="correlation-expired",
+            request_deadline=time.monotonic() - 1.0,
+        )
+
+        chunks = [chunk async for chunk in response.body_iterator]
+
+        assert engine.calls == 0
+        assert any("deadline reached" in chunk for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_engine_acceptance_setup_delay_blocks_stream_call(
+        self,
+        monkeypatch,
+    ):
+        import time
+
+        from openjarvis.engine._stubs import StreamChunk
+        from openjarvis.server import agent_manager_routes as amr
+
+        class _DelayedEngine:
+            def __init__(self):
+                self.calls = 0
+
+            async def stream_full(self, messages, *, model, **kwargs):
+                self.calls += 1
+                yield StreamChunk(content="should-not-run")
+                yield StreamChunk(finish_reason="stop")
+
+        def _delayed_acceptance(*args, **kwargs):
+            time.sleep(0.05)
+            return True
+
+        engine = _DelayedEngine()
+        toolkit = SimpleNamespace(
+            openai_specs=[],
+            instances=[],
+            by_name={},
+            mcp_clients=[],
+            close=lambda: None,
+        )
+        monkeypatch.setattr(amr, "_managed_agent_accepts_timeout", _delayed_acceptance)
+        monkeypatch.setattr(amr, "resolve_agent_tools", lambda *a, **k: toolkit)
+        monkeypatch.setattr(
+            amr,
+            "_get_or_create_memory_backend",
+            lambda *a, **k: None,
+        )
+
+        manager = MagicMock()
+        manager.list_messages.return_value = []
+        manager.mark_message_delivered.return_value = None
+        app_state = SimpleNamespace(
+            config=None,
+            model="test-model",
+            engine=engine,
+            bus=None,
+            memory_backend=None,
+        )
+        response = await amr._stream_managed_agent(
+            manager=manager,
+            agent_record={
+                "id": "delayed-engine-stream",
+                "name": "Delayed engine stream",
+                "agent_type": "simple",
+                "config": {"timeout": 0.001, "mcp_tools": False},
+            },
+            user_content="hello",
+            message_id="message-delayed-engine",
+            engine=engine,
+            bus=None,
+            app_state=app_state,
+            requester_id="rest:local",
+            owner_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="correlation-delayed-engine",
+            request_deadline=time.monotonic() + 0.001,
+        )
+
+        chunks = [chunk async for chunk in response.body_iterator]
+
+        assert engine.calls == 0
+        assert any("deadline reached" in chunk for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_direct_run_acceptance_setup_delay_blocks_run(
+        self,
+        monkeypatch,
+    ):
+        import time
+
+        from openjarvis.server import agent_manager_routes as amr
+
+        run_calls = []
+
+        class _DelayedDeepResearchAgent:
+            def __init__(self, *args, **kwargs):
+                self._executor = SimpleNamespace(
+                    execute=lambda *a, **k: None,
+                )
+
+            def run(self, *args, **kwargs):
+                run_calls.append(kwargs)
+                return SimpleNamespace(
+                    content="should-not-run",
+                    metadata={"timed_out": False},
+                )
+
+        def _delayed_acceptance(*args, **kwargs):
+            time.sleep(0.05)
+            return True
+
+        monkeypatch.setattr(
+            "openjarvis.agents.deep_research.DeepResearchAgent",
+            _DelayedDeepResearchAgent,
+        )
+        monkeypatch.setattr(amr, "_managed_agent_accepts_timeout", _delayed_acceptance)
+        monkeypatch.setattr(
+            "openjarvis.server.agent_manager_routes._start_managed_worker",
+            lambda state, target, **kwargs: target(),
+        )
+
+        toolkit = SimpleNamespace(
+            openai_specs=[],
+            instances=[object()],
+            by_name={},
+            mcp_clients=[],
+            close=lambda: None,
+        )
+        monkeypatch.setattr(amr, "resolve_agent_tools", lambda *a, **k: toolkit)
+        monkeypatch.setattr(
+            amr,
+            "_get_or_create_memory_backend",
+            lambda *a, **k: None,
+        )
+
+        manager = MagicMock()
+        manager.list_messages.return_value = []
+        manager.mark_message_delivered.return_value = None
+        manager.add_learning_log.return_value = None
+        app_state = SimpleNamespace(
+            config=None,
+            model="test-model",
+            engine=MagicMock(),
+            bus=None,
+            memory_backend=None,
+        )
+        response = await amr._stream_managed_agent(
+            manager=manager,
+            agent_record={
+                "id": "delayed-direct-run",
+                "name": "Delayed direct run",
+                "agent_type": "deep_research",
+                "config": {"timeout": 0.001, "mcp_tools": False},
+            },
+            user_content="hello",
+            message_id="message-delayed-direct-run",
+            engine=app_state.engine,
+            bus=None,
+            app_state=app_state,
+            requester_id="rest:local",
+            owner_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="correlation-delayed-direct-run",
+            request_deadline=time.monotonic() + 0.001,
+        )
+
+        chunks = [chunk async for chunk in response.body_iterator]
+
+        assert run_calls == []
+        assert any("timed out" in chunk.lower() for chunk in chunks)
+
+    @pytest.mark.asyncio
+    async def test_outer_expired_stream_calls_no_engine_or_tool(self, monkeypatch):
+        import time
+
+        from openjarvis.core.types import ToolResult
+        from openjarvis.engine._stubs import StreamChunk
+        from openjarvis.server import agent_manager_routes as amr
+        from openjarvis.tools.request_context import (
+            request_context,
+            reset_execution_deadline,
+            set_execution_deadline,
+        )
+
+        class _ExpiredEngine:
+            def __init__(self):
+                self.calls = 0
+
+            async def stream_full(self, messages, *, model, **kwargs):
+                self.calls += 1
+                yield StreamChunk(
+                    tool_calls=[
+                        {
+                            "index": 0,
+                            "id": "call-expired",
+                            "function": {
+                                "name": "expired_probe",
+                                "arguments": "{}",
+                            },
+                        }
+                    ],
+                    finish_reason="tool_calls",
+                )
+
+        class _NeverRunToolExecutor:
+            def __init__(self, *args, **kwargs):
+                self.calls = 0
+
+            def begin_session(self, messages):
+                pass
+
+            def execute(self, tool_call, timeout_override=None):
+                self.calls += 1
+                return ToolResult(
+                    tool_name=tool_call.name,
+                    content="should-not-run",
+                    success=False,
+                )
+
+        tool_executor = _NeverRunToolExecutor()
+        engine = _ExpiredEngine()
+        toolkit = SimpleNamespace(
+            openai_specs=[],
+            instances=[],
+            by_name={"expired_probe": object()},
+            mcp_clients=[],
+            close=lambda: None,
+        )
+        monkeypatch.setattr(amr, "resolve_agent_tools", lambda *a, **k: toolkit)
+        monkeypatch.setattr(
+            amr,
+            "_get_or_create_memory_backend",
+            lambda *a, **k: None,
+        )
+        monkeypatch.setattr(
+            "openjarvis.tools._stubs.ToolExecutor",
+            lambda *a, **k: tool_executor,
+        )
+
+        manager = MagicMock()
+        manager.list_messages.return_value = []
+        manager.mark_message_delivered.return_value = None
+        app_state = SimpleNamespace(
+            config=None,
+            model="test-model",
+            engine=engine,
+            bus=None,
+            memory_backend=None,
+        )
+
+        with request_context(
+            requester_id="rest:local",
+            chat_id="rest:rest:local",
+            correlation_id="correlation-outer-expired",
+            owner_id="rest:local",
+            lane="interactive",
+        ):
+            deadline_token = set_execution_deadline(time.monotonic() - 1.0)
+            try:
+                response = await amr._stream_managed_agent(
+                    manager=manager,
+                    agent_record={
+                        "id": "outer-expired-stream",
+                        "name": "Outer expired stream",
+                        "agent_type": "simple",
+                        "config": {"timeout": 120, "mcp_tools": False},
+                    },
+                    user_content="hello",
+                    message_id="message-outer-expired",
+                    engine=engine,
+                    bus=None,
+                    app_state=app_state,
+                    requester_id="rest:local",
+                    owner_id="rest:local",
+                    chat_id="rest:rest:local",
+                    correlation_id="correlation-outer-expired",
+                )
+                chunks = [chunk async for chunk in response.body_iterator]
+            finally:
+                reset_execution_deadline(deadline_token)
+
+        assert engine.calls == 0
+        assert tool_executor.calls == 0
+        assert any("deadline reached" in chunk for chunk in chunks)
 
     def test_send_message_stream_real_tokens(self, manager, stream_client):
         """Content arrives as real tokens, not word-burst after completion."""
@@ -982,3 +1957,69 @@ class TestLightweightSystemEngineResolution:
         assert results == [backend] * 8
         assert runtime.memory_backend is backend
         assert runtime._owns_memory_backend is True
+
+
+def test_preloaded_mcp_tools_apply_read_only_filter(monkeypatch, tmp_path):
+    from openjarvis.core.types import ToolResult
+    from openjarvis.server import agent_manager_routes as amr
+    from openjarvis.tools._stubs import BaseTool, ToolSpec
+
+    class _PreloadedTool(BaseTool):
+        def __init__(self, name: str) -> None:
+            self.tool_id = name
+            self._name = name
+
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name=self._name,
+                description="preloaded",
+                metadata={
+                    "_openjarvis_source": "mcp",
+                    "_openjarvis_mcp_server": "homeassistant",
+                },
+            )
+
+        def execute(self, **params):
+            return ToolResult(tool_name=self._name, content="ok")
+
+    cfg = SimpleNamespace(
+        tools=SimpleNamespace(
+            mcp=SimpleNamespace(
+                enabled=True,
+                servers=json.dumps(
+                    [
+                        {
+                            "name": "homeassistant",
+                            "url": "http://localhost:8123/api/mcp",
+                            "read_only": True,
+                        }
+                    ]
+                ),
+            )
+        ),
+        _config_dir=tmp_path,
+    )
+    monkeypatch.setattr(
+        "openjarvis.core.config.load_config",
+        lambda: cfg,
+    )
+    monkeypatch.setattr(
+        "openjarvis.core.config.resolve_mcp_servers",
+        lambda blob, config_dir: json.loads(blob),
+    )
+
+    app_state = SimpleNamespace(
+        mcp_tools=[
+            _PreloadedTool("ha_search"),
+            _PreloadedTool("ha_call_write_tool"),
+        ],
+        _managed_runtime_stopping=False,
+        _mcp_read_only_server_names={"homeassistant"},
+    )
+
+    openai_tools, adapters = amr._get_mcp_tools_locked(app_state)
+    names = [item["function"]["name"] for item in openai_tools]
+
+    assert names == ["ha_search"]
+    assert set(adapters) == {"ha_search"}

@@ -202,6 +202,42 @@ class TestOpenAICompatHealth:
             assert engine.health() is False
 
 
+def test_generate_per_call_timeout_reaches_http_request() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["timeout"] = request.extensions["timeout"]
+        body = request.read()
+        seen["body"] = __import__("json").loads(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {},
+                "model": "m",
+            },
+        )
+
+    engine = VLLMEngine(host="http://testhost:8000", timeout=180.0)
+    engine._client.close()
+    engine._client = httpx.Client(
+        base_url=engine._host,
+        timeout=180.0,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        result = engine.generate(
+            [Message(role=Role.USER, content="Hello")],
+            model="m",
+            timeout=0.05,
+        )
+        assert result["content"] == "ok"
+        assert seen["timeout"]["read"] == 0.05
+        assert "timeout" not in seen["body"]
+    finally:
+        engine._client.close()
+
+
 @requires_respx
 class TestOpenAICompatStream:
     @pytest.mark.asyncio
@@ -292,6 +328,25 @@ class TestStreamIsAsyncAndBounded:
         # HARDENED: the configured timeout was APPLIED to the request. Deleting
         # ``timeout=self._timeout`` from ``_make_async_client`` drops this to httpx's
         # 5.0s default and fails the assertion.
+        assert seen["timeout"]["read"] == 0.05
+
+    @pytest.mark.asyncio
+    async def test_stream_per_call_timeout_reaches_request(self) -> None:
+        seen: dict = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["timeout"] = request.extensions["timeout"]
+            raise httpx.ReadTimeout("deadline", request=request)
+
+        engine = VLLMEngine(host="http://localhost:8000", timeout=180.0)
+        engine._async_transport = httpx.MockTransport(handler)
+        with pytest.raises(EngineConnectionError):
+            async for _ in engine.stream(
+                [Message(role=Role.USER, content="Hello")],
+                model="m",
+                timeout=0.05,
+            ):
+                pass
         assert seen["timeout"]["read"] == 0.05
 
     @pytest.mark.asyncio

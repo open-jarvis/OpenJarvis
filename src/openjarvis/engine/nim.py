@@ -83,6 +83,17 @@ class NIMEngine(InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> Dict[str, Any]:
+        request_timeout = kwargs.pop("timeout", None)
+        try:
+            request_timeout = (
+                float(request_timeout)
+                if request_timeout is not None
+                else float(self._timeout)
+            )
+        except (TypeError, ValueError):
+            request_timeout = float(self._timeout)
+        if request_timeout <= 0:
+            request_timeout = float(self._timeout)
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages_to_dicts(messages),
@@ -95,7 +106,12 @@ class NIMEngine(InferenceEngine):
             payload["tool_choice"] = "auto"
         try:
             url = f"{self._api_prefix}/chat/completions"
-            resp = self._client.post(url, json=payload, headers=self._get_headers())
+            resp = self._client.post(
+                url,
+                json=payload,
+                headers=self._get_headers(),
+                timeout=request_timeout,
+            )
             resp.raise_for_status()
         except (httpx.ConnectError, httpx.TimeoutException) as exc:
             raise EngineConnectionError(
@@ -154,6 +170,17 @@ class NIMEngine(InferenceEngine):
         max_tokens: int = 1024,
         **kwargs: Any,
     ) -> AsyncIterator[str]:
+        request_timeout = kwargs.pop("timeout", None)
+        try:
+            request_timeout = (
+                float(request_timeout)
+                if request_timeout is not None
+                else float(self._timeout)
+            )
+        except (TypeError, ValueError):
+            request_timeout = float(self._timeout)
+        if request_timeout <= 0:
+            request_timeout = float(self._timeout)
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages_to_dicts(messages),
@@ -168,7 +195,7 @@ class NIMEngine(InferenceEngine):
             url = f"{self._api_prefix}/chat/completions"
             async with httpx.AsyncClient(
                 base_url=self._host,
-                timeout=self._timeout,
+                timeout=request_timeout,
                 headers=self._get_headers(),
             ) as client:
                 async with client.stream("POST", url, json=payload) as resp:
@@ -212,6 +239,17 @@ class NIMEngine(InferenceEngine):
     ) -> AsyncIterator["StreamChunk"]:
         """Yield StreamChunks with content, tool_calls, and finish_reason."""
         msg_dicts = messages_to_dicts(messages)
+        request_timeout = kwargs.pop("timeout", None)
+        try:
+            request_timeout = (
+                float(request_timeout)
+                if request_timeout is not None
+                else float(self._timeout)
+            )
+        except (TypeError, ValueError):
+            request_timeout = float(self._timeout)
+        if request_timeout <= 0:
+            request_timeout = float(self._timeout)
         payload: Dict[str, Any] = {
             "model": model,
             "messages": msg_dicts,
@@ -226,7 +264,7 @@ class NIMEngine(InferenceEngine):
             url = f"{self._api_prefix}/chat/completions"
             async with httpx.AsyncClient(
                 base_url=self._host,
-                timeout=self._timeout,
+                timeout=request_timeout,
                 headers=self._get_headers(),
             ) as client:
                 async with client.stream("POST", url, json=payload) as resp:

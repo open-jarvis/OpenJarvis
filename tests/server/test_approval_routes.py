@@ -173,7 +173,7 @@ class TestListPendingApprovals:
         )
         action = client.get("/v1/approvals/pending").json()["actions"][0]
         assert action["action_type"] == "calendar_create"
-        assert action["description"] == "Create meeting event"
+        assert action["description"].startswith("Execute calendar_create with payload")
         assert action["tier"] == TIER_LOW
         assert action["status"] == STATUS_PENDING
 
@@ -212,7 +212,9 @@ class TestListPendingApprovals:
         resp = client.get("/v1/approvals/pending")
         body = resp.json()
         assert body["count"] == 1
-        assert body["actions"][0]["description"] == "Live action"
+        assert body["actions"][0]["description"].startswith(
+            "Execute file_write with payload"
+        )
 
     def test_timestamps_are_strings(self, client, approval_store):
         _queue(approval_store)
@@ -319,9 +321,7 @@ class TestApproveAction:
         )
 
         # A plain failure is "uncertain": the side effect may have happened.
-        assert approval_store.fail_execution(
-            action_id, requester_id=TEST_REQUESTER_ID
-        )
+        assert approval_store.fail_execution(action_id, requester_id=TEST_REQUESTER_ID)
 
         assert approval_store.get_action(action_id).status == STATUS_UNCERTAIN
         assert not approval_store.claim_action(
@@ -331,9 +331,7 @@ class TestApproveAction:
             action_id, requester_id=TEST_REQUESTER_ID
         )
 
-    def test_ttl_expiry_during_execution_is_uncertain_not_expired(
-        self, approval_store
-    ):
+    def test_ttl_expiry_during_execution_is_uncertain_not_expired(self, approval_store):
         action_id = _queue(approval_store)
         assert approval_store.claim_action(
             action_id, STATUS_APPROVED, requester_id=TEST_REQUESTER_ID
@@ -351,9 +349,7 @@ class TestApproveAction:
 
         # The lease was already taken, so the side effect may have run:
         # "expired" would wrongly imply that nothing happened.
-        assert approval_store.fail_execution(
-            action_id, requester_id=TEST_REQUESTER_ID
-        )
+        assert approval_store.fail_execution(action_id, requester_id=TEST_REQUESTER_ID)
         assert approval_store.get_action(action_id).status == STATUS_UNCERTAIN
 
     def test_completed_execution_is_not_expired_by_ttl(self, approval_store):

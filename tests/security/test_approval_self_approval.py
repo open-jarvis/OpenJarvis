@@ -33,15 +33,22 @@ def store(tmp_path):
 
 
 def _queue(store: ApprovalStore, **kwargs):
-    return store.queue_action(
+    action = store.queue_action(
         action_type="homeassistant_unlock",
         description="unlock door",
         payload={"entity_id": "lock.front"},
         permission_key="ha:unlock",
         tier=TIER_HIGH,
         requester_id=kwargs.pop("requester_id", OWNER),
+        chat_id="chat-a",
         **kwargs,
     )
+    store.present_action(
+        action.id,
+        requester_id=action.requester_id,
+        chat_id="chat-a",
+    )
+    return action
 
 
 def _executor(store, run):
@@ -102,11 +109,23 @@ def test_agent_drops_human_only_tools(store) -> None:
 
 def test_human_reply_approves_once_and_cannot_be_replayed(store) -> None:
     action = _queue(store)
-    first = parse_approval_response(f"approve {action.id}", store, requester_id=OWNER)
+    first = parse_approval_response(
+        f"approve {action.id}",
+        store,
+        requester_id=OWNER,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
+    )
     assert [d["id"] for d in first] == [action.id]
     assert store.get_action(action.id).status == STATUS_APPROVED
 
-    again = parse_approval_response(f"approve {action.id}", store, requester_id=OWNER)
+    again = parse_approval_response(
+        f"approve {action.id}",
+        store,
+        requester_id=OWNER,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
+    )
     assert again == []
 
     assert store.claim_for_execution(action.id, requester_id=OWNER) is True
@@ -115,16 +134,34 @@ def test_human_reply_approves_once_and_cannot_be_replayed(store) -> None:
 
 def test_other_requester_cannot_decide_or_execute(store) -> None:
     action = _queue(store)
-    assert parse_approval_response(f"yes {action.id}", store, requester_id=OTHER) == []
+    assert parse_approval_response(
+        f"yes {action.id}",
+        store,
+        requester_id=OTHER,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
+    ) == []
     assert store.get_action(action.id).status == STATUS_PENDING
 
-    parse_approval_response(f"yes {action.id}", store, requester_id=OWNER)
+    parse_approval_response(
+        f"yes {action.id}",
+        store,
+        requester_id=OWNER,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
+    )
     assert store.claim_for_execution(action.id, requester_id=OTHER) is False
 
 
 def test_expired_approval_is_rejected(store) -> None:
     action = _queue(store, ttl_minutes=0)
-    assert parse_approval_response(f"yes {action.id}", store, requester_id=OWNER) == []
+    assert parse_approval_response(
+        f"yes {action.id}",
+        store,
+        requester_id=OWNER,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
+    ) == []
     assert store.get_action(action.id).status == STATUS_EXPIRED
 
 
@@ -158,8 +195,19 @@ def test_tampered_payload_is_not_executed(store) -> None:
 
 def test_audit_trail_records_lifecycle_and_rejections(store) -> None:
     action = _queue(store)
-    parse_approval_response(f"yes {action.id}", store, requester_id=OTHER)
-    store.claim_action(action.id, STATUS_APPROVED, requester_id=OWNER)
+    parse_approval_response(
+        f"yes {action.id}",
+        store,
+        requester_id=OTHER,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
+    )
+    store.claim_action(
+        action.id,
+        STATUS_APPROVED,
+        requester_id=OWNER,
+        chat_id="chat-a",
+    )
     store.claim_for_execution(action.id, requester_id=OWNER)
     store.complete_execution(action.id, requester_id=OWNER)
     store.claim_for_execution(action.id, requester_id=OWNER)
@@ -167,6 +215,7 @@ def test_audit_trail_records_lifecycle_and_rejections(store) -> None:
     events = [e["event"] for e in store.list_audit(action.id)]
     assert events == [
         "queued",
+        "presented",
         "approved",
         "executing",
         "executed",

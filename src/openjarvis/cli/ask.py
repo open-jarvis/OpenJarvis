@@ -542,6 +542,7 @@ def _run_agent(
             system_prompt_config=config.system_prompt,
             skill_catalog_xml=skill_catalog_xml,
             skill_few_shot_examples=skill_few_shot_examples,
+            include_private_persona=True,
         )
 
     agent = agent_cls(engine, model_name, **agent_kwargs)
@@ -602,10 +603,28 @@ def _run_agent(
     try:
         from openjarvis.tools.request_context import request_context
 
+        try:
+            from openjarvis.server.explicit_memory import (
+                get_explicit_memory_action,
+                get_explicit_memory_fact,
+                is_explicit_memory_write_command,
+            )
+
+            explicit_memory_action = get_explicit_memory_action(query_text)
+            explicit_memory_write = is_explicit_memory_write_command(query_text)
+            explicit_memory_fact = get_explicit_memory_fact(query_text)
+        except Exception:
+            explicit_memory_write = False
+            explicit_memory_action = ""
+            explicit_memory_fact = ""
+
         with request_context(
             requester_id="rest:local",
             chat_id="rest:rest:local",
             correlation_id=uuid.uuid4().hex,
+            explicit_memory_write=explicit_memory_write,
+            explicit_memory_action=explicit_memory_action,
+            explicit_memory_fact=explicit_memory_fact,
         ):
             if trace_store is not None:
                 from openjarvis.traces.collector import TraceCollector
@@ -1267,10 +1286,28 @@ def ask(
     try:
         from openjarvis.tools.request_context import request_context
 
+        try:
+            from openjarvis.server.explicit_memory import (
+                get_explicit_memory_action,
+                get_explicit_memory_fact,
+                is_explicit_memory_write_command,
+            )
+
+            explicit_memory_action = get_explicit_memory_action(query_text)
+            explicit_memory_write = is_explicit_memory_write_command(query_text)
+            explicit_memory_fact = get_explicit_memory_fact(query_text)
+        except Exception:
+            explicit_memory_write = False
+            explicit_memory_action = ""
+            explicit_memory_fact = ""
+
         with request_context(
             requester_id="rest:local",
             chat_id="rest:rest:local",
             correlation_id=uuid.uuid4().hex,
+            explicit_memory_write=explicit_memory_write,
+            explicit_memory_action=explicit_memory_action,
+            explicit_memory_fact=explicit_memory_fact,
         ):
             with console.status("[bold green]Generating...[/bold green]"):
                 result = engine.generate(

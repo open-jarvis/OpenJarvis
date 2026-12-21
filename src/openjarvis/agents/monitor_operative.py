@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any, List, Optional
 
 from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
@@ -185,6 +186,19 @@ class MonitorOperativeAgent(ToolUsingAgent):
         context: Optional[AgentContext] = None,
         **kwargs: Any,
     ) -> AgentResult:
+        from openjarvis.tools.request_context import execution_deadline
+
+        with execution_deadline(kwargs.get("timeout")) as deadline:
+            request_kwargs = dict(kwargs)
+            request_kwargs["_execution_deadline"] = deadline
+            return self._run_impl(input, context, **request_kwargs)
+
+    def _run_impl(
+        self,
+        input: str,
+        context: Optional[AgentContext] = None,
+        **kwargs: Any,
+    ) -> AgentResult:
         """Execute the agent on *input* with the configured strategies."""
         self._emit_turn_start(input)
 
@@ -218,8 +232,8 @@ class MonitorOperativeAgent(ToolUsingAgent):
             sys_parts.append(f"\n## Previous State\n{previous_state}")
 
         system_prompt = "\n\n".join(sys_parts) if sys_parts else None
-        # Honor SOUL.md / MEMORY.md / USER.md persona files like `jarvis ask`,
-        # appended so the monitor's own instructions are preserved (#376).
+        # Append authorized SOUL persona content. Private MEMORY/USER content
+        # remains gated by the prompt builder's requester/lane policy.
         system_prompt = self._apply_persona(system_prompt)
 
         # 3. Load session history
@@ -251,18 +265,64 @@ class MonitorOperativeAgent(ToolUsingAgent):
             "completion_tokens": 0,
             "total_tokens": 0,
         }
+        deadline = kwargs.get("_execution_deadline")
+        overall_timeout = kwargs.get("timeout")
+        try:
+            timeout_seconds = (
+                float(overall_timeout) if overall_timeout is not None else 0.0
+            )
+        except (TypeError, ValueError):
+            timeout_seconds = 0.0
+
+        def _remaining_timeout() -> float:
+            if deadline is None:
+                return 0.0
+            return max(0.0, float(deadline) - time.monotonic())
+
+        def _deadline_reached() -> bool:
+            return deadline is not None and time.monotonic() >= float(deadline)
+
+        def _timeout_result() -> AgentResult:
+            return AgentResult(
+                content=(
+                    f"I couldn't finish within {timeout_seconds:.0f} seconds."
+                    if timeout_seconds > 0
+                    else "I couldn't finish before the shared request deadline."
+                ),
+                tool_results=all_tool_results,
+                turns=turns,
+                metadata={
+                    "timed_out": True,
+                    "timeout_seconds": timeout_seconds,
+                },
+            )
 
         for _turn in range(self._max_turns):
             turns += 1
+            if _deadline_reached():
+                return _timeout_result()
 
             gen_kwargs: dict[str, Any] = {}
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
-            request_timeout = kwargs.get("timeout")
-            if request_timeout is not None:
-                gen_kwargs["timeout"] = request_timeout
+            if deadline is not None:
+                remaining = _remaining_timeout()
+                if remaining <= 0:
+                    return _timeout_result()
+                gen_kwargs["timeout"] = remaining
+            else:
+                request_timeout = kwargs.get("timeout")
+                if request_timeout is not None:
+                    gen_kwargs["timeout"] = request_timeout
 
-            result = self._generate(messages, **gen_kwargs)
+            try:
+                result = self._generate(messages, **gen_kwargs)
+            except Exception as exc:
+                from openjarvis.agents._utility_commands import is_timeout_error
+
+                if deadline is not None and is_timeout_error(exc):
+                    return _timeout_result()
+                raise
             usage = result.get("usage", {})
             for k in total_usage:
                 total_usage[k] += usage.get(k, 0)
@@ -339,7 +399,13 @@ class MonitorOperativeAgent(ToolUsingAgent):
                             else ""
                         ),
                     )
-                    tool_result = self._executor.execute(tc)
+                    remaining = _remaining_timeout()
+                    if deadline is not None and remaining <= 0:
+                        return _timeout_result()
+                    tool_result = self._executor.execute(
+                        tc,
+                        timeout_override=remaining if deadline is not None else None,
+                    )
                     all_tool_results.append(tool_result)
                     observation_content = self._compress_observation(
                         tool_result.content
@@ -359,6 +425,8 @@ class MonitorOperativeAgent(ToolUsingAgent):
                     messages,
                     **gen_kwargs,
                 )
+                if result.get("_continuation_timed_out"):
+                    return _timeout_result()
                 raw_tool_calls = result.get("tool_calls", [])
                 if not raw_tool_calls:
                     break
@@ -412,7 +480,13 @@ class MonitorOperativeAgent(ToolUsingAgent):
                         )
                         continue
 
-                tool_result = self._executor.execute(tc)
+                remaining = _remaining_timeout()
+                if deadline is not None and remaining <= 0:
+                    return _timeout_result()
+                tool_result = self._executor.execute(
+                    tc,
+                    timeout_override=remaining if deadline is not None else None,
+                )
                 all_tool_results.append(tool_result)
 
                 # Track explicit state storage
@@ -636,6 +710,18 @@ class MonitorOperativeAgent(ToolUsingAgent):
           and store structured data.
         - ``none``: Do nothing.
         """
+        try:
+            from openjarvis.tools.request_context import (
+                is_explicit_memory_write,
+                is_scheduled_lane,
+            )
+
+            if is_scheduled_lane():
+                return
+            if not is_explicit_memory_write():
+                return
+        except Exception:
+            return
         if self._memory_extraction == "none":
             return
         if not self._memory_backend:
@@ -864,11 +950,20 @@ class MonitorOperativeAgent(ToolUsingAgent):
             return
         state_key = f"monitor_operative:{self._operator_id}:state"
         try:
-            summary = content[:1000]
-            from openjarvis.tools.request_context import get_requester_id
+            from openjarvis.tools.request_context import (
+                get_requester_id,
+                is_explicit_memory_write,
+                is_scheduled_lane,
+                is_shared_personal_principal,
+            )
 
+            if is_scheduled_lane():
+                return
+            if not is_explicit_memory_write():
+                return
+            summary = content[:1000]
             namespace = get_requester_id() or "rest:local"
-            if namespace.startswith("rest:key:"):
+            if is_shared_personal_principal(namespace):
                 return
             self._memory_backend.store(
                 state_key,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple
@@ -34,6 +35,10 @@ class SystemPromptBuilder:
         skill_catalog_xml: Optional[str] = None,
         skill_few_shot: Optional[List[str]] = None,
         skill_few_shot_examples: Optional[List[str]] = None,
+        include_private_persona: Optional[bool] = None,
+        requester_id: str = "",
+        lane: str = "",
+        owner_id: str = "",
     ) -> None:
         self._agent_template = agent_template
         _mf = memory_files_config or MemoryFilesConfig()
@@ -48,13 +53,20 @@ class SystemPromptBuilder:
             self._skill_few_shot = list(skill_few_shot_examples)
         else:
             self._skill_few_shot = list(skill_few_shot or [])
+        self._include_private_persona = include_private_persona
+        self._requester_id = str(requester_id or "").strip()
+        self._lane = str(lane or "").strip().lower()
+        self._owner_id = str(owner_id or "").strip()
         self._frozen_prefix: Optional[str] = None
         self._frozen_sections: Optional[list[PromptSection]] = None
+        self._frozen_cache_key: Optional[tuple] = None
+        self._frozen_cache_lock = threading.RLock()
 
     def build(self) -> str:
-        if self._frozen_prefix is None:
-            self._frozen_prefix = self._build_frozen_prefix()
-        parts = [self._frozen_prefix]
+        with self._frozen_cache_lock:
+            self._ensure_frozen_cache()
+            frozen_prefix = self._frozen_prefix
+        parts = [frozen_prefix]
         time_section = self.current_time_section()
         if time_section:
             parts.append(f"\n\n{time_section}" if self._frozen_prefix else time_section)
@@ -77,7 +89,8 @@ class SystemPromptBuilder:
 
     def sections(self) -> list[PromptSection]:
         """Return prompt sections with lightweight cache/debug metadata."""
-        sections = [*self._get_frozen_sections()]
+        with self._frozen_cache_lock:
+            sections = [*self._get_frozen_sections()]
         time_section = self.current_time_section()
         if time_section:
             sections.append(
@@ -109,9 +122,57 @@ class SystemPromptBuilder:
         return sections
 
     def _get_frozen_sections(self) -> list[PromptSection]:
-        if self._frozen_sections is None:
-            self._frozen_sections = self._build_frozen_sections()
-        return self._frozen_sections
+        self._ensure_frozen_cache()
+        return self._frozen_sections or []
+
+    def _frozen_cache_key_value(self) -> tuple:
+        """Scope the frozen persona cache to the current authorization context."""
+        authorized = self._private_persona_authorized()
+        try:
+            from openjarvis.tools.request_context import (
+                get_execution_lane,
+                get_owner_id,
+                get_requester_id,
+                get_shared_namespace,
+                is_request_context_active,
+            )
+
+            live = is_request_context_active()
+            live_requester = str(get_requester_id() or "").strip()
+            live_lane = str(get_execution_lane() or "").strip().lower()
+            live_owner = str(get_owner_id() or "").strip()
+            live_shared_namespace = str(get_shared_namespace() or "").strip()
+        except Exception:
+            live = False
+            live_requester = ""
+            live_lane = ""
+
+        requester = live_requester or self._requester_id
+        lane = live_lane or self._lane
+        owner = live_owner or self._owner_id
+        return (
+            authorized,
+            live,
+            requester,
+            lane,
+            owner,
+            live_shared_namespace,
+        )
+
+    def _ensure_frozen_cache(self) -> None:
+        """Rebuild frozen sections when requester/authority scope changes."""
+        with self._frozen_cache_lock:
+            cache_key = self._frozen_cache_key_value()
+            if (
+                self._frozen_cache_key == cache_key
+                and self._frozen_sections is not None
+            ):
+                return
+            frozen_sections = self._build_frozen_sections()
+            frozen_prefix = "\n\n".join(section.content for section in frozen_sections)
+            self._frozen_sections = frozen_sections
+            self._frozen_prefix = frozen_prefix
+            self._frozen_cache_key = cache_key
 
     def _persona_sections(self) -> list[str]:
         """The SOUL / MEMORY / USER sections (no agent template, no skills)."""
@@ -122,19 +183,119 @@ class SystemPromptBuilder:
         )
         if soul:
             sections.append(f"## Agent Persona\n\n{soul}")
-        memory = self._load_file(
-            self._mf_config.memory_path,
-            self._sp_config.memory_max_chars,
-        )
-        if memory:
-            sections.append(f"## Agent Memory\n\n{memory}")
-        user = self._load_file(
-            self._mf_config.user_path,
-            self._sp_config.user_max_chars,
-        )
-        if user:
-            sections.append(f"## User Profile\n\n{user}")
+        if self._private_persona_authorized():
+            memory = self._load_file(
+                self._mf_config.memory_path,
+                self._sp_config.memory_max_chars,
+            )
+            if memory:
+                sections.append(f"## Agent Memory\n\n{memory}")
+            user = self._load_file(
+                self._mf_config.user_path,
+                self._sp_config.user_max_chars,
+            )
+            if user:
+                sections.append(f"## User Profile\n\n{user}")
         return sections
+
+    def _private_persona_authorized(self) -> bool:
+        """Fail closed unless private memory/profile is in an authorized context."""
+        explicit = self._include_private_persona
+        try:
+            from openjarvis.tools.request_context import (
+                get_execution_lane,
+                get_owner_id,
+                get_requester_id,
+                get_shared_namespace,
+                is_request_context_active,
+                is_shared_personal_principal,
+                is_synthetic_principal,
+            )
+
+            live = is_request_context_active()
+            live_requester = str(get_requester_id() or "").strip()
+            live_lane = str(get_execution_lane() or "").strip().lower()
+            live_owner = str(get_owner_id() or "").strip()
+            live_shared_namespace = str(get_shared_namespace() or "").strip()
+        except Exception:
+            live = False
+            live_requester = ""
+            live_lane = ""
+            live_owner = ""
+            live_shared_namespace = ""
+
+        static_requester = self._requester_id
+        if static_requester:
+            if static_requester != "rest:local":
+                return False
+            if live and live_requester and live_requester != "rest:local":
+                return False
+
+        requester = live_requester or self._requester_id
+        lane = live_lane or self._lane
+        owner = live_owner or self._owner_id
+        shared_namespace = live_shared_namespace
+        if lane == "scheduled":
+            return False
+        try:
+            if requester and (
+                is_shared_personal_principal(requester)
+                or is_synthetic_principal(requester)
+            ):
+                return False
+            if owner and (
+                is_shared_personal_principal(owner) or is_synthetic_principal(owner)
+            ):
+                return False
+        except Exception:
+            if requester:
+                normalized = requester.lower()
+                if (
+                    normalized.startswith("rest:key:")
+                    or normalized.startswith("synthetic:")
+                    or normalized.startswith("process:")
+                    or normalized.startswith("daemon:")
+                    or normalized.startswith("worker:")
+                    or normalized.startswith(
+                        ("shared:", "household:", "rest:shared:", "namespace:shared:")
+                    )
+                ):
+                    return False
+            if owner:
+                normalized_owner = owner.lower()
+                if (
+                    normalized_owner.startswith("rest:key:")
+                    or normalized_owner.startswith("synthetic:")
+                    or normalized_owner.startswith("process:")
+                    or normalized_owner.startswith("daemon:")
+                    or normalized_owner.startswith("worker:")
+                    or normalized_owner.startswith(
+                        ("shared:", "household:", "rest:shared:", "namespace:shared:")
+                    )
+                ):
+                    return False
+        if shared_namespace:
+            normalized_shared_namespace = shared_namespace.lower()
+            if normalized_shared_namespace in {
+                "shared",
+                "rest:shared",
+                "namespace:shared",
+                "household:shared",
+            } or normalized_shared_namespace.startswith(
+                ("shared:", "household:", "rest:shared:", "namespace:shared:")
+            ):
+                return False
+        if explicit is False:
+            return False
+        if explicit is True:
+            if live and requester and requester != "rest:local":
+                return False
+            if live:
+                return requester == "rest:local"
+            return requester == "rest:local" or not requester
+        if live:
+            return requester == "rest:local"
+        return False
 
     def persona_sections(self) -> str:
         """Just the SOUL / MEMORY / USER persona, joined.
@@ -218,20 +379,21 @@ class SystemPromptBuilder:
             path_str=self._mf_config.soul_path,
             max_chars=self._sp_config.soul_max_chars,
         )
-        self._append_file_section(
-            sections=sections,
-            name="memory",
-            heading="Agent Memory",
-            path_str=self._mf_config.memory_path,
-            max_chars=self._sp_config.memory_max_chars,
-        )
-        self._append_file_section(
-            sections=sections,
-            name="user",
-            heading="User Profile",
-            path_str=self._mf_config.user_path,
-            max_chars=self._sp_config.user_max_chars,
-        )
+        if self._private_persona_authorized():
+            self._append_file_section(
+                sections=sections,
+                name="memory",
+                heading="Agent Memory",
+                path_str=self._mf_config.memory_path,
+                max_chars=self._sp_config.memory_max_chars,
+            )
+            self._append_file_section(
+                sections=sections,
+                name="user",
+                heading="User Profile",
+                path_str=self._mf_config.user_path,
+                max_chars=self._sp_config.user_max_chars,
+            )
         return sections
 
     def _append_file_section(

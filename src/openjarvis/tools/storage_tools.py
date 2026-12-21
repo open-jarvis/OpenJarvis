@@ -29,6 +29,73 @@ def _memory_requester_namespace(tool_name: str) -> tuple[str | None, ToolResult 
         )
 
 
+def _scheduled_memory_write_blocked(tool_name: str) -> ToolResult | None:
+    """Fail closed if a scheduled task tries to mutate persistent memory."""
+    try:
+        from openjarvis.tools.request_context import is_scheduled_lane
+
+        if is_scheduled_lane():
+            return ToolResult(
+                tool_name=tool_name,
+                content=(
+                    "Scheduled tasks cannot mutate persistent memory. "
+                    "Use an interactive explicit memory command."
+                ),
+                success=False,
+            )
+    except Exception:
+        return ToolResult(
+            tool_name=tool_name,
+            content="Could not verify execution lane; persistent memory write denied.",
+            success=False,
+        )
+    return None
+
+
+def _implicit_memory_write_blocked(
+    tool_name: str,
+    content: str = "",
+) -> ToolResult | None:
+    """Require a server-verified explicit-memory command for model writes."""
+    try:
+        from openjarvis.tools.request_context import (
+            get_explicit_memory_action,
+            get_explicit_memory_fact,
+            is_explicit_memory_write,
+        )
+
+        action = get_explicit_memory_action()
+        if not is_explicit_memory_write() or action not in {"store", "correct"}:
+            return ToolResult(
+                tool_name=tool_name,
+                content=(
+                    "Persistent memory writes require a server-verified "
+                    "explicit memory command."
+                ),
+                success=False,
+            )
+        fact = get_explicit_memory_fact()
+        if fact:
+            normalized_fact = " ".join(fact.lower().split())
+            normalized_content = " ".join(str(content or "").lower().split())
+            if normalized_content != normalized_fact:
+                return ToolResult(
+                    tool_name=tool_name,
+                    content=(
+                        "Memory write content does not match the exact "
+                        "server-verified explicit-memory fact."
+                    ),
+                    success=False,
+                )
+    except Exception:
+        return ToolResult(
+            tool_name=tool_name,
+            content="Could not verify explicit-memory authorization; write denied.",
+            success=False,
+        )
+    return None
+
+
 @ToolRegistry.register("memory_store")
 class MemoryStoreTool(BaseTool):
     """MCP-exposed tool: store content into memory backend."""
@@ -64,6 +131,15 @@ class MemoryStoreTool(BaseTool):
         namespace, identity_error = _memory_requester_namespace("memory_store")
         if identity_error is not None:
             return identity_error
+        lane_error = _scheduled_memory_write_blocked("memory_store")
+        if lane_error is not None:
+            return lane_error
+        explicit_error = _implicit_memory_write_blocked(
+            "memory_store",
+            str(params.get("content", "")),
+        )
+        if explicit_error is not None:
+            return explicit_error
         if self._backend is None:
             return ToolResult(
                 tool_name="memory_store",
@@ -319,6 +395,12 @@ class MemoryIndexTool(BaseTool):
         namespace, identity_error = _memory_requester_namespace("memory_index")
         if identity_error is not None:
             return identity_error
+        lane_error = _scheduled_memory_write_blocked("memory_index")
+        if lane_error is not None:
+            return lane_error
+        explicit_error = _implicit_memory_write_blocked("memory_index")
+        if explicit_error is not None:
+            return explicit_error
         if self._backend is None:
             return ToolResult(
                 tool_name="memory_index",
@@ -341,8 +423,28 @@ class MemoryIndexTool(BaseTool):
         try:
             from pathlib import Path
 
+            from openjarvis.security.file_policy import (
+                get_workspace_roots,
+                is_path_within_workspace,
+                is_sensitive_file,
+            )
             from openjarvis.tools.storage.chunking import ChunkConfig
             from openjarvis.tools.storage.ingest import ingest_path
+
+            target = Path(path).expanduser().resolve()
+            roots = get_workspace_roots()
+            if not is_path_within_workspace(target, roots):
+                return ToolResult(
+                    tool_name="memory_index",
+                    content=("Path is outside the allowed workspace directories."),
+                    success=False,
+                )
+            if target.is_file() and is_sensitive_file(target):
+                return ToolResult(
+                    tool_name="memory_index",
+                    content="Refusing to index a sensitive file.",
+                    success=False,
+                )
 
             chunk_size = params.get("chunk_size", 512)
             chunk_overlap = params.get("chunk_overlap", 64)
@@ -350,7 +452,11 @@ class MemoryIndexTool(BaseTool):
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
             )
-            chunks = ingest_path(Path(path), config=chunk_cfg)
+            chunks = ingest_path(
+                target,
+                config=chunk_cfg,
+                workspace_roots=roots,
+            )
             stored = 0
             for chunk in chunks:
                 self._backend.store(

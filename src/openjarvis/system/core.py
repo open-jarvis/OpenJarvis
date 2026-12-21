@@ -302,7 +302,7 @@ class JarvisSystem:
                         context=False,
                         agent=_system.agent_name,
                         prior_messages=prior_msgs,
-                        timeout=60.0,
+                        timeout=120.0,
                         requester_id=channel_principal,
                         chat_id=channel_chat_id,
                         correlation_id=str(
@@ -315,7 +315,7 @@ class JarvisSystem:
                         cm.content,
                         context=False,
                         prior_messages=prior_msgs,
-                        timeout=60.0,
+                        timeout=120.0,
                         requester_id=channel_principal,
                         chat_id=channel_chat_id,
                         correlation_id=str(
@@ -323,9 +323,29 @@ class JarvisSystem:
                         ),
                     )
                     reply = result.get("content", "")
-            except Exception:
+            except Exception as exc:
                 logger.exception("Channel message handler error")
-                reply = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
+                try:
+                    from openjarvis.agents._utility_commands import is_timeout_error
+
+                    timed_out = is_timeout_error(exc)
+                except Exception:
+                    timed_out = False
+                if timed_out:
+                    import re
+
+                    hebrew = bool(re.search(r"[א-ת]", cm.content))
+                    reply = (
+                        "לא הספקתי לסיים בתוך 120 שניות. "
+                        "נסה שוב, או נסח את הבקשה בקצרה."
+                        if hebrew
+                        else (
+                            "I couldn't finish within 120 seconds. "
+                            "Please try again or ask more briefly."
+                        )
+                    )
+                else:
+                    reply = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
 
             if not str(reply or "").strip():
                 reply = "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"

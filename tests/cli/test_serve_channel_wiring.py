@@ -305,6 +305,20 @@ class TestWireChannelErrorHandling:
         sent_content = mock_channel.send.call_args[0][1]
         assert sent_content == "לא הצלחתי להפיק תשובה כרגע. אפשר לנסות שוב?"
 
+    def test_timeout_reply_reports_120_seconds(self, tmp_path):
+        system = _make_system(tmp_path=tmp_path)
+        system.ask = MagicMock(side_effect=TimeoutError("ollama timeout"))
+
+        mock_channel = MagicMock()
+        system.wire_channel(mock_channel)
+        handler = mock_channel.on_message.call_args[0][0]
+        handler(_make_channel_message(content="שלום"))
+
+        mock_channel.send.assert_called_once()
+        sent_content = mock_channel.send.call_args[0][1]
+        assert "120" in sent_content
+        assert "לא הספקתי" in sent_content
+
 
 class TestChannelToolLoading:
     """JarvisSystem receives tools when agent accepts them."""

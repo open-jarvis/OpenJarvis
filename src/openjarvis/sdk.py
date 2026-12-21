@@ -61,12 +61,32 @@ class MemoryHandle:
         chunk_overlap: int = 64,
     ) -> Dict[str, Any]:
         """Index a file or directory into memory."""
+        from openjarvis.security.file_policy import (
+            get_workspace_roots,
+            is_path_within_workspace,
+            is_sensitive_file,
+        )
         from openjarvis.tools.storage.chunking import ChunkConfig
         from openjarvis.tools.storage.ingest import ingest_path
 
+        target = Path(path).expanduser().resolve(strict=False)
+        if not target.exists():
+            raise FileNotFoundError(f"Path not found: {path}")
+        roots = get_workspace_roots()
+        if not is_path_within_workspace(target, roots):
+            raise PermissionError(
+                "Path is outside the allowed workspace directories."
+            )
+        if target.is_file() and is_sensitive_file(target):
+            raise PermissionError("Refusing to index a sensitive file.")
+
         backend = self._get_backend()
         cfg = ChunkConfig(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-        chunks = ingest_path(Path(path), config=cfg)
+        chunks = ingest_path(
+            target,
+            config=cfg,
+            workspace_roots=roots,
+        )
 
         doc_ids: List[str] = []
         for chunk in chunks:
@@ -545,6 +565,7 @@ class Jarvis:
                 agent_template=self._config.agent.default_system_prompt or "",
                 memory_files_config=self._config.memory_files,
                 system_prompt_config=self._config.system_prompt,
+                include_private_persona=True,
             )
 
         agent_obj = agent_cls(self._engine, model_name, **agent_kwargs)

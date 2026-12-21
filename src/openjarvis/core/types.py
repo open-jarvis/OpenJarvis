@@ -70,6 +70,7 @@ class ToolCall:
     chat_id: str = ""
     correlation_id: str = ""
     owner_id: str = ""
+    lane: str = ""
 
     def __post_init__(self) -> None:
         """Fill missing immutable identity fields from the active context.
@@ -85,16 +86,22 @@ class ToolCall:
                 get_correlation_id,
                 get_owner_id,
                 get_requester_id,
+                is_request_context_active,
             )
 
-            if not self.requester_id:
-                self.requester_id = get_requester_id()
-            if not self.chat_id:
-                self.chat_id = get_chat_id()
-            if not self.correlation_id:
-                self.correlation_id = get_correlation_id()
-            if not self.owner_id:
-                self.owner_id = get_owner_id()
+            if is_request_context_active():
+                if not self.requester_id:
+                    self.requester_id = get_requester_id()
+                if not self.chat_id:
+                    self.chat_id = get_chat_id()
+                if not self.correlation_id:
+                    self.correlation_id = get_correlation_id()
+                if not self.owner_id:
+                    self.owner_id = get_owner_id()
+                if not self.lane:
+                    from openjarvis.tools.request_context import get_execution_lane
+
+                    self.lane = get_execution_lane()
         except Exception:
             # Context propagation must never turn a locally constructed
             # ToolCall into a failure at construction time.

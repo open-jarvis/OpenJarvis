@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, BinaryIO, List
 
@@ -104,7 +105,35 @@ def _run_shell(command: str, timeout: int, cwd: str | None, env: dict[str, str])
             start_new_session=os.name == "posix",
         )
         try:
-            proc.wait(timeout=timeout)
+            effective_timeout = float(timeout)
+            try:
+                from openjarvis.tools.request_context import (
+                    get_execution_deadline,
+                    get_tool_cancel_event,
+                )
+
+                deadline = get_execution_deadline()
+                cancel_event = get_tool_cancel_event()
+            except Exception:
+                deadline = None
+                cancel_event = None
+            if deadline is not None:
+                remaining = max(0.001, float(deadline) - time.monotonic())
+                effective_timeout = min(effective_timeout, remaining)
+
+            started = time.monotonic()
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise subprocess.TimeoutExpired(command, effective_timeout)
+                if deadline is not None and time.monotonic() >= float(deadline):
+                    raise subprocess.TimeoutExpired(command, effective_timeout)
+                elapsed = time.monotonic() - started
+                if elapsed >= effective_timeout:
+                    raise subprocess.TimeoutExpired(command, effective_timeout)
+                try:
+                    proc.wait(timeout=min(0.1, effective_timeout - elapsed))
+                except subprocess.TimeoutExpired:
+                    continue
         except BaseException:
             _stop_shell(proc)
             raise
@@ -220,14 +249,18 @@ class ShellExecTool(BaseTool):
         # the checks above (#1332). Bring it back once the binding has parity.
         try:
             result = _run_shell(command, timeout, working_dir, env)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            try:
+                timeout_used = max(1, int(float(exc.timeout)))
+            except (TypeError, ValueError):
+                timeout_used = timeout
             return ToolResult(
                 tool_name="shell_exec",
-                content=f"Command timed out after {timeout} seconds.",
+                content=f"Command timed out after {timeout_used} seconds.",
                 success=False,
                 metadata={
                     "returncode": -1,
-                    "timeout_used": timeout,
+                    "timeout_used": timeout_used,
                     "working_dir": working_dir,
                 },
             )

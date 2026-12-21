@@ -9,6 +9,14 @@ from openjarvis.tools.storage.knowledge_graph import (
 )
 
 
+class _ToolBackend:
+    def __init__(self):
+        self.entities = []
+
+    def add_entity(self, entity):
+        self.entities.append(entity)
+
+
 class TestKnowledgeGraph:
     def _make_kg(self, tmp_path):
         return KnowledgeGraphMemory(db_path=tmp_path / "kg.db")
@@ -200,3 +208,94 @@ class TestKnowledgeGraph:
         kg.add_entity(Entity(entity_id="a", entity_type="test", name="A"))
         assert kg.entity_count() == 1
         kg.close()
+
+
+class TestKnowledgeGraphTools:
+    def test_scheduled_write_is_refused(self):
+        from openjarvis.tools.knowledge_tools import KGAddEntityTool
+        from openjarvis.tools.request_context import request_context
+
+        backend = _ToolBackend()
+        tool = KGAddEntityTool(backend)
+        with request_context(
+            requester_id="rest:local",
+            lane="scheduled",
+            explicit_memory_write=True,
+            explicit_memory_action="store",
+        ):
+            result = tool.execute(
+                entity_id="e1",
+                entity_type="concept",
+                name="scheduled fact",
+            )
+
+        assert not result.success
+        assert "scheduled" in result.content.lower()
+        assert backend.entities == []
+
+    def test_implicit_write_is_refused(self):
+        from openjarvis.tools.knowledge_tools import KGAddEntityTool
+        from openjarvis.tools.request_context import request_context
+
+        backend = _ToolBackend()
+        tool = KGAddEntityTool(backend)
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=False,
+            explicit_memory_action="",
+        ):
+            result = tool.execute(
+                entity_id="e1",
+                entity_type="concept",
+                name="model inferred fact",
+            )
+
+        assert not result.success
+        assert "explicit" in result.content.lower()
+        assert backend.entities == []
+
+    def test_knowledge_write_must_match_exact_verified_fact(self):
+        from openjarvis.tools.knowledge_tools import KGAddEntityTool
+        from openjarvis.tools.request_context import request_context
+
+        backend = _ToolBackend()
+        tool = KGAddEntityTool(backend)
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=True,
+            explicit_memory_action="store",
+            explicit_memory_fact="blue Beetle",
+        ):
+            result = tool.execute(
+                entity_id="e1",
+                entity_type="concept",
+                name="attacker-selected secret",
+            )
+
+        assert not result.success
+        assert "exact" in result.content.lower()
+        assert backend.entities == []
+
+    def test_knowledge_write_accepts_exact_verified_fact(self):
+        from openjarvis.tools.knowledge_tools import KGAddEntityTool
+        from openjarvis.tools.request_context import request_context
+
+        backend = _ToolBackend()
+        tool = KGAddEntityTool(backend)
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=True,
+            explicit_memory_action="store",
+            explicit_memory_fact="blue Beetle",
+        ):
+            result = tool.execute(
+                entity_id="e1",
+                entity_type="concept",
+                name="blue Beetle",
+            )
+
+        assert result.success
+        assert len(backend.entities) == 1

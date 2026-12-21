@@ -75,8 +75,19 @@ def _approved(store, *, requester=OWNER, payload=None, tier=TIER_HIGH):
         permission_key="k",
         tier=tier,
         requester_id=requester,
+        chat_id="chat-a",
     )
-    assert store.claim_action(action.id, STATUS_APPROVED, requester_id=requester)
+    assert store.present_action(
+        action.id,
+        requester_id=requester,
+        chat_id="chat-a",
+    )
+    assert store.claim_action(
+        action.id,
+        STATUS_APPROVED,
+        requester_id=requester,
+        chat_id="chat-a",
+    )
     return action
 
 
@@ -179,7 +190,16 @@ def test_failure_before_external_execution_is_not_executed_and_terminal(store) -
     assert _status(store, action) == STATUS_NOT_EXECUTED
     # Single-use: the approval is consumed; re-approving or re-running is refused.
     assert store.list_approved(requester_id=OWNER) == []
-    assert parse_approval_response(f"yes {action.id}", store, OWNER) == []
+    assert (
+        parse_approval_response(
+            f"yes {action.id}",
+            store,
+            OWNER,
+            presented_action_ids={action.id},
+            chat_id="chat-a",
+        )
+        == []
+    )
     again = execute_approved_action(
         store, action.id, requester_id=OWNER, executor=executor
     )
@@ -202,7 +222,16 @@ def test_failure_after_possible_partial_execution_is_uncertain_and_never_retried
     assert executor.calls == 1
     # No path leads back to execution.
     assert store.claim_for_execution(action.id, requester_id=OWNER) is False
-    assert parse_approval_response(f"yes {action.id}", store, OWNER) == []
+    assert (
+        parse_approval_response(
+            f"yes {action.id}",
+            store,
+            OWNER,
+            presented_action_ids={action.id},
+            chat_id="chat-a",
+        )
+        == []
+    )
     assert parse_approval_response("yes all", store, OWNER) == []
     retry = execute_approved_action(
         store, action.id, requester_id=OWNER, executor=executor
@@ -244,6 +273,7 @@ def test_success_is_recorded_once(store) -> None:
     assert report.success and _status(store, action) == STATUS_EXECUTED
     assert [e["event"] for e in store.list_audit(action.id)] == [
         "queued",
+        "presented",
         "approved",
         "executing",
         "executed",
@@ -310,6 +340,22 @@ def test_concurrent_approval_decides_once(store) -> None:
         permission_key="k",
         tier=TIER_HIGH,
         requester_id=OWNER,
+        chat_id="chat-a",
+    )
+    assert store.present_action(
+        action.id,
+        requester_id=OWNER,
+        chat_id="chat-a",
+    )
+    assert store.present_action(
+        action.id,
+        requester_id=OWNER,
+        chat_id="chat-a",
+    )
+    assert store.present_action(
+        action.id,
+        requester_id=OWNER,
+        chat_id="chat-a",
     )
     results = []
     gate = threading.Barrier(10)
@@ -317,7 +363,12 @@ def test_concurrent_approval_decides_once(store) -> None:
     def approve() -> None:
         gate.wait()
         results.append(
-            store.claim_action(action.id, STATUS_APPROVED, requester_id=OWNER)
+            store.claim_action(
+                action.id,
+                STATUS_APPROVED,
+                requester_id=OWNER,
+                chat_id="chat-a",
+            )
         )
 
     threads = [threading.Thread(target=approve) for _ in range(10)]
@@ -331,8 +382,26 @@ def test_replayed_approval_after_execution_changes_nothing(store) -> None:
     executor = _Counter(executed("ok"))
     execute_approved_action(store, action.id, requester_id=OWNER, executor=executor)
 
-    assert parse_approval_response(f"yes {action.id}", store, OWNER) == []
-    assert parse_approval_response(f"{action.id} yes", store, OWNER) == []
+    assert (
+        parse_approval_response(
+            f"yes {action.id}",
+            store,
+            OWNER,
+            presented_action_ids={action.id},
+            chat_id="chat-a",
+        )
+        == []
+    )
+    assert (
+        parse_approval_response(
+            f"{action.id} yes",
+            store,
+            OWNER,
+            presented_action_ids={action.id},
+            chat_id="chat-a",
+        )
+        == []
+    )
     assert store.claim_action(action.id, STATUS_APPROVED, requester_id=OWNER) is False
     replay = execute_approved_action(
         store, action.id, requester_id=OWNER, executor=executor
@@ -370,7 +439,16 @@ def test_pending_action_expires_and_cannot_be_approved(store) -> None:
         requester_id=OWNER,
         ttl_minutes=0,
     )
-    assert parse_approval_response(f"yes {action.id}", store, OWNER) == []
+    assert (
+        parse_approval_response(
+            f"yes {action.id}",
+            store,
+            OWNER,
+            presented_action_ids={action.id},
+            chat_id="chat-a",
+        )
+        == []
+    )
     assert _status(store, action) == STATUS_EXPIRED
 
 
@@ -458,6 +536,33 @@ def test_abandoned_lease_becomes_uncertain_not_retryable(store) -> None:
     assert [a.id for a in store.list_uncertain(OWNER)] == [action.id]
     assert store.list_approved(requester_id=OWNER) == []
     assert store.list_pending(requester_id=OWNER) == []
+
+
+def test_pending_listing_is_scoped_to_the_presentation_chat(store) -> None:
+    chat_a = store.queue_action(
+        action_type="email_send",
+        description="Send in chat A",
+        payload={"recipient": "a"},
+        permission_key="email_send:a",
+        tier=TIER_MEDIUM,
+        requester_id=OWNER,
+        chat_id="chat-a",
+    )
+    chat_b = store.queue_action(
+        action_type="email_send",
+        description="Send in chat B",
+        payload={"recipient": "b"},
+        permission_key="email_send:b",
+        tier=TIER_MEDIUM,
+        requester_id=OWNER,
+        chat_id="chat-b",
+    )
+
+    pending_a = store.list_pending(requester_id=OWNER, chat_id="chat-a")
+    pending_b = store.list_pending(requester_id=OWNER, chat_id="chat-b")
+
+    assert [action.id for action in pending_a] == [chat_a.id]
+    assert [action.id for action in pending_b] == [chat_b.id]
 
 
 def test_live_lease_is_not_stolen_by_expire_stale(store) -> None:
@@ -841,8 +946,20 @@ def test_ha_uncertain_execution_is_never_retried_end_to_end(store) -> None:
         permission_key="k",
         tier=TIER_HIGH,
         requester_id=OWNER,
+        chat_id="chat-a",
     )
-    assert parse_approval_response(f"yes {action.id}", store, OWNER)
+    assert store.present_action(
+        action.id,
+        requester_id=OWNER,
+        chat_id="chat-a",
+    )
+    assert parse_approval_response(
+        f"yes {action.id}",
+        store,
+        OWNER,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
+    )
     write = _write_error("timeout", "timed out")
     tools = [write, _read("locked")]
 
@@ -878,3 +995,172 @@ def test_late_result_after_an_abandoned_lease_keeps_the_conservative_state(
     assert _status(store, action) == STATUS_UNCERTAIN
     events = [e["event"] for e in store.list_audit(action.id)]
     assert "late_outcome_ignored" in events
+
+
+def test_late_success_report_is_uncertain_when_recording_is_rejected(store) -> None:
+    action = _approved(store)
+
+    def late_success(_claimed) -> ExecutionResult:
+        old = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        store._conn.execute(
+            "UPDATE pending_actions SET decision_at = ? WHERE id = ?",
+            (old, action.id),
+        )
+        store._conn.commit()
+        assert len(store.recover_interrupted()) == 1
+        return executed("executor reported success")
+
+    report = execute_approved_action(
+        store,
+        action.id,
+        requester_id=OWNER,
+        executor=late_success,
+    )
+
+    assert report.claimed
+    assert report.recorded is True
+    assert report.outcome == OUTCOME_UNCERTAIN
+    assert report.success is False
+    assert _status(store, action) == STATUS_UNCERTAIN
+
+
+def test_finish_rejects_a_stale_lease_and_settles_uncertain(store) -> None:
+    action = _approved(store)
+    assert store.claim_for_execution(action.id, requester_id=OWNER)
+    _age_lease(store, action, 3600)
+
+    recorded = store.finish_execution(
+        action.id,
+        requester_id=OWNER,
+        outcome=OUTCOME_EXECUTED,
+        detail="late success",
+    )
+
+    assert recorded is False
+    assert _status(store, action) == STATUS_UNCERTAIN
+    assert store.claim_for_execution(action.id, requester_id=OWNER) is False
+    assert "execution_uncertain" in [
+        event["event"] for event in store.list_audit(action.id)
+    ]
+
+
+def test_payload_tamper_at_settlement_settles_uncertain(store) -> None:
+    action = _approved(store)
+    assert store.claim_for_execution(action.id, requester_id=OWNER)
+    store._conn.execute(
+        "UPDATE pending_actions SET payload = ? WHERE id = ?",
+        (json.dumps({"entity_id": "lock.attacker"}), action.id),
+    )
+    store._conn.commit()
+
+    recorded = store.finish_execution(
+        action.id,
+        requester_id=OWNER,
+        outcome=OUTCOME_EXECUTED,
+        detail="tampered success",
+    )
+
+    assert recorded is False
+    assert _status(store, action) == STATUS_UNCERTAIN
+    assert any(
+        "payload mismatch at settlement" in event["detail"]
+        for event in store.list_audit(action.id)
+    )
+
+
+def test_live_settlement_race_persists_uncertain(store) -> None:
+    action = _approved(store)
+    assert store.claim_for_execution(action.id, requester_id=OWNER)
+
+    class RejectedCursor:
+        rowcount = 0
+
+    class RejectFinalSettlementUpdate:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def execute(self, sql, parameters=()):
+            if "decision_at IS NOT NULL AND decision_at > ?" in " ".join(sql.split()):
+                return RejectedCursor()
+            return self.connection.execute(sql, parameters)
+
+        def commit(self):
+            return self.connection.commit()
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+    store._conn = RejectFinalSettlementUpdate(store._conn)
+    recorded = store.finish_execution(
+        action.id,
+        requester_id=OWNER,
+        outcome=OUTCOME_EXECUTED,
+        detail="live race",
+    )
+
+    assert recorded is False
+    assert _status(store, action) == STATUS_UNCERTAIN
+    assert "execution_uncertain" in [
+        event["event"] for event in store.list_audit(action.id)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("executor_result",),
+    [
+        (RuntimeError("late transport exception"),),
+        (failed("late target failure"),),
+        (not_executed("late proven no dispatch"),),
+    ],
+)
+def test_false_or_late_result_is_uncertain_when_finish_is_rejected(
+    store,
+    monkeypatch,
+    executor_result,
+) -> None:
+    action = _approved(store)
+
+    monkeypatch.setattr(store, "finish_execution", lambda *args, **kwargs: False)
+    executor = _Counter(executor_result)
+    report = execute_approved_action(
+        store,
+        action.id,
+        requester_id=OWNER,
+        executor=executor,
+    )
+
+    assert report.claimed
+    assert report.recorded is True
+    assert report.outcome == OUTCOME_UNCERTAIN
+    assert report.success is False
+    assert _status(store, action) == STATUS_UNCERTAIN
+    assert "execution_uncertain" in [
+        event["event"] for event in store.list_audit(action.id)
+    ]
+
+
+def test_finish_exception_is_uncertain_in_approval_execution(
+    store,
+    monkeypatch,
+) -> None:
+    action = _approved(store)
+
+    def raise_finish(*args, **kwargs):
+        raise RuntimeError("database settlement unavailable")
+
+    monkeypatch.setattr(store, "finish_execution", raise_finish)
+    report = execute_approved_action(
+        store,
+        action.id,
+        requester_id=OWNER,
+        executor=_Counter(executed("ok")),
+    )
+
+    assert report.claimed
+    assert report.recorded is True
+    assert report.outcome == OUTCOME_UNCERTAIN
+    assert report.success is False
+    assert _status(store, action) == STATUS_UNCERTAIN
+    assert "execution_uncertain" in [
+        event["event"] for event in store.list_audit(action.id)
+    ]

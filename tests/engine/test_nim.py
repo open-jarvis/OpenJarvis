@@ -20,6 +20,33 @@ def _message() -> list[Message]:
     return [Message(role=Role.USER, content="Hello")]
 
 
+def test_generate_passes_timeout_to_http_not_payload(monkeypatch) -> None:
+    from unittest.mock import MagicMock
+
+    engine = NIMEngine(host=_HOST)
+    response = MagicMock()
+    response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        "model": "nim-model",
+    }
+    post = MagicMock(return_value=response)
+    monkeypatch.setattr(engine._client, "post", post)
+
+    result = engine.generate(
+        _message(),
+        model="nim-model",
+        timeout=0.25,
+    )
+
+    assert result["content"] == "ok"
+    call_kwargs = post.call_args.kwargs
+    assert call_kwargs["timeout"] == 0.25
+    assert "timeout" not in call_kwargs["json"]
+    engine.close()
+
+
 def test_generate_preserves_tools_on_unsupported_request(respx_mock) -> None:
     """A 400 must not be retried after silently removing requested tools."""
     route = respx_mock.post(_CHAT_URL).mock(

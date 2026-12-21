@@ -44,15 +44,18 @@ from openjarvis.tools.approval_execution import (
 from openjarvis.tools.approval_store import (
     DECISION_ALWAYS_APPROVE,
     DECISION_ALWAYS_DENY,
+    GENERIC_APPROVAL_ACTION_TYPES,
     OUTCOME_UNCERTAIN,
     STATUS_APPROVED,
     STATUS_DENIED,
+    STATUS_PENDING,
     TIER_HIGH,
     TIER_LOW,
     TIER_MEDIUM,
     TIER_TRIVIAL,
     ApprovalStore,
     PendingAction,
+    derive_generic_approval_metadata,
     looks_like_homeassistant_payload,
 )
 
@@ -69,14 +72,15 @@ def _resolved_requester_id(tool: Any) -> str:
     ).strip()
     try:
         from openjarvis.tools.request_context import (
-            LOCAL_REQUESTER_ID,
             get_requester_id,
+            is_request_context_active,
         )
 
         context_requester_id = get_requester_id()
+        live_context_active = is_request_context_active()
     except Exception:
-        LOCAL_REQUESTER_ID = "rest:local"
         context_requester_id = ""
+        live_context_active = False
     try:
         from openjarvis.tools.request_context import is_shared_personal_principal
 
@@ -86,17 +90,26 @@ def _resolved_requester_id(tool: Any) -> str:
             return ""
     except Exception:
         pass
-    # Explicit legacy setters are used by direct CLI/tests and should remain
-    # authoritative for the tool instance.  Live request context is used when
-    # no setter was installed.
-    if setter_requester_id:
+    # A live request context is authoritative.  A stale legacy setter must
+    # never approve or execute a different requester's action.
+    if live_context_active:
+        if not context_requester_id:
+            return ""
+        if (
+            setter_requester_id
+            and context_requester_id
+            and setter_requester_id != context_requester_id
+        ):
+            return ""
+        requester_id = context_requester_id or setter_requester_id
+    elif setter_requester_id:
         requester_id = setter_requester_id
     elif context_requester_id:
         requester_id = context_requester_id
     else:
         requester_id = ""
     if not requester_id:
-        requester_id = LOCAL_REQUESTER_ID
+        requester_id = "rest:local"
     try:
         from openjarvis.tools.request_context import is_shared_personal_principal
 
@@ -113,6 +126,21 @@ def _resolved_requester_id(tool: Any) -> str:
     if requester_id.startswith("rest:key:"):
         return ""
     return requester_id
+
+
+def _resolved_chat_id() -> str:
+    """Resolve the live presentation/chat identity for a tool call."""
+    try:
+        from openjarvis.tools.request_context import (
+            get_chat_id,
+            is_request_context_active,
+        )
+
+        if not is_request_context_active():
+            return ""
+        return str(get_chat_id() or "").strip()
+    except Exception:
+        return ""
 
 
 def _required_bool(params: Dict[str, Any], key: str) -> tuple[bool, Optional[str]]:
@@ -317,22 +345,31 @@ class QueueActionTool(BaseTool):
                 ),
                 metadata={"status": "rejected"},
             )
-        if action_type in ("sms_draft_reply", "sms_send"):
-            fields, error = _validated_sms_draft_fields(payload)
-            if fields is None:
-                return ToolResult(
-                    tool_name=self.spec.name,
-                    success=False,
-                    content=error,
-                    metadata={"status": "rejected"},
-                )
+        if action_type not in GENERIC_APPROVAL_ACTION_TYPES:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=f"Unsupported generic action_type '{action_type}'",
+                metadata={"status": "rejected"},
+            )
+        payload, server_description, server_permission_key, error = (
+            derive_generic_approval_metadata(action_type, payload)
+        )
+        if error:
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=error,
+                metadata={"status": "rejected"},
+            )
         action = store.queue_action(
             action_type=action_type,
-            description=params["description"],
+            description=server_description,
             payload=payload,
-            permission_key=params["permission_key"],
+            permission_key=server_permission_key,
             tier=params["tier"],
             requester_id=requester_id,
+            chat_id=_resolved_chat_id(),
         )
         return ToolResult(
             tool_name=self.spec.name,
@@ -379,7 +416,17 @@ class GetPendingActionsTool(BaseTool):
                 success=False,
                 content="Missing requester identity.",
             )
-        actions = store.list_pending(requester_id=requester_id)
+        chat_id = ""
+        try:
+            from openjarvis.tools.request_context import get_chat_id
+
+            chat_id = get_chat_id()
+        except Exception:
+            chat_id = ""
+        actions = store.list_pending(
+            requester_id=requester_id,
+            chat_id=chat_id,
+        )
         data = [
             {
                 "id": a.id,
@@ -516,6 +563,7 @@ class RecordDecisionTool(BaseTool):
             action_id,
             new_status,
             requester_id=requester_id,
+            chat_id=_resolved_chat_id(),
         ):
             return ToolResult(
                 tool_name=self.spec.name,
@@ -917,6 +965,10 @@ def parse_approval_response(
     if parsed is None:
         return []
     s = store or get_store()
+    try:
+        s.expire_stale()
+    except Exception:
+        pass
     processed: List[Dict[str, Any]] = []
     target = parsed["target"]
     approved = parsed["approved"]
@@ -925,29 +977,33 @@ def parse_approval_response(
     if target == "all":
         # Bulk approval is allowed only for a server-created, persisted batch
         # presented to this requester. No context means no approval.
+        chat_id = str(chat_id or "").strip()
         batch_id = str(batch_id or "").strip()
-        if not batch_id:
+        if not chat_id or not batch_id:
             return []
         actions = s.verify_approval_batch(
             batch_id,
             requester_id,
-            chat_id=str(chat_id or "").strip(),
+            chat_id=chat_id,
         )
         if actions is None:
             return []
+        try:
+            s.expire_stale()
+        except Exception:
+            pass
         for action in actions:
             new_status = STATUS_APPROVED if approved else STATUS_DENIED
             if not s.claim_action(
                 action.id,
                 new_status,
                 requester_id=requester_id,
+                chat_id=chat_id,
             ):
                 continue
             remembered = always and action.tier in (TIER_LOW, TIER_MEDIUM)
             if remembered:
-                decision = (
-                    DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
-                )
+                decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
                 s.set_permission(
                     action.permission_key,
                     decision,
@@ -965,8 +1021,48 @@ def parse_approval_response(
         return processed
     if action.requester_id != requester_id:
         return processed
+    chat_id = str(chat_id or "").strip()
+    presented_ids = {
+        str(action_id).strip().lower()
+        for action_id in (presented_action_ids or ())
+        if str(action_id).strip()
+    }
+    if not chat_id:
+        return processed
+    if target not in presented_ids:
+        return processed
+    if action.chat_id and action.chat_id != chat_id:
+        return processed
+    if not action.chat_id:
+        return processed
+    if action.status != STATUS_PENDING:
+        return processed
+    try:
+        s.expire_stale()
+    except Exception:
+        pass
+    action = s.get_action(target)
+    if (
+        action is None
+        or action.status != STATUS_PENDING
+        or action.requester_id != requester_id
+        or action.chat_id != chat_id
+    ):
+        return processed
+    verifier = getattr(s, "verify_presented_action", None)
+    if callable(verifier) and not verifier(
+        target,
+        requester_id=requester_id,
+        chat_id=chat_id,
+    ):
+        return processed
     new_status = STATUS_APPROVED if approved else STATUS_DENIED
-    if not s.claim_action(target, new_status, requester_id=requester_id):
+    if not s.claim_action(
+        target,
+        new_status,
+        requester_id=requester_id,
+        chat_id=chat_id,
+    ):
         return processed
     remember = always and action.tier in (TIER_LOW, TIER_MEDIUM)
     if remember:

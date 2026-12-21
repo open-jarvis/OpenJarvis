@@ -21,6 +21,7 @@ def _register_sqlite():
 
 def test_memory_index_file(tmp_path: Path, monkeypatch):
     """Index a single text file and check success message."""
+    monkeypatch.setenv("OPENJARVIS_WORKSPACE", str(tmp_path))
     _register_sqlite()
     db_path = str(tmp_path / "mem.db")
 
@@ -40,8 +41,21 @@ def test_memory_index_file(tmp_path: Path, monkeypatch):
     assert "Indexed" in result.output or "chunk" in result.output
 
 
+def test_memory_index_refuses_sensitive_file(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_WORKSPACE", str(tmp_path))
+    _register_sqlite()
+    sensitive = tmp_path / ".env"
+    sensitive.write_text("API_KEY=secret", encoding="utf-8")
+
+    result = CliRunner().invoke(cli, ["memory", "index", str(sensitive)])
+
+    assert result.exit_code != 0
+    assert "sensitive" in result.output.lower()
+
+
 def test_memory_index_replaces_existing_source(tmp_path: Path, monkeypatch):
     """Re-indexing a file replaces its previous chunks."""
+    monkeypatch.setenv("OPENJARVIS_WORKSPACE", str(tmp_path))
     _register_sqlite()
     db_path = str(tmp_path / "mem.db")
     doc = tmp_path / "doc.txt"

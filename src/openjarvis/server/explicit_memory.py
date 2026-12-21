@@ -81,6 +81,10 @@ __all__ = [
     "get_default_store",
     "guard_false_memory_claim",
     "handle_memory_command",
+    "is_explicit_memory_command",
+    "is_explicit_memory_write_command",
+    "get_explicit_memory_action",
+    "get_explicit_memory_fact",
     "memory_context_for",
     "unsupported_memory_intent_reply",
 ]
@@ -743,9 +747,7 @@ def _parse_recall(t: str) -> Optional[_Cmd]:
 # -- forget -----------------------------------------------------------------
 
 _HE_FORGET_V = r"(?:תשכח|תשכחי|שכח|שכחי)"
-_HE_DELETE_V = (
-    r"(?:תמחק|מחק|תמחקי|מחקי|תסיר|הסר|תסירי|הסירי|תוציא|הוצא|תוציאי|הוציאי)"
-)
+_HE_DELETE_V = r"(?:תמחק|מחק|תמחקי|מחקי|תסיר|הסר|תסירי|הסירי|תוציא|הוצא|תוציאי|הוציאי)"
 _HE_MEMW = r"(?:ה)?(?:זיכרון|זכרון)"
 _HE_BULK = re.compile(
     rf"^(?:{_HE_DELETE_V}|{_HE_FORGET_V}|תנקה|נקה|תאפס|אפס)\s+(?:את\s+)?(?:כל\s+)?"
@@ -772,6 +774,7 @@ _HE_TOPIC_CLAUSE = re.compile(
 _EN_BULK = re.compile(
     r"^(?:(?:clear|wipe|erase|delete|reset|remove)\s+(?:all\s+)?(?:of\s+)?"
     r"(?:my\s+|your\s+|the\s+)?(?:memory|memories)"
+    r"|forget\s+(?:all\s+)?(?:my\s+|the\s+)?(?:memory|memories)"
     r"|forget\s+everything\s+(?:about\s+me|you\s+(?:know|remember|(?:have\s+)?"
     r"saved?)(?:\s+about\s+me)?))$",
     re.IGNORECASE,
@@ -946,9 +949,7 @@ _EN_SAVE = re.compile(
     r"\s*(?:that\s+|[:,]\s*|-\s+)?(?P<c>.+)$",
     re.IGNORECASE,
 )
-_EN_MEMORIZE = re.compile(
-    r"^memorize(?:\s+that\s+|\s*:\s*)(?P<c>.+)$", re.IGNORECASE
-)
+_EN_MEMORIZE = re.compile(r"^memorize(?:\s+that\s+|\s*:\s*)(?P<c>.+)$", re.IGNORECASE)
 
 
 def _parse_store(t: str) -> Optional[_Cmd]:
@@ -1168,8 +1169,7 @@ _MSG: Dict[str, Tuple[str, str]] = {
         "⚠️ I couldn't access memory, so I'm not confirming any change.",
     ),
     "write_failed": (
-        "⚠️ לא הצלחתי לשמור את זה, ואין לי אישור שמשהו נשמר. "
-        "נסה שוב מאוחר יותר.",
+        "⚠️ לא הצלחתי לשמור את זה, ואין לי אישור שמשהו נשמר. נסה שוב מאוחר יותר.",
         "⚠️ I couldn't save that, and I have no confirmation that anything was "
         "saved. Please try again later.",
     ),
@@ -1206,8 +1206,7 @@ _MSG: Dict[str, Tuple[str, str]] = {
     "list_head": ("מה שביקשת שאזכור:", "What you asked me to remember:"),
     "list_empty": (
         "אין לי שום דבר שמור עליך. כדי לשמור משהו אמור: תזכור ש...",
-        "I have nothing saved about you. To save something say: "
-        "'remember that ...'.",
+        "I have nothing saved about you. To save something say: 'remember that ...'.",
     ),
     "recall_head": ("מה ששמרתי בנושא «{q}»:", "What I saved about “{q}”:"),
     "recall_none": (
@@ -1451,12 +1450,49 @@ def _do_recall(cmd: _Cmd, rid: str, store: ExplicitMemoryStore) -> Optional[str]
     hits = [e for e in entries if _overlap(qwords, e.text)] if qwords else []
     if not hits:
         # "what do you remember about <general topic>?" is normal chat.
-        return (
-            _say(cmd.lang, "recall_none", q=_clip(cmd.text)) if cmd.strict else None
-        )
-    return _say(cmd.lang, "recall_head", q=_clip(cmd.text)) + "\n" + _bullets(
-        [e.text for e in hits]
+        return _say(cmd.lang, "recall_none", q=_clip(cmd.text)) if cmd.strict else None
+    return (
+        _say(cmd.lang, "recall_head", q=_clip(cmd.text))
+        + "\n"
+        + _bullets([e.text for e in hits])
     )
+
+
+def is_explicit_memory_command(text: str) -> bool:
+    """Whether text matches the deterministic explicit-memory grammar."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    return _parse(text) is not None
+
+
+def is_explicit_memory_write_command(text: str) -> bool:
+    """Whether text authorizes a persistent store/correct memory mutation."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    command = _parse(text)
+    return command is not None and command.kind in {"store", "correct"}
+
+
+def get_explicit_memory_action(text: str) -> str:
+    """Return the operation kind authorized by an explicit memory command."""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    command = _parse(text)
+    if command is None:
+        return ""
+    if command.kind in {"store", "correct", "forget", "forget_bulk"}:
+        return command.kind
+    return ""
+
+
+def get_explicit_memory_fact(text: str) -> str:
+    """Return the exact server-parsed fact authorized for store/correct."""
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    command = _parse(text)
+    if command is None or command.kind not in {"store", "correct"}:
+        return ""
+    return str(command.text or "").strip()
 
 
 def handle_memory_command(
@@ -1955,8 +1991,7 @@ _CUE_EN_RX = re.compile(
 _HB = "(?<![\u0590-\u05ff])"
 _HA = "(?![\u0590-\u05ff])"
 _CUE_HE_RX = re.compile(
-    _HB
-    + "(?:ו|ש|וש)?(?P<verb>תשמור|תשמרי|שמור|שמרי|לשמור|תזכור|תזכרי|זכור|זכרי|לזכור"
+    _HB + "(?:ו|ש|וש)?(?P<verb>תשמור|תשמרי|שמור|שמרי|לשמור|תזכור|תזכרי|זכור|זכרי|לזכור"
     "|תרשום|תרשמי|רשום|רשמי|לרשום|תתעד|תתעדי|תעד|לתעד|תיזכר|תיזכרי)"
     + _HA
     + r"|אל\s+תשכחי?"
@@ -2035,9 +2070,7 @@ _SAVED = (
     r"saved(?!\s+(?:you|us|me|some|time|money|energy|space|effort"
     r"|a\s+(?:trip|lot|seat|place)|the\s+(?:day|world)))"
 )
-_PAST_SAVE = (
-    rf"(?:{_SAVED}|stored|noted|recorded|logged|retained|memori[sz]ed|jotted)"
-)
+_PAST_SAVE = rf"(?:{_SAVED}|stored|noted|recorded|logged|retained|memori[sz]ed|jotted)"
 _CLAIMS_EN: Tuple["re.Pattern[str]", ...] = tuple(
     re.compile(p, re.IGNORECASE)
     for p in (

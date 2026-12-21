@@ -100,6 +100,8 @@ Each server object supports the following fields:
 | `args`           | list of strings| No       | Arguments passed to the stdio command.                   |
 | `include_tools`  | list of strings| No       | Whitelist of tool names to import. Only these tools are loaded. |
 | `exclude_tools`  | list of strings| No       | Blacklist of tool names to skip. All other tools are loaded. |
+| `read_only`      | bool           | No       | For a Home Assistant server, import only tools classified by the central policy as read-only. |
+| `allow_mutating` | bool           | No       | Explicitly authorize unknown external MCP mutation tools. Defaults to false; unknown mutations fail closed. |
 | `env_file`       | string         | No       | Owner-only environment file (JSON config directory or absolute path). |
 | `url_env`        | string         | No       | Name of an environment variable containing the Streamable HTTP URL. |
 | `token_env`      | string         | No       | Name of an environment variable containing the bearer token. |
@@ -114,7 +116,7 @@ When both `include_tools` and `exclude_tools` are specified, the whitelist is ap
 
 ### Home Assistant via Streamable HTTP
 
-Connect to the [ha-mcp](https://github.com/tevonsb/ha-mcp) Home Assistant add-on:
+Connect to the [HA-MCP](https://github.com/homeassistant-ai/ha-mcp) Home Assistant add-on:
 
 ```toml
 [tools.mcp]
@@ -123,6 +125,19 @@ servers = '[{"name": "homeassistant", "url": "http://172.16.3.1:9583/private_abc
 ```
 
 This discovers all HA tools (entity control, automations, history, etc.) and makes them available to agents.
+
+For a read-only first deployment, set `read_only = true` when the server is
+the Home Assistant built-in MCP endpoint or HA-MCP:
+
+```toml
+[tools.mcp]
+enabled = true
+servers = '[{"name":"homeassistant","url":"http://127.0.0.1:8123/api/mcp","read_only":true}]'
+```
+
+Read-only mode is enforced by OpenJarvis's central Home Assistant policy, not
+by the model. It imports only Home Assistant tools classified as read-only;
+write, delete, automation, backup and configuration tools are not loaded.
 
 ### Stdio Server
 

@@ -19,11 +19,14 @@ from openjarvis.tools.storage_tools import (
 
 
 @pytest.fixture(autouse=True)
-def _requester_context():
+def _requester_context(monkeypatch):
+    monkeypatch.setenv("OPENJARVIS_WORKSPACE", "/tmp")
     with request_context(
         requester_id="rest:local",
         chat_id="rest:rest:local",
         correlation_id="test-correlation",
+        explicit_memory_write=True,
+        explicit_memory_action="store",
     ):
         yield
 
@@ -91,6 +94,22 @@ def backend():
 
 
 class TestMemoryStoreTool:
+    def test_exact_explicit_fact_mismatch_is_rejected(self, backend):
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=True,
+            explicit_memory_action="store",
+            explicit_memory_fact="blue Beetle",
+        ):
+            result = MemoryStoreTool(backend).execute(
+                content="attacker-selected secret",
+            )
+
+        assert result.success is False
+        assert "exact server-verified" in result.content.lower()
+        assert backend._data == {}
+
     def test_missing_requester_identity_fails_closed(self, backend):
         with request_context(requester_id=""):
             result = MemoryStoreTool(backend).execute(content="secret")
@@ -107,6 +126,31 @@ class TestMemoryStoreTool:
         result = tool.execute(content="Hello world", source="test")
         assert result.success is True
         assert "doc-1" in result.content
+
+    def test_store_refuses_implicit_interactive_write(self, backend):
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=False,
+        ):
+            result = MemoryStoreTool(backend).execute(
+                content="model inferred this",
+            )
+        assert result.success is False
+        assert "explicit memory command" in result.content.lower()
+        assert backend._data == {}
+
+    def test_store_refuses_scheduled_lane_write(self, backend):
+        with request_context(
+            requester_id="rest:local",
+            lane="scheduled",
+        ):
+            result = MemoryStoreTool(backend).execute(
+                content="scheduled write",
+            )
+        assert result.success is False
+        assert "scheduled tasks" in result.content.lower()
+        assert backend._data == {}
 
     def test_store_no_backend(self):
         tool = MemoryStoreTool()
@@ -227,6 +271,68 @@ class TestMemoryIndexTool:
         result = tool.execute()
         assert result.success is False
         assert "No path" in result.content
+
+    def test_index_refuses_sensitive_file(self, backend, tmp_path):
+        sensitive = tmp_path / ".env"
+        sensitive.write_text("API_KEY=secret", encoding="utf-8")
+
+        result = MemoryIndexTool(backend).execute(path=str(sensitive))
+
+        assert result.success is False
+        assert "sensitive" in result.content.lower()
+        assert backend._data == {}
+
+    def test_index_refuses_symlink_outside_workspace(self, backend, tmp_path):
+        alias = tmp_path / "outside.txt"
+        try:
+            alias.symlink_to("/etc/hosts")
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+
+        result = MemoryIndexTool(backend).execute(path=str(alias))
+
+        assert result.success is False
+        assert "workspace" in result.content.lower()
+        assert backend._data == {}
+
+    def test_index_skips_symlink_children_outside_workspace(self, backend, tmp_path):
+        directory = tmp_path / "documents"
+        directory.mkdir()
+        alias = directory / "outside.txt"
+        try:
+            alias.symlink_to("/etc/hosts")
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+
+        result = MemoryIndexTool(backend).execute(path=str(directory))
+
+        assert result.success is True
+        assert "Indexed 0 chunks" in result.content
+        assert backend._data == {}
+
+    def test_index_refuses_scheduled_lane_write(self, backend):
+        with request_context(
+            requester_id="rest:local",
+            lane="scheduled",
+        ):
+            result = MemoryIndexTool(backend).execute(
+                path="/tmp/should-not-index",
+            )
+        assert result.success is False
+        assert "scheduled tasks" in result.content.lower()
+
+    def test_index_refuses_implicit_interactive_write(self, backend, tmp_path):
+        document = tmp_path / "notes.txt"
+        document.write_text("model inferred this", encoding="utf-8")
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=False,
+        ):
+            result = MemoryIndexTool(backend).execute(path=str(document))
+        assert result.success is False
+        assert "explicit memory command" in result.content.lower()
+        assert backend._data == {}
 
     def test_index_nonexistent_path(self, backend):
         tool = MemoryIndexTool(backend)

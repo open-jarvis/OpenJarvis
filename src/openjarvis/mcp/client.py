@@ -141,18 +141,39 @@ class MCPClient:
         # MCP tools often wrap long-running pentest/scan commands. The default
         # ToolSpec timeout (30s) kills them mid-scan. Bump to 600s — individual
         # MCP servers can shorten via their own protocol if needed.
-        return [
-            ToolSpec(
-                name=t["name"],
-                description=_concise_mcp_description(
-                    str(t.get("name") or ""),
-                    str(t.get("description") or ""),
-                ),
-                parameters=t.get("inputSchema", {}),
-                timeout_seconds=600.0,
+        specs: List[ToolSpec] = []
+        for tool in tools:
+            annotations = tool.get("annotations")
+            if not isinstance(annotations, dict):
+                annotations = {}
+            read_only_hint = annotations.get("readOnlyHint")
+            destructive_hint = annotations.get("destructiveHint")
+            metadata = dict(annotations)
+            if isinstance(read_only_hint, bool):
+                metadata["readOnlyHint"] = read_only_hint
+            else:
+                metadata["readOnlyHint"] = False
+            if isinstance(destructive_hint, bool):
+                metadata["destructiveHint"] = destructive_hint
+            required_capabilities = (
+                ["system:admin"]
+                if destructive_hint is True or read_only_hint is False
+                else []
             )
-            for t in tools
-        ]
+            specs.append(
+                ToolSpec(
+                    name=tool["name"],
+                    description=_concise_mcp_description(
+                        str(tool.get("name") or ""),
+                        str(tool.get("description") or ""),
+                    ),
+                    parameters=tool.get("inputSchema", {}),
+                    timeout_seconds=600.0,
+                    required_capabilities=required_capabilities,
+                    metadata=metadata,
+                )
+            )
+        return specs
 
     def call_tool(
         self,

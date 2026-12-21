@@ -100,3 +100,19 @@ class TestContinuation:
         agent = ContinuationAgent(engine, "test-model")
         result = agent.run("Hi")
         assert result.content == "Done"
+
+    def test_continuation_timeout_is_marked(self):
+        class TimeoutContinuationEngine(MockEngine):
+            def generate(self, messages, **kwargs):
+                if self._call_count == 0:
+                    self._call_count += 1
+                    return {"content": "Part 1...", "finish_reason": "length"}
+                raise TimeoutError("continuation timed out")
+
+        engine = TimeoutContinuationEngine([])
+        agent = ContinuationAgent(engine, "test-model")
+        messages = agent._build_messages("Hi")
+        result_dict = agent._generate(messages)
+        content = agent._check_continuation(result_dict, messages)
+        assert content == "Part 1..."
+        assert result_dict["_continuation_timed_out"] is True

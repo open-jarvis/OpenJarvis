@@ -312,6 +312,35 @@ class TestHealth:
 
 
 class TestGenerate:
+    def test_generate_passes_remaining_timeout_to_async_loop(self, engine_mod):
+        mod, _ = engine_mod(
+            snapshots=["Paris"],
+            token_counts=[10, 8, 18],
+        )
+        eng = _engine(mod)
+        captured = {}
+
+        class _TimeoutLoop:
+            def run(self, coro, timeout=None):
+                captured["timeout"] = timeout
+                coro.close()
+                raise TimeoutError("AFM request timed out")
+
+            def shutdown(self):
+                return None
+
+        eng._loop = _TimeoutLoop()
+
+        with pytest.raises(TimeoutError, match="timed out"):
+            eng.generate(
+                [Message(role=Role.USER, content="Capital of France?")],
+                model="afm-3-core",
+                timeout=0.25,
+            )
+
+        assert captured["timeout"] == 0.25
+        eng.close()
+
     def test_returns_content_and_real_token_counts(self, engine_mod):
         # token_count call order: transcript-before, prompt, transcript-after
         mod, rec = engine_mod(

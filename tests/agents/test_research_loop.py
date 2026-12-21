@@ -7,6 +7,8 @@ require a running Ollama daemon.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from typing import Any, Dict, List, Optional, Sequence
 from unittest.mock import MagicMock
 
@@ -48,7 +50,13 @@ class _MockEngine:
         tools: Optional[List[Dict[str, Any]]] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
-        self.calls.append({"tools": tools, "messages": list(messages)})
+        self.calls.append(
+            {
+                "tools": tools,
+                "messages": list(messages),
+                "timeout": kwargs.get("timeout"),
+            }
+        )
         if self._responses:
             return (
                 self._responses.pop(0)
@@ -86,6 +94,198 @@ def stub_search() -> MagicMock:
     s = MagicMock()
     s.search.return_value = []
     return s
+
+
+def test_run_composes_outer_execution_deadline(
+    stub_search: MagicMock,
+) -> None:
+    from openjarvis.tools.request_context import execution_deadline
+
+    engine = _MockEngine(responses=[_text_response("direct answer")])
+    agent = ResearchAgent(
+        engine,
+        stub_search,
+        model="mock",
+        max_iterations=1,
+    )
+    with execution_deadline(0.01):
+        result = agent.run("test query", timeout=5.0)
+
+    assert "direct answer" in result.answer.lower()
+    assert engine.calls
+    assert engine.calls[0]["timeout"] is not None
+    assert engine.calls[0]["timeout"] <= 0.01
+
+
+def test_run_propagates_timeout_to_engine(stub_search: MagicMock) -> None:
+    engine = _MockEngine(responses=[_text_response("direct answer")])
+    agent = ResearchAgent(
+        engine,
+        stub_search,
+        model="mock",
+        max_iterations=1,
+    )
+
+    result = agent.run("test query", timeout=0.05)
+
+    assert "direct answer" in result.answer.lower()
+    assert engine.calls
+    assert engine.calls[0]["timeout"] is not None
+    assert engine.calls[0]["timeout"] <= 0.05
+
+
+def test_wrapped_engine_timeout_is_reported(stub_search: MagicMock) -> None:
+    import httpx
+
+    from openjarvis.engine._base import EngineConnectionError
+
+    class TimeoutEngine:
+        def __init__(self) -> None:
+            self.calls: List[Dict[str, Any]] = []
+
+        def generate(self, messages, **kwargs):
+            self.calls.append(dict(kwargs))
+            try:
+                raise httpx.ReadTimeout("read timed out")
+            except httpx.ReadTimeout as exc:
+                raise EngineConnectionError("model request timed out") from exc
+
+    engine = TimeoutEngine()
+    agent = ResearchAgent(
+        engine,
+        stub_search,
+        model="mock",
+        max_iterations=1,
+    )
+
+    result = agent.run("test query", timeout=0.05)
+
+    assert result.usage.get("timed_out") is True
+
+
+def test_run_uses_nested_remaining_execution_deadline(
+    stub_search: MagicMock,
+) -> None:
+    from openjarvis.tools.request_context import execution_deadline
+
+    engine = _MockEngine(responses=[_text_response("direct answer")])
+    agent = ResearchAgent(
+        engine,
+        stub_search,
+        model="mock",
+        max_iterations=1,
+    )
+
+    with execution_deadline(0.08):
+        with execution_deadline(0.03):
+            result = agent.run("test query", timeout=0.5)
+
+    assert "direct answer" in result.answer.lower()
+    assert engine.calls
+    assert engine.calls[0]["timeout"] is not None
+    assert engine.calls[0]["timeout"] <= 0.03
+
+
+def test_search_worker_is_cancelled_at_shared_deadline(
+    stub_search: MagicMock,
+) -> None:
+    del stub_search
+    side_effect_count = 0
+    passed_cancel_event: List[threading.Event] = []
+
+    class CooperativeSearch:
+        def search(
+            self,
+            query: str,
+            *,
+            person=None,
+            time_range=None,
+            sources=None,
+            limit=20,
+            cancel_event=None,
+            deadline=None,
+            timeout=None,
+        ) -> List[Any]:
+            del query, person, time_range, sources, limit, deadline, timeout
+            nonlocal side_effect_count
+            if cancel_event is not None:
+                passed_cancel_event.append(cancel_event)
+                while not cancel_event.is_set():
+                    side_effect_count += 1
+                    time.sleep(0.005)
+            return []
+
+    captured: List[Dict[str, Any]] = []
+
+    engine = _MockEngine(responses=[_search_call("call-1")])
+    agent = ResearchAgent(
+        engine,
+        CooperativeSearch(),
+        model="mock",
+        max_iterations=2,
+        on_event=captured.append,
+    )
+
+    started = time.monotonic()
+    result = agent.run("test query", timeout=0.03)
+    elapsed = time.monotonic() - started
+
+    assert result.usage.get("timed_out") is True
+    assert side_effect_count > 0
+    assert passed_cancel_event
+    assert passed_cancel_event[0].is_set()
+    assert elapsed < 0.5
+    assert not any(
+        event["type"] in {"search_result", "final_answer"} for event in captured
+    )
+
+
+def test_clarify_worker_is_cancelled_and_bounded(
+    stub_search: MagicMock,
+) -> None:
+    side_effect_count = 0
+    passed_cancel_event: List[threading.Event] = []
+
+    def cooperative_clarify(
+        question: str,
+        *,
+        cancel_event=None,
+        deadline=None,
+        timeout=None,
+    ) -> str:
+        del question, deadline, timeout
+        nonlocal side_effect_count
+        if cancel_event is not None:
+            passed_cancel_event.append(cancel_event)
+            while not cancel_event.is_set():
+                side_effect_count += 1
+                time.sleep(0.005)
+        return "too late"
+
+    engine = _MockEngine(responses=[_text_response("unused")])
+    agent = ResearchAgent(
+        engine,
+        stub_search,
+        model="mock",
+        max_iterations=2,
+        clarify_handler=cooperative_clarify,
+    )
+    cancel_event = threading.Event()
+
+    started = time.monotonic()
+    invocation = agent._execute_clarify(
+        {"question": "which one?"},
+        remaining_timeout=0.03,
+        cancel_event=cancel_event,
+        deadline=time.monotonic() + 0.03,
+    )
+    elapsed = time.monotonic() - started
+
+    assert invocation.response == "(clarification timed out)"
+    assert side_effect_count > 0
+    assert passed_cancel_event
+    assert passed_cancel_event[0].is_set()
+    assert elapsed < 0.5
 
 
 def test_forced_synthesis_when_budget_exhausts(stub_search: MagicMock) -> None:

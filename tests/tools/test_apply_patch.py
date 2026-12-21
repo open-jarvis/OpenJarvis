@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from openjarvis.tools.apply_patch import ApplyPatchTool
+from openjarvis.tools.request_context import request_context
 
 
 class TestApplyPatchTool:
@@ -19,6 +22,66 @@ class TestApplyPatchTool:
         result = tool.execute(patch="")
         assert result.success is False
         assert "No patch provided" in result.content
+
+    def test_scheduled_lane_cannot_patch_memory_file(self, tmp_path):
+        f = tmp_path / "MEMORY.md"
+        f.write_text("existing\n", encoding="utf-8")
+        patch = "--- a/MEMORY.md\n+++ b/MEMORY.md\n@@ -1 +1 @@\n-existing\n+scheduled\n"
+        with request_context(
+            requester_id="rest:local",
+            lane="scheduled",
+        ):
+            result = ApplyPatchTool().execute(
+                patch=patch,
+                path=str(f),
+                backup=False,
+            )
+        assert result.success is False
+        assert f.read_text(encoding="utf-8") == "existing\n"
+
+    def test_implicit_local_cannot_patch_memory_file(self, tmp_path):
+        f = tmp_path / "MEMORY.md"
+        f.write_text("existing\n", encoding="utf-8")
+        patch = (
+            "--- a/MEMORY.md\n"
+            "+++ b/MEMORY.md\n"
+            "@@ -1 +1 @@\n"
+            "-existing\n"
+            "+model inferred fact\n"
+        )
+        with request_context(
+            requester_id="rest:local",
+            lane="interactive",
+            explicit_memory_write=False,
+        ):
+            result = ApplyPatchTool().execute(
+                patch=patch,
+                path=str(f),
+                backup=False,
+            )
+        assert result.success is False
+        assert f.read_text(encoding="utf-8") == "existing\n"
+
+    def test_symlink_alias_cannot_patch_memory_file(self, tmp_path):
+        memory = tmp_path / "MEMORY.md"
+        memory.write_text("existing\n", encoding="utf-8")
+        alias = tmp_path / "notes.txt"
+        try:
+            alias.symlink_to(memory)
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+        patch = "--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1 @@\n-existing\n+symlink\n"
+        with request_context(
+            requester_id="telegram:user:111",
+            lane="interactive",
+        ):
+            result = ApplyPatchTool().execute(
+                patch=patch,
+                path=str(alias),
+                backup=False,
+            )
+        assert result.success is False
+        assert memory.read_text(encoding="utf-8") == "existing\n"
 
     def test_simple_one_hunk_patch(self, tmp_path):
         f = tmp_path / "hello.txt"
@@ -238,7 +301,24 @@ class TestApplyPatchTool:
         assert new_file.read_text(encoding="utf-8") == "line one\nline two\n"
         assert "backup_path" not in result.metadata
 
-    def test_create_new_file_auto_detect_path_nested_dirs(self, tmp_path):
+        def test_preserves_no_newline_marker_for_new_file(self, tmp_path):
+            target = tmp_path / "no-newline.txt"
+            patch = (
+                "--- /dev/null\n"
+                "+++ b/no-newline.txt\n"
+                "@@ -0,0 +1 @@\n"
+                "+single line\n"
+                "\\ No newline at end of file\n"
+            )
+
+            result = ApplyPatchTool(allowed_dirs=[str(tmp_path)]).execute(
+                patch=patch,
+                path=str(target),
+            )
+
+            assert result.success is True
+            assert target.read_text(encoding="utf-8") == "single line"
+
         nested_file = tmp_path / "sub" / "dir" / "created.txt"
         patch = (
             f"--- /dev/null\n+++ b/{nested_file}\n@@ -0,0 +1,1 @@\n+created content\n"
@@ -324,16 +404,21 @@ class TestApplyPatchTool:
     def test_creation_preserves_file_created_by_another_writer(
         self, tmp_path, monkeypatch
     ):
-        from pathlib import Path
-
         target = tmp_path / "raced.txt"
-        original_mkdir = Path.mkdir
+        real_os_open = os.open
+        raced = {"created": False}
 
-        def create_directory_and_racing_file(directory, *args, **kwargs):
-            original_mkdir(directory, *args, **kwargs)
-            target.write_text("another writer\n", encoding="utf-8")
+        def racing_open(path, flags, mode=0o777, *, dir_fd=None):
+            if (
+                not raced["created"]
+                and os.fspath(path) == target.name
+                and dir_fd is not None
+            ):
+                raced["created"] = True
+                target.write_text("another writer\n", encoding="utf-8")
+            return real_os_open(path, flags, mode, dir_fd=dir_fd)
 
-        monkeypatch.setattr(Path, "mkdir", create_directory_and_racing_file)
+        monkeypatch.setattr(os, "open", racing_open)
         patch = "--- /dev/null\n+++ b/raced.txt\n@@ -0,0 +1 @@\n+new content\n"
 
         result = ApplyPatchTool().execute(patch=patch, path=str(target))
@@ -412,3 +497,127 @@ class TestApplyPatchTool:
         assert result.success is False
         assert "outside allowed directories" in result.content
         assert outside.read_text(encoding="utf-8") == "before\n"
+
+    def test_rejects_non_sensitive_symlink_alias(self, tmp_path):
+        target = tmp_path / "target.txt"
+        target.write_text("before\n", encoding="utf-8")
+        alias = tmp_path / "alias.txt"
+        try:
+            alias.symlink_to(target)
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+        patch = "@@ -1 +1 @@\n-before\n+after\n"
+
+        result = ApplyPatchTool(allowed_dirs=[str(tmp_path)]).execute(
+            patch=patch,
+            path=str(alias),
+            backup=False,
+        )
+
+        assert result.success is False
+        assert "symlink" in result.content.lower()
+        assert target.read_text(encoding="utf-8") == "before\n"
+
+    def test_symlink_swap_during_existing_patch_read_is_rejected(
+        self, tmp_path, monkeypatch
+    ):
+        target = tmp_path / "raced.txt"
+        target.write_text("before\n", encoding="utf-8")
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside unchanged\n", encoding="utf-8")
+        patch = "@@ -1 +1 @@\n-before\n+after\n"
+        real_os_open = os.open
+
+        def racing_open(path, flags, mode=0o777, *, dir_fd=None):
+            if os.fspath(path) == target.name and dir_fd is not None:
+                if not target.is_symlink():
+                    target.symlink_to(outside)
+            return real_os_open(path, flags, mode, dir_fd=dir_fd)
+
+        monkeypatch.setattr(os, "open", racing_open)
+
+        result = ApplyPatchTool(allowed_dirs=[str(tmp_path)]).execute(
+            patch=patch,
+            path=str(target),
+            backup=False,
+        )
+
+        assert result.success is False
+        assert outside.read_text(encoding="utf-8") == "outside unchanged\n"
+
+    def test_rejects_symlink_backup_without_modifying_target(self, tmp_path):
+        target = tmp_path / "backup-race.txt"
+        target.write_text("before\n", encoding="utf-8")
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside unchanged\n", encoding="utf-8")
+        bak = tmp_path / "backup-race.txt.bak"
+        try:
+            bak.symlink_to(outside)
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+        patch = "@@ -1 +1 @@\n-before\n+after\n"
+
+        result = ApplyPatchTool(allowed_dirs=[str(tmp_path)]).execute(
+            patch=patch,
+            path=str(target),
+            backup=True,
+        )
+
+        assert result.success is False
+        assert target.read_text(encoding="utf-8") == "before\n"
+        assert outside.read_text(encoding="utf-8") == "outside unchanged\n"
+
+    def test_existing_patch_rejects_concurrent_metadata_change(
+        self,
+        tmp_path,
+    ):
+        import time
+
+        import openjarvis.tools.apply_patch as apply_patch_module
+
+        target = tmp_path / "concurrent-edit.txt"
+        target.write_text("before\n", encoding="utf-8")
+        original_stat = target.stat()
+        time.sleep(0.01)
+        target.write_text("another writer\n", encoding="utf-8")
+
+        with pytest.raises(RuntimeError, match="changed"):
+            apply_patch_module._write_existing_nofollow(
+                target,
+                None,
+                original_stat,
+                "stale patched content\n",
+            )
+        assert target.read_text(encoding="utf-8") == "another writer\n"
+
+    def test_portable_backup_rejects_symlink(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        import openjarvis.tools.apply_patch as apply_patch_module
+
+        target = tmp_path / "portable-backup.txt"
+        target.write_text("before\n", encoding="utf-8")
+        outside = tmp_path / "outside.txt"
+        outside.write_text("outside unchanged\n", encoding="utf-8")
+        bak = tmp_path / "portable-backup.txt.bak"
+        try:
+            bak.symlink_to(outside)
+        except OSError:
+            pytest.skip("filesystem does not permit symlinks")
+        monkeypatch.setattr(
+            apply_patch_module,
+            "_open_directory_chain",
+            lambda *args, **kwargs: None,
+        )
+
+        result = ApplyPatchTool(allowed_dirs=[str(tmp_path)]).execute(
+            patch="@@ -1 +1 @@\n-before\n+after\n",
+            path=str(target),
+            backup=True,
+        )
+
+        assert result.success is False
+        assert target.read_text(encoding="utf-8") == "before\n"
+        assert outside.read_text(encoding="utf-8") == "outside unchanged\n"

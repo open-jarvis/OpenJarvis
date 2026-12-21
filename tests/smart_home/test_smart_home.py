@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import threading
 import time
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -32,11 +33,17 @@ from openjarvis.smart_home.events import (
 )
 from openjarvis.smart_home.policy import (
     SmartHomeToolPolicy,
+    _execute_tool_with_timeout,
+    _validate_ha_read_arguments,
     classify_homeassistant_tool,
     execute_homeassistant_action,
+    looks_like_homeassistant_follow_up,
+    resolve_homeassistant_follow_up_context,
 )
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 from openjarvis.tools.approval_store import (
+    DECISION_ALWAYS_APPROVE,
+    DECISION_ALWAYS_DENY,
     STATUS_APPROVED,
     STATUS_EXECUTED,
     STATUS_EXPIRED,
@@ -51,6 +58,14 @@ from openjarvis.tools.proactive_tools import (
 )
 
 TEST_REQUESTER_ID = "test-requester"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _restart_homeassistant_tool_runner():
+    from openjarvis.smart_home.policy import _HA_TOOL_RUNNER
+
+    _HA_TOOL_RUNNER.restart()
+    yield
 
 
 class _FakeHaTool(BaseTool):
@@ -111,6 +126,120 @@ class _FakeHaTool(BaseTool):
             success=self._success,
             content="ok" if self._success else "failed",
         )
+
+
+def test_ha_timeout_signals_cooperative_cancellation() -> None:
+    captured: dict[str, object] = {}
+
+    class CooperativeSlowTool(BaseTool):
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name="cooperative_ha",
+                description="Cooperative HA timeout test",
+                parameters={"type": "object", "properties": {}},
+                timeout_seconds=0.01,
+            )
+
+        def execute(self, **params):
+            from openjarvis.tools.request_context import get_tool_cancel_event
+
+            cancel_event = get_tool_cancel_event()
+            captured["event"] = cancel_event
+            if cancel_event is not None:
+                cancel_event.wait(1.0)
+            return ToolResult(
+                tool_name="cooperative_ha",
+                success=True,
+                content="late success",
+            )
+
+    result = _execute_tool_with_timeout(
+        CooperativeSlowTool(),
+        timeout_seconds=0.02,
+    )
+
+    assert result.success is False
+    assert result.metadata["error_kind"] == "timeout"
+    cancel_event = captured.get("event")
+    assert isinstance(cancel_event, threading.Event)
+    assert cancel_event.is_set()
+
+
+def test_ha_timeout_is_capped_by_outer_execution_deadline() -> None:
+    from openjarvis.tools.request_context import execution_deadline
+
+    class SlowTool(BaseTool):
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name="slow_outer_deadline",
+                description="Outer deadline test",
+                parameters={"type": "object", "properties": {}},
+                timeout_seconds=30.0,
+            )
+
+        def execute(self, **params):
+            threading.Event().wait(0.05)
+            return ToolResult(
+                tool_name="slow_outer_deadline",
+                success=True,
+                content="late success",
+            )
+
+    with execution_deadline(0.01):
+        result = _execute_tool_with_timeout(
+            SlowTool(),
+            timeout_seconds=30.0,
+        )
+
+    assert result.success is False
+    assert result.metadata["error_kind"] == "timeout"
+
+
+def test_repeated_ha_timeouts_use_bounded_workers() -> None:
+    from openjarvis.smart_home.policy import _MAX_HA_TOOL_WORKERS
+
+    class BrieflyStuckTool(BaseTool):
+        @property
+        def spec(self) -> ToolSpec:
+            return ToolSpec(
+                name="stuck_ha",
+                description="Repeated HA timeout test",
+                parameters={"type": "object", "properties": {}},
+                timeout_seconds=0.01,
+            )
+
+        def execute(self, **params):
+            threading.Event().wait(0.05)
+            return ToolResult(
+                tool_name="stuck_ha",
+                success=True,
+                content="late success",
+            )
+
+    def live_ha_workers() -> set[threading.Thread]:
+        return {
+            thread
+            for thread in threading.enumerate()
+            if thread.name.startswith("openjarvis-ha-tool-")
+        }
+
+    workers_before = live_ha_workers()
+    results = [
+        _execute_tool_with_timeout(
+            BrieflyStuckTool(),
+            timeout_seconds=0.01,
+        )
+        for _ in range(24)
+    ]
+    # Let brief test workers drain before later HA tests submit work.
+    time.sleep(0.15)
+    workers_after = live_ha_workers()
+
+    assert len(workers_after) <= _MAX_HA_TOOL_WORKERS
+    assert len(workers_after - workers_before) <= _MAX_HA_TOOL_WORKERS
+    assert all(not result.success for result in results)
 
 
 class _FakeChannel:
@@ -189,9 +318,46 @@ def test_whatsapp_baileys_channel_rejects_unlisted_sender() -> None:
 
 def test_homeassistant_tool_risk_classification() -> None:
     assert classify_homeassistant_tool("hassGetState") == "read"
+    assert classify_homeassistant_tool("ha_get_state") == "read"
     assert classify_homeassistant_tool("hassTurnOn") == "normal"
     assert classify_homeassistant_tool("hassCreateAutomation") == "sensitive"
     assert classify_homeassistant_tool("hassUnlockDoor") == "sensitive"
+    assert classify_homeassistant_tool("hassGetStateUnlockDoor") == "sensitive"
+    assert classify_homeassistant_tool("ha_call_read_tool") == "read"
+    assert classify_homeassistant_tool("ha_call_write_tool") == "normal"
+
+
+def test_mixed_read_write_payload_is_rejected() -> None:
+    assert _validate_ha_read_arguments(
+        "hassGetStateUnlockDoor",
+        {"service": "unlock", "entity_id": "lock.front_door"},
+    )
+    assert _validate_ha_read_arguments(
+        "ha_call_read_tool",
+        {
+            "name": "hassUnlockDoor",
+            "arguments": {"entity_id": "lock.front_door"},
+        },
+    )
+    assert _validate_ha_read_arguments(
+        "ha_call_read_tool",
+        {
+            "arguments": {
+                "service": "unlock",
+                "entity_id": "lock.front_door",
+            }
+        },
+    )
+
+
+def test_deeply_nested_read_payload_is_rejected() -> None:
+    nested: dict = {"service": "unlock"}
+    for _ in range(8):
+        nested = {"payload": nested}
+    assert _validate_ha_read_arguments(
+        "ha_call_read_tool",
+        nested,
+    )
 
 
 def test_sensitive_action_is_queued_and_not_allowed(tmp_path: Path) -> None:
@@ -216,6 +382,25 @@ def test_sensitive_action_is_queued_and_not_allowed(tmp_path: Path) -> None:
     store.close()
 
 
+def test_live_requester_context_overrides_legacy_ha_setter(tmp_path: Path) -> None:
+    from openjarvis.tools.request_context import request_context
+
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    policy = SmartHomeToolPolicy(
+        {"hassGetState"},
+        approval_store=store,
+    )
+    policy.set_requester("user:A")
+
+    with request_context(requester_id="user:B"):
+        result = policy("hassGetState", {"entity_id": "light.kitchen"})
+
+    assert isinstance(result, ToolResult)
+    assert result.success is False
+    assert "context" in result.content.lower()
+    store.close()
+
+
 def test_read_and_normal_actions_are_allowed(tmp_path: Path) -> None:
     store = ApprovalStore(str(tmp_path / "approvals.db"))
     policy = SmartHomeToolPolicy(
@@ -227,6 +412,72 @@ def test_read_and_normal_actions_are_allowed(tmp_path: Path) -> None:
     assert policy("hassGetState", {"entity_id": "light.kitchen"}) is True
     assert policy("hassTurnOn", {"entity_id": "light.kitchen"}) is True
     assert store.list_pending(requester_id=TEST_REQUESTER_ID) == []
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("decision", "approved", "expected"),
+    [
+        (DECISION_ALWAYS_APPROVE, True, True),
+        (DECISION_ALWAYS_DENY, False, False),
+    ],
+)
+def test_t2_permission_memory_is_honored(
+    tmp_path: Path,
+    decision: str,
+    approved: bool,
+    expected: bool,
+) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    policy = SmartHomeToolPolicy(
+        {"hassTurnOn"},
+        approval_store=store,
+    )
+    policy.set_requester(TEST_REQUESTER_ID)
+    first = policy("hassTurnOn", {"entity_id": "media_player.tv"})
+    assert isinstance(first, ToolResult)
+    pending = store.list_pending(requester_id=TEST_REQUESTER_ID)
+    assert len(pending) == 1
+
+    store.set_permission(
+        pending[0].permission_key,
+        decision,
+        approved=approved,
+        requester_id=TEST_REQUESTER_ID,
+    )
+    second = policy("hassTurnOn", {"entity_id": "media_player.tv"})
+
+    if expected:
+        assert second is True
+    else:
+        assert isinstance(second, ToolResult)
+        assert second.success is False
+    store.close()
+
+
+def test_t3_permission_memory_never_auto_approves(tmp_path: Path) -> None:
+    store = ApprovalStore(str(tmp_path / "approvals.db"))
+    policy = SmartHomeToolPolicy(
+        {"hassUnlockDoor"},
+        approval_store=store,
+    )
+    policy.set_requester(TEST_REQUESTER_ID)
+    first = policy("hassUnlockDoor", {"entity_id": "lock.front_door"})
+    assert isinstance(first, ToolResult)
+    pending = store.list_pending(requester_id=TEST_REQUESTER_ID)
+    assert len(pending) == 1
+    assert pending[0].tier == TIER_HIGH
+
+    store.set_permission(
+        pending[0].permission_key,
+        DECISION_ALWAYS_APPROVE,
+        approved=True,
+        requester_id=TEST_REQUESTER_ID,
+    )
+    second = policy("hassUnlockDoor", {"entity_id": "lock.front_door"})
+    assert isinstance(second, ToolResult)
+    assert second.success is False
+    assert "ממתינה לאישור" in second.content
     store.close()
 
 
@@ -434,6 +685,7 @@ def test_execute_approved_homeassistant_action(tmp_path: Path) -> None:
         permission_key="homeassistant:hassUnlockDoor",
         tier=TIER_HIGH,
         requester_id="972501234567",
+        chat_id="whatsapp",
     )
     store.update_status(
         action.id,
@@ -466,6 +718,7 @@ def test_hebrew_approval_reply_executes_and_marks_status(tmp_path: Path) -> None
         permission_key="homeassistant:hassUnlockDoor",
         tier=TIER_HIGH,
         requester_id="972501234567",
+        chat_id="whatsapp",
     )
 
     executed = []
@@ -482,10 +735,24 @@ def test_hebrew_approval_reply_executes_and_marks_status(tmp_path: Path) -> None
         ),
     )
 
+    bridge.handle_incoming(
+        "972501234567",
+        "/pending",
+        "whatsapp",
+        chat_id="whatsapp",
+    )
+
+    bridge.handle_incoming(
+        "972501234567",
+        "/pending",
+        "whatsapp",
+        chat_id="whatsapp",
+    )
     reply = bridge.handle_incoming(
         "972501234567",
         f"{action.id} כן",
         "whatsapp",
+        chat_id="whatsapp",
     )
     assert "בוצעה" in reply
     assert executed == [action.id]
@@ -503,12 +770,20 @@ def test_approval_parser_requires_matching_requester(tmp_path: Path) -> None:
         permission_key="homeassistant:ha_call_write_tool",
         tier=TIER_HIGH,
         requester_id="111",
+        chat_id="chat-a",
+    )
+    assert store.present_action(
+        action.id,
+        requester_id="111",
+        chat_id="chat-a",
     )
 
     wrong = parse_approval_response(
         f"{action.id} כן",
         store,
         requester_id="222",
+        presented_action_ids={action.id},
+        chat_id="chat-a",
     )
     assert wrong == []
     assert store.get_action(action.id).status == STATUS_PENDING
@@ -517,6 +792,8 @@ def test_approval_parser_requires_matching_requester(tmp_path: Path) -> None:
         f"{action.id} כן",
         store,
         requester_id="111",
+        presented_action_ids={action.id},
+        chat_id="chat-a",
     )
     assert right == [{"id": action.id, "approved": True, "remembered": False}]
     store.close()
@@ -534,16 +811,26 @@ def test_approval_parser_rejects_replay(tmp_path: Path) -> None:
         permission_key="homeassistant:hassUnlockDoor",
         tier=TIER_HIGH,
         requester_id=TEST_REQUESTER_ID,
+        chat_id="chat-a",
+    )
+    assert store.present_action(
+        action.id,
+        requester_id=TEST_REQUESTER_ID,
+        chat_id="chat-a",
     )
     first = parse_approval_response(
         f"{action.id} כן",
         store,
         requester_id=TEST_REQUESTER_ID,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
     )
     replay = parse_approval_response(
         f"{action.id} כן",
         store,
         requester_id=TEST_REQUESTER_ID,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
     )
     assert first == [{"id": action.id, "approved": True, "remembered": False}]
     assert replay == []
@@ -561,6 +848,7 @@ def test_record_decision_rejects_expired_action(tmp_path: Path) -> None:
         tier=TIER_HIGH,
         ttl_hours=0,
         requester_id=TEST_REQUESTER_ID,
+        chat_id="chat-a",
     )
     tool = RecordDecisionTool(store=store)
     tool.set_requester(TEST_REQUESTER_ID)
@@ -584,6 +872,12 @@ def test_record_decision_does_not_remember_high_tier(tmp_path: Path) -> None:
         permission_key="homeassistant:hassDeleteAutomation",
         tier=TIER_HIGH,
         requester_id=TEST_REQUESTER_ID,
+        chat_id="chat-a",
+    )
+    assert store.present_action(
+        action.id,
+        requester_id=TEST_REQUESTER_ID,
+        chat_id="chat-a",
     )
     tool = RecordDecisionTool(store=store)
     tool.set_requester(TEST_REQUESTER_ID)
@@ -635,6 +929,8 @@ def test_approval_parser_rejects_expired_action(tmp_path: Path) -> None:
         f"{action.id} כן",
         store,
         requester_id=TEST_REQUESTER_ID,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
     )
     assert processed == []
     assert store.get_action(action.id).status == STATUS_EXPIRED
@@ -716,11 +1012,19 @@ def test_approval_parser_supports_hebrew_and_denial(tmp_path: Path) -> None:
         permission_key="homeassistant:hassDeleteAutomation",
         tier=TIER_HIGH,
         requester_id=TEST_REQUESTER_ID,
+        chat_id="chat-a",
+    )
+    assert store.present_action(
+        action.id,
+        requester_id=TEST_REQUESTER_ID,
+        chat_id="chat-a",
     )
     processed = parse_approval_response(
         f"{action.id} לא",
         store,
         requester_id=TEST_REQUESTER_ID,
+        presented_action_ids={action.id},
+        chat_id="chat-a",
     )
     assert processed == [{"id": action.id, "approved": False, "remembered": False}]
     assert store.get_action(action.id).status == "denied"
@@ -990,3 +1294,69 @@ def test_whatsapp_cloud_webhook_sends_processed_reply() -> None:
         "972501234567",
         "האור נדלק.",
     )
+
+
+def test_home_assistant_follow_up_resolves_unique_entity() -> None:
+    prior = [
+        {
+            "role": "assistant",
+            "content": "המזגן בסלון (climate.living_room) פועל כרגע.",
+        }
+    ]
+
+    assert looks_like_homeassistant_follow_up("ומה הוא עושה?", prior) is True
+    resolved = resolve_homeassistant_follow_up_context(
+        "ומה הוא עושה?",
+        prior,
+    )
+    assert resolved["room"] == "סלון"
+    assert resolved["unique_entity_id"] == "climate.living_room"
+    assert resolved["ambiguous"] is False
+
+
+def test_home_assistant_follow_up_resolves_english_pronoun() -> None:
+    prior = [
+        {
+            "role": "assistant",
+            "content": "The living-room light (light.living_room) is on.",
+        }
+    ]
+
+    assert looks_like_homeassistant_follow_up("is it off?", prior) is True
+    resolved = resolve_homeassistant_follow_up_context(
+        "is it off?",
+        prior,
+    )
+    assert resolved["room"] == "סלון"
+    assert resolved["unique_entity_id"] == "light.living_room"
+    assert resolved["ambiguous"] is False
+
+
+def test_home_assistant_follow_up_flags_ambiguous_pronoun() -> None:
+    prior = [
+        {
+            "role": "assistant",
+            "content": ("climate.living_room and light.kitchen are active."),
+        }
+    ]
+
+    assert looks_like_homeassistant_follow_up("what about it?", prior) is True
+    resolved = resolve_homeassistant_follow_up_context("what about it?", prior)
+    assert resolved["ambiguous"] is True
+    assert resolved["unique_entity_id"] == ""
+
+
+def test_explicit_new_room_overrides_prior_entity() -> None:
+    prior = [
+        {
+            "role": "assistant",
+            "content": "המזגן בסלון (climate.living_room) פועל.",
+        }
+    ]
+
+    resolved = resolve_homeassistant_follow_up_context(
+        "what about the kitchen light?",
+        prior,
+    )
+    assert resolved["room"] == "מטבח"
+    assert resolved["unique_entity_id"] == ""

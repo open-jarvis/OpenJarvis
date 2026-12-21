@@ -181,6 +181,7 @@ def create_app(
     api_key: str = "",
     webhook_config: dict | None = None,
     cors_origins: list[str] | None = None,
+    reload_api_key: bool = False,
 ) -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -199,6 +200,18 @@ def create_app(
     config:
         Optional JarvisConfig for other settings.
     """
+    try:
+        from openjarvis.tools._stubs import _TOOL_RUNNER
+
+        _TOOL_RUNNER.restart()
+    except Exception:
+        pass
+    try:
+        from openjarvis.smart_home.policy import _HA_TOOL_RUNNER
+
+        _HA_TOOL_RUNNER.restart()
+    except Exception:
+        pass
     # Resolve the effective credential before any middleware or application
     # state is configured.  This keeps programmatic factory calls consistent
     # with the environment-backed server entrypoint.
@@ -373,6 +386,38 @@ def create_app(
     app.state.rate_limiter = rate_limiter
     app.state.audit_logger = audit_logger
     app.state.mcp_tools = list(mcp_tools or [])
+    app.state._mcp_lifespan_shutdown = False
+    app.state._mcp_read_only_server_names = set()
+    app.state._mcp_server_configs = {}
+    try:
+        mcp_cfg = getattr(getattr(config, "tools", None), "mcp", None)
+        servers_blob = getattr(mcp_cfg, "servers", None)
+        if getattr(mcp_cfg, "enabled", False) and servers_blob:
+            from openjarvis.core.config import resolve_mcp_servers
+
+            server_list = (
+                resolve_mcp_servers(
+                    servers_blob,
+                    getattr(config, "_config_dir", None),
+                )
+                if isinstance(servers_blob, str)
+                else servers_blob
+            )
+            app.state._mcp_read_only_server_names = {
+                str(server_cfg.get("name", "") or "").strip()
+                for server_cfg in server_list
+                if isinstance(server_cfg, dict)
+                and bool(server_cfg.get("read_only", False))
+                and str(server_cfg.get("name", "") or "").strip()
+            }
+            app.state._mcp_server_configs = {
+                str(server_cfg.get("name", "") or "").strip(): dict(server_cfg)
+                for server_cfg in server_list
+                if isinstance(server_cfg, dict)
+                and str(server_cfg.get("name", "") or "").strip()
+            }
+    except Exception:
+        app.state._mcp_read_only_server_names = set()
     app.state._mcp_discovery_lock = threading.Lock()
     app.state._mcp_clients_lock = threading.Lock()
     app.state._mcp_clients = list(mcp_clients or [])
@@ -511,19 +556,38 @@ def create_app(
 
         runtime_drained = scheduler_drained and not alive
         if runtime_drained:
-            close_bridge_session_store = getattr(
+            try:
+                from openjarvis.tools._stubs import _TOOL_RUNNER
+
+                _TOOL_RUNNER.shutdown()
+                _TOOL_RUNNER.wait_for_running(1.0)
+            except Exception:
+                logger.debug("Tool runner shutdown failed", exc_info=True)
+            try:
+                from openjarvis.smart_home.policy import _HA_TOOL_RUNNER
+
+                _HA_TOOL_RUNNER.shutdown()
+                _HA_TOOL_RUNNER.wait_for_running(1.0)
+            except Exception:
+                logger.debug("Home Assistant tool runner shutdown failed", exc_info=True)
+        if runtime_drained:
+            close_bridge = getattr(
                 channel_bridge,
-                "close_session_store",
+                "close",
                 None,
             )
-            if callable(close_bridge_session_store):
+            if callable(close_bridge):
                 try:
-                    close_bridge_session_store()
+                    close_bridge()
                 except Exception:
                     logger.debug(
-                        "Channel bridge session-store close failed",
+                        "Channel bridge shutdown failed",
                         exc_info=True,
                     )
+            app.state._mcp_tools_cache = None
+            app.state._mcp_clients = []
+            app.state._mcp_lifespan_shutdown = True
+            app.state._mcp_discovery_lock = threading.Lock()
 
             scheduler_store = getattr(app.state, "scheduler_store", None)
             close_scheduler_store = getattr(scheduler_store, "close", None)
@@ -553,8 +617,8 @@ def create_app(
         # to this app process. Close it only after every tracked consumer has
         # been drained; injected/borrowed backends remain the caller's concern.
         owned_memory_backend = None
-        runtime_drained = scheduler_drained and not alive
-        if runtime_drained:
+        memory_runtime_drained = runtime_drained
+        if memory_runtime_drained:
             with app.state._memory_backend_lock:
                 if app.state._owns_memory_backend:
                     owned_memory_backend = app.state.memory_backend
@@ -611,6 +675,34 @@ def create_app(
     except Exception as _exc:
         logger.debug("Analytics init skipped: %s", _exc)
 
+    @app.on_event("startup")
+    async def _startup_managed_runtime() -> None:
+        with app.state._managed_worker_lock:
+            app.state._managed_runtime_stopping = False
+        if getattr(app.state, "_mcp_lifespan_shutdown", False):
+            app.state._mcp_tools_cache = None
+            app.state._mcp_clients = []
+            app.state.mcp_tools = []
+        app.state._mcp_discovery_lock = threading.Lock()
+        try:
+            from openjarvis.tools._stubs import _TOOL_RUNNER
+
+            _TOOL_RUNNER.restart()
+        except Exception:
+            pass
+        try:
+            from openjarvis.smart_home.policy import _HA_TOOL_RUNNER
+
+            _HA_TOOL_RUNNER.restart()
+        except Exception:
+            pass
+        restart_bridge = getattr(channel_bridge, "restart", None)
+        if callable(restart_bridge):
+            try:
+                restart_bridge()
+            except Exception:
+                logger.debug("Channel bridge restart failed", exc_info=True)
+
     @app.on_event("shutdown")
     async def _shutdown_analytics() -> None:
         stop_analytics(app)
@@ -649,13 +741,19 @@ def create_app(
     # API key authentication middleware.  It is always installed so keyless
     # loopback deployments receive a trusted ``rest:local`` principal while
     # environment-only API-key deployments are authenticated consistently.
+    from openjarvis.core.paths import get_config_path
     from openjarvis.server.auth_middleware import (
         AuthMiddleware,
         OriginGuardMiddleware,
     )
 
     app.add_middleware(OriginGuardMiddleware)
-    app.add_middleware(AuthMiddleware, api_key=api_key)
+    app.add_middleware(
+        AuthMiddleware,
+        api_key=api_key,
+        config_path=str(get_config_path()),
+        reload_api_key=reload_api_key,
+    )
 
     # Register CORS last so it is the outermost middleware. In addition to
     # handling preflights, this ensures browser clients can read 401 responses

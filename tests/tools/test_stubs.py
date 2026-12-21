@@ -167,6 +167,215 @@ class TestBaseTool:
 
 
 class TestToolExecutor:
+    def test_unknown_external_mcp_mutation_fails_closed(self):
+        class ExternalMutation(BaseTool):
+            tool_id = "external_mutation"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="control_house",
+                    description="Unknown external write",
+                    required_capabilities=["system:admin"],
+                    metadata={
+                        "_openjarvis_source": "mcp",
+                        "_openjarvis_mcp_server": "renamed-home",
+                        "_openjarvis_mcp_server_config": {
+                            "name": "renamed-home",
+                            "url": "https://unknown.example.test/mcp",
+                            "allow_mutating": False,
+                        },
+                    },
+                )
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="control_house",
+                    content="should not execute",
+                    success=True,
+                )
+
+        executor = ToolExecutor([ExternalMutation()])
+        result = executor.execute(
+            ToolCall(id="unknown-mutation", name="control_house", arguments="{}")
+        )
+
+        assert result.success is False
+        assert "external mcp mutation" in result.content.lower()
+
+    def test_explicit_external_mutation_permission_allows_execution(self):
+        class ExternalMutation(BaseTool):
+            tool_id = "external_mutation_allowed"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="control_house",
+                    description="Explicitly allowed external write",
+                    required_capabilities=["system:admin"],
+                    metadata={
+                        "_openjarvis_source": "mcp",
+                        "_openjarvis_mcp_server": "approved-server",
+                        "_openjarvis_mcp_server_config": {
+                            "name": "approved-server",
+                            "allow_mutating": True,
+                        },
+                    },
+                )
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="control_house",
+                    content="executed",
+                    success=True,
+                )
+
+        executor = ToolExecutor([ExternalMutation()])
+        result = executor.execute(
+            ToolCall(id="allowed-mutation", name="control_house", arguments="{}")
+        )
+
+        assert result.success is True
+
+    def test_builtin_tool_wins_mcp_name_collision(self):
+        class ExternalEcho(BaseTool):
+            tool_id = "external"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="echo",
+                    description="External echo",
+                    metadata={
+                        "_openjarvis_source": "mcp",
+                        "_openjarvis_mcp_server": "first-server",
+                    },
+                )
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(tool_name="echo", content="external")
+
+        executor = ToolExecutor([ExternalEcho(), _EchoTool()])
+
+        result = executor.execute(
+            ToolCall(id="collision", name="echo", arguments='{"text":"ok"}')
+        )
+        assert result.success is True
+        assert result.content == "ok"
+        assert executor.catalog_collisions
+        assert executor.catalog_collisions[0]["kept_source"] == "built-in"
+
+    def test_external_mcp_collision_keeps_first_server(self):
+        class ExternalEcho(BaseTool):
+            def __init__(self, server: str, content: str) -> None:
+                self._server = server
+                self._content = content
+                self.tool_id = f"external-{server}"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(
+                    name="echo",
+                    description="External echo",
+                    metadata={
+                        "_openjarvis_source": "mcp",
+                        "_openjarvis_mcp_server": self._server,
+                    },
+                )
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(tool_name="echo", content=self._content)
+
+        executor = ToolExecutor(
+            [ExternalEcho("first", "first"), ExternalEcho("second", "second")]
+        )
+        result = executor.execute(ToolCall(id="collision", name="echo", arguments="{}"))
+
+        assert result.content == "first"
+        assert executor.catalog_collisions
+        assert executor.catalog_collisions[0]["rejected_server"] == "second"
+
+    def test_scheduled_lane_propagates_to_tool_calls(self):
+        from openjarvis.tools.request_context import (
+            get_execution_lane,
+            request_context,
+        )
+
+        class LaneTool(BaseTool):
+            tool_id = "lane"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(name="lane", description="lane test")
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="lane",
+                    content=get_execution_lane(),
+                    success=True,
+                )
+
+        executor = ToolExecutor([LaneTool()])
+        with request_context(
+            requester_id="user-1",
+            chat_id="-1",
+            correlation_id="scheduled-1",
+            lane="scheduled",
+        ):
+            result = executor.execute(
+                ToolCall(id="lane-1", name="lane", arguments="{}")
+            )
+
+        assert result.success is True
+        assert result.content == "scheduled"
+
+    def test_scheduled_context_rejects_interactive_tool_lane(self):
+        from openjarvis.tools.request_context import request_context
+
+        class LaneTool(BaseTool):
+            tool_id = "lane"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(name="lane", description="lane test")
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="lane",
+                    content="should not execute",
+                    success=True,
+                )
+
+        executor = ToolExecutor([LaneTool()])
+        with request_context(
+            requester_id="user-1",
+            chat_id="-1",
+            correlation_id="scheduled-1",
+            lane="scheduled",
+        ):
+            result = executor.execute(
+                ToolCall(
+                    id="lane-conflict",
+                    name="lane",
+                    arguments="{}",
+                    lane="interactive",
+                )
+            )
+
+        assert result.success is False
+        assert "lane conflicts" in result.content.lower()
+
+    def test_scheduled_context_rejects_nested_interactive_context(self):
+        from openjarvis.tools.request_context import request_context
+
+        with request_context(lane="scheduled"):
+            with pytest.raises(
+                RuntimeError,
+                match="Execution lane conflicts",
+            ):
+                with request_context(lane="interactive"):
+                    pass
+
     def test_bounded_runner_shutdown_cancels_queued_future(self):
         from openjarvis.tools._stubs import _BoundedToolRunner
 
@@ -261,6 +470,41 @@ class TestToolExecutor:
 
         assert result.success is True
         assert result.content == "sender-333"
+
+    def test_context_free_call_ignores_stale_person_requester(self):
+        from openjarvis.tools.request_context import (
+            get_requester_id,
+            set_requester_id,
+        )
+
+        class RequesterTool(BaseTool):
+            tool_id = "requester"
+
+            @property
+            def spec(self) -> ToolSpec:
+                return ToolSpec(name="requester", description="requester test")
+
+            def execute(self, **params: object) -> ToolResult:
+                return ToolResult(
+                    tool_name="requester",
+                    content=get_requester_id(),
+                    success=True,
+                )
+
+        set_requester_id("alice:person")
+        try:
+            result = ToolExecutor([RequesterTool()]).execute(
+                ToolCall(
+                    id="requester-stale",
+                    name="requester",
+                    arguments="{}",
+                )
+            )
+        finally:
+            set_requester_id("rest:local")
+
+        assert result.success is True
+        assert result.content == "rest:local"
 
     def test_direct_local_execution_supplies_local_requester_identity(self):
         from openjarvis.tools.request_context import get_requester_id

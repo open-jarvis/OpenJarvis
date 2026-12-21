@@ -32,6 +32,28 @@ class TestSimpleAgent:
         assert result.turns == 1
         engine.generate.assert_called_once()
 
+    def test_continuation_timeout_returns_timed_out_result(self):
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.generate.side_effect = [
+            {
+                "content": "Part 1",
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+                "model": "test-model",
+                "finish_reason": "length",
+            },
+            TimeoutError("continuation timed out"),
+        ]
+        agent = SimpleAgent(engine, "test-model")
+
+        result = agent.run("Hello")
+
+        assert result.metadata["timed_out"] is True
+
     def test_agent_id(self):
         engine = _make_mock_engine()
         agent = SimpleAgent(engine, "test-model")

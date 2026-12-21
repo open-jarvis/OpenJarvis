@@ -172,6 +172,7 @@ async def _stream_openai(
     max_tokens: int,
     base_url: str = "https://api.openai.com/v1",
     api_key_name: str = "OPENAI_API_KEY",
+    timeout_seconds: float = 300.0,
 ) -> AsyncIterator[str]:
     keys = _load_keys()
     api_key = keys.get(api_key_name, "")
@@ -186,7 +187,7 @@ async def _stream_openai(
         "stream": True,
     }
 
-    async with httpx.AsyncClient(timeout=180) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         async with client.stream(
             "POST",
             f"{base_url}/chat/completions",
@@ -217,6 +218,7 @@ async def _stream_anthropic(
     messages: Sequence[Message],
     temperature: float,
     max_tokens: int,
+    timeout_seconds: float = 300.0,
 ) -> AsyncIterator[str]:
     keys = _load_keys()
     api_key = keys.get("ANTHROPIC_API_KEY", "")
@@ -234,7 +236,7 @@ async def _stream_anthropic(
     if system_text:
         payload["system"] = system_text
 
-    async with httpx.AsyncClient(timeout=180) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         async with client.stream(
             "POST",
             "https://api.anthropic.com/v1/messages",
@@ -265,6 +267,7 @@ async def _stream_google(
     messages: Sequence[Message],
     temperature: float,
     max_tokens: int,
+    timeout_seconds: float = 300.0,
 ) -> AsyncIterator[str]:
     keys = _load_keys()
     api_key = keys.get("GEMINI_API_KEY") or keys.get("GOOGLE_API_KEY", "")
@@ -285,7 +288,7 @@ async def _stream_google(
         f"{model}:streamGenerateContent?alt=sse&key={api_key}"
     )
 
-    async with httpx.AsyncClient(timeout=180) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         async with client.stream("POST", url, json=payload) as resp:
             resp.raise_for_status()
             async for line in resp.aiter_lines():
@@ -321,6 +324,7 @@ async def stream_local(
     messages: Sequence[Message],
     temperature: float = 0.7,
     max_tokens: int = 1024,
+    timeout_seconds: float = 300.0,
 ) -> AsyncIterator[str]:
     """Stream tokens directly from Ollama, bypassing the engine system."""
     payload = {
@@ -336,7 +340,7 @@ async def stream_local(
         },
     }
     host = _ollama_host()
-    async with httpx.AsyncClient(timeout=300) as client:
+    async with httpx.AsyncClient(timeout=timeout_seconds) as client:
         async with client.stream("POST", f"{host}/api/chat", json=payload) as resp:
             resp.raise_for_status()
             async for line in resp.aiter_lines():
@@ -376,20 +380,39 @@ async def stream_cloud(
     messages: Sequence[Message],
     temperature: float = 0.7,
     max_tokens: int = 1024,
+    timeout_seconds: float = 300.0,
 ) -> AsyncIterator[str]:
     """Stream tokens from a cloud provider for the given model."""
     provider = get_provider(model)
 
     if provider == "openai":
-        async for token in _stream_openai(model, messages, temperature, max_tokens):
+        async for token in _stream_openai(
+            model,
+            messages,
+            temperature,
+            max_tokens,
+            timeout_seconds=timeout_seconds,
+        ):
             yield token
 
     elif provider == "anthropic":
-        async for token in _stream_anthropic(model, messages, temperature, max_tokens):
+        async for token in _stream_anthropic(
+            model,
+            messages,
+            temperature,
+            max_tokens,
+            timeout_seconds=timeout_seconds,
+        ):
             yield token
 
     elif provider == "google":
-        async for token in _stream_google(model, messages, temperature, max_tokens):
+        async for token in _stream_google(
+            model,
+            messages,
+            temperature,
+            max_tokens,
+            timeout_seconds=timeout_seconds,
+        ):
             yield token
 
     elif provider == "openrouter":
@@ -406,6 +429,7 @@ async def stream_cloud(
             max_tokens,
             base_url="https://openrouter.ai/api/v1",
             api_key_name="OPENROUTER_API_KEY",
+            timeout_seconds=timeout_seconds,
         ):
             yield token
 
@@ -423,6 +447,7 @@ async def stream_cloud(
             max_tokens,
             base_url="https://api.atlascloud.ai/v1",
             api_key_name="ATLASCLOUD_API_KEY",
+            timeout_seconds=timeout_seconds,
         ):
             yield token
 
@@ -438,6 +463,7 @@ async def stream_cloud(
             max_tokens,
             base_url="https://api.minimax.io/v1",
             api_key_name="MINIMAX_API_KEY",
+            timeout_seconds=timeout_seconds,
         ):
             yield token
 

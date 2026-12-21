@@ -189,3 +189,34 @@ class TestNotificationChannel:
             channel = _build_notification_channel("twilio:15551234567")
 
         channel.connect.assert_called_once_with()
+
+    def test_global_memory_files_are_not_loaded_by_proactive_prompt(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        config_dir = tmp_path / ".openjarvis"
+        config_dir.mkdir()
+        (config_dir / "MEMORY.md").write_text(
+            "PRIVATE GLOBAL MEMORY SENTINEL",
+            encoding="utf-8",
+        )
+        (config_dir / "USER.md").write_text(
+            "PRIVATE GLOBAL USER SENTINEL",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "openjarvis.core.paths.get_config_dir",
+            lambda: config_dir,
+        )
+        engine = MagicMock()
+        agent = ProactiveAgent(
+            engine,
+            "test-model",
+        )
+        prompt = agent._build_system_prompt(
+            requester_id="telegram:user:alice",
+            query="hello",
+        )
+        assert "PRIVATE GLOBAL MEMORY SENTINEL" not in prompt
+        assert "PRIVATE GLOBAL USER SENTINEL" not in prompt

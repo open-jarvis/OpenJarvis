@@ -246,14 +246,21 @@ def _get_memory_backend(request: Request):
 
 def _memory_requester_namespace(request: Request) -> str:
     """Derive the trusted memory namespace from server authentication state."""
+    from openjarvis.tools.request_context import is_shared_personal_principal
+
     requester_id = str(
         getattr(getattr(request, "state", None), "requester_id", "") or ""
     ).strip()
     if requester_id:
-        if requester_id.startswith("rest:key:"):
+        if is_shared_personal_principal(requester_id):
+            detail = (
+                "Shared API-key principals cannot access personal memory"
+                if requester_id.startswith("rest:key:")
+                else "Shared or synthetic principals cannot access personal memory"
+            )
             raise HTTPException(
                 status_code=403,
-                detail="Shared API-key principals cannot access personal memory",
+                detail=detail,
             )
         return requester_id
     app_state = getattr(getattr(request, "app", None), "state", None)
@@ -398,44 +405,45 @@ async def memory_config(request: Request):
 def memory_index(req: MemoryIndexRequest, request: Request):
     """Index files from a path into memory."""
     try:
-        import os
         from pathlib import Path
 
-        from openjarvis.security.file_policy import is_sensitive_file
+        from openjarvis.security.file_policy import (
+            get_workspace_roots,
+            is_path_within_workspace,
+            is_sensitive_file,
+        )
         from openjarvis.tools.storage.ingest import ingest_path
 
-        target = Path(req.path).expanduser().resolve()
+        original = Path(req.path).expanduser()
+        target = original.resolve()
         if not target.exists():
             raise HTTPException(status_code=404, detail=f"Path not found: {req.path}")
+        if is_sensitive_file(original) or is_sensitive_file(target):
+            raise HTTPException(
+                status_code=403,
+                detail="Refusing to index a sensitive file.",
+            )
 
-        # Sandbox: when workspace roots are configured via OPENJARVIS_WORKSPACE
-        # (os.pathsep-separated), only allow indexing inside them. This endpoint
-        # must not become an arbitrary-filesystem read primitive over the API.
-        workspace = os.environ.get("OPENJARVIS_WORKSPACE", "").strip()
-        if workspace:
-            roots = [
-                Path(d).expanduser().resolve()
-                for d in workspace.split(os.pathsep)
-                if d.strip()
-            ]
-            if not any(target == root or root in target.parents for root in roots):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Path is outside the allowed workspace directories.",
-                )
+        roots = get_workspace_roots()
+        if not is_path_within_workspace(target, roots):
+            raise HTTPException(
+                status_code=403,
+                detail="Path is outside the allowed workspace directories.",
+            )
         # Never ingest sensitive files (.env, private keys, credentials, ...).
         if target.is_file() and is_sensitive_file(target):
             raise HTTPException(
                 status_code=403, detail="Refusing to index a sensitive file."
             )
 
+        # Authorization and namespace resolution precede filesystem ingestion.
+        namespace = _memory_requester_namespace(request)
         backend = _get_memory_backend(request)
         if backend is None:
             raise HTTPException(status_code=503, detail="Memory is not configured")
 
-        chunks = ingest_path(target)
+        chunks = ingest_path(target, workspace_roots=roots)
         stored = 0
-        namespace = _memory_requester_namespace(request)
         for chunk in chunks:
             metadata = {"source": getattr(chunk, "source", str(target))}
             if hasattr(chunk, "metadata") and chunk.metadata:

@@ -37,6 +37,7 @@ def router_only_policy():
     yield
     set_active_policy(None)
 
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -376,19 +377,21 @@ class TestOrchestratorAgent:
 
     def test_off_retries_read_until_device_reports_off(self):
         engine = _make_engine_no_tools("stale model answer")
-        search = _HASearchActionProxy({
-            "switch": [{
-                "entity_id": "switch.smart_plug_socket",
-                "friendly_name": "פס לד מזנון",
-                "domain": "switch",
-                "state": "on",
-                "area": "סלון",
-            }],
-        })
-        write = _HAWriteProxyStub()
-        read = _HASequenceReadProxy(
-            "switch.smart_plug_socket", ["on", "off"]
+        search = _HASearchActionProxy(
+            {
+                "switch": [
+                    {
+                        "entity_id": "switch.smart_plug_socket",
+                        "friendly_name": "פס לד מזנון",
+                        "domain": "switch",
+                        "state": "on",
+                        "area": "סלון",
+                    }
+                ],
+            }
         )
+        write = _HAWriteProxyStub()
+        read = _HASequenceReadProxy("switch.smart_plug_socket", ["on", "off"])
         agent = OrchestratorAgent(
             engine,
             "test-model",
@@ -403,15 +406,19 @@ class TestOrchestratorAgent:
 
     def test_off_reports_failure_when_device_stays_on(self):
         engine = _make_engine_no_tools("stale model answer")
-        search = _HASearchActionProxy({
-            "switch": [{
-                "entity_id": "switch.smart_plug_socket",
-                "friendly_name": "פס לד מזנון",
-                "domain": "switch",
-                "state": "on",
-                "area": "סלון",
-            }],
-        })
+        search = _HASearchActionProxy(
+            {
+                "switch": [
+                    {
+                        "entity_id": "switch.smart_plug_socket",
+                        "friendly_name": "פס לד מזנון",
+                        "domain": "switch",
+                        "state": "on",
+                        "area": "סלון",
+                    }
+                ],
+            }
+        )
         write = _HAWriteProxyStub()
         read = _HASequenceReadProxy("switch.smart_plug_socket", ["on"])
         agent = OrchestratorAgent(
@@ -627,15 +634,19 @@ class TestOrchestratorAgent:
         domain,
     ):
         engine = _make_engine_no_tools("stale model answer")
-        search = _HASearchActionProxy({
-            domain: [{
-                "entity_id": entity_id,
-                "friendly_name": friendly_name,
-                "domain": domain,
-                "state": "on" if domain == "media_player" else "heat",
-                "area": "סלון",
-            }],
-        })
+        search = _HASearchActionProxy(
+            {
+                domain: [
+                    {
+                        "entity_id": entity_id,
+                        "friendly_name": friendly_name,
+                        "domain": domain,
+                        "state": "on" if domain == "media_player" else "heat",
+                        "area": "סלון",
+                    }
+                ],
+            }
+        )
         write = _HAWriteProxyStub()
         read = _HADynamicReadProxy({entity_id: "off"})
         agent = OrchestratorAgent(
@@ -656,44 +667,52 @@ class TestOrchestratorAgent:
     @pytest.mark.usefixtures("router_only_policy")
     def test_general_off_verifies_each_real_appliance(self):
         engine = _make_engine_no_tools("stale model answer")
-        search = _HASearchActionProxy({
-            "climate": [{
-                "entity_id": "climate.ac",
-                "friendly_name": "מזגן",
-                "domain": "climate",
-                "state": "heat",
-                "area": "סלון",
-            }],
-            "media_player": [{
-                "entity_id": "media_player.tv",
-                "friendly_name": "טלוויזיה",
-                "domain": "media_player",
-                "state": "on",
-                "area": "סלון",
-            }],
-            "switch": [
-                {
-                    "entity_id": "switch.strip",
-                    "friendly_name": "פס לד",
-                    "domain": "switch",
-                    "state": "on",
-                    "area": "סלון",
-                },
-                {
-                    "entity_id": "switch.camera_setting",
-                    "friendly_name": "Garage Camera setting",
-                    "domain": "switch",
-                    "state": "on",
-                    "area": None,
-                },
-            ],
-        })
+        search = _HASearchActionProxy(
+            {
+                "climate": [
+                    {
+                        "entity_id": "climate.ac",
+                        "friendly_name": "מזגן",
+                        "domain": "climate",
+                        "state": "heat",
+                        "area": "סלון",
+                    }
+                ],
+                "media_player": [
+                    {
+                        "entity_id": "media_player.tv",
+                        "friendly_name": "טלוויזיה",
+                        "domain": "media_player",
+                        "state": "on",
+                        "area": "סלון",
+                    }
+                ],
+                "switch": [
+                    {
+                        "entity_id": "switch.strip",
+                        "friendly_name": "פס לד",
+                        "domain": "switch",
+                        "state": "on",
+                        "area": "סלון",
+                    },
+                    {
+                        "entity_id": "switch.camera_setting",
+                        "friendly_name": "Garage Camera setting",
+                        "domain": "switch",
+                        "state": "on",
+                        "area": None,
+                    },
+                ],
+            }
+        )
         write = _HAWriteProxyStub()
-        read = _HADynamicReadProxy({
-            "climate.ac": "off",
-            "media_player.tv": "off",
-            "switch.strip": "off",
-        })
+        read = _HADynamicReadProxy(
+            {
+                "climate.ac": "off",
+                "media_player.tv": "off",
+                "switch.strip": "off",
+            }
+        )
         agent = OrchestratorAgent(
             engine,
             "test-model",
@@ -707,10 +726,7 @@ class TestOrchestratorAgent:
         assert "טלוויזיה" in result.content
         assert "פס לד" in result.content
         assert "Garage Camera setting" not in result.content
-        turned_ids = {
-            call["arguments"]["entity_id"]
-            for call in write.calls
-        }
+        turned_ids = {call["arguments"]["entity_id"] for call in write.calls}
         assert turned_ids == {
             "climate.ac",
             "media_player.tv",
@@ -720,24 +736,26 @@ class TestOrchestratorAgent:
 
     @staticmethod
     def _strip_led_search():
-        return _HASearchActionProxy({
-            "switch": [
-                {
-                    "entity_id": "switch.smart_plug_socket",
-                    "friendly_name": "פס לד מזנון",
-                    "domain": "switch",
-                    "state": "on",
-                    "area": "סלון",
-                },
-                {
-                    "entity_id": "switch.slvn_channel_1_switch",
-                    "friendly_name": "פס לד",
-                    "domain": "switch",
-                    "state": "on",
-                    "area": "סלון",
-                },
-            ],
-        })
+        return _HASearchActionProxy(
+            {
+                "switch": [
+                    {
+                        "entity_id": "switch.smart_plug_socket",
+                        "friendly_name": "פס לד מזנון",
+                        "domain": "switch",
+                        "state": "on",
+                        "area": "סלון",
+                    },
+                    {
+                        "entity_id": "switch.slvn_channel_1_switch",
+                        "friendly_name": "פס לד",
+                        "domain": "switch",
+                        "state": "on",
+                        "area": "סלון",
+                    },
+                ],
+            }
+        )
 
     def test_named_off_by_words_turns_off_unique_match(self):
         engine = _make_engine_no_tools("stale model answer")
@@ -763,24 +781,26 @@ class TestOrchestratorAgent:
 
     def test_named_off_ignores_sub_setting_of_same_device(self):
         engine = _make_engine_no_tools("stale model answer")
-        search = _HASearchActionProxy({
-            "switch": [
-                {
-                    "entity_id": "switch.smart_plug_socket",
-                    "friendly_name": "פס לד מזנון",
-                    "domain": "switch",
-                    "state": "on",
-                    "area": "סלון",
-                },
-                {
-                    "entity_id": "switch.smart_plug_child_lock",
-                    "friendly_name": "פס לד מזנון Child lock",
-                    "domain": "switch",
-                    "state": "off",
-                    "area": "סלון",
-                },
-            ],
-        })
+        search = _HASearchActionProxy(
+            {
+                "switch": [
+                    {
+                        "entity_id": "switch.smart_plug_socket",
+                        "friendly_name": "פס לד מזנון",
+                        "domain": "switch",
+                        "state": "on",
+                        "area": "סלון",
+                    },
+                    {
+                        "entity_id": "switch.smart_plug_child_lock",
+                        "friendly_name": "פס לד מזנון Child lock",
+                        "domain": "switch",
+                        "state": "off",
+                        "area": "סלון",
+                    },
+                ],
+            }
+        )
         write = _HAWriteProxyStub()
         read = _HADynamicReadProxy({"switch.smart_plug_socket": "off"})
         agent = OrchestratorAgent(
@@ -849,15 +869,19 @@ class TestOrchestratorAgent:
 
     def test_named_off_of_already_off_device_reports_it(self):
         engine = _make_engine_no_tools("stale model answer")
-        search = _HASearchActionProxy({
-            "switch": [{
-                "entity_id": "switch.smart_plug_socket",
-                "friendly_name": "פס לד מזנון",
-                "domain": "switch",
-                "state": "off",
-                "area": "סלון",
-            }],
-        })
+        search = _HASearchActionProxy(
+            {
+                "switch": [
+                    {
+                        "entity_id": "switch.smart_plug_socket",
+                        "friendly_name": "פס לד מזנון",
+                        "domain": "switch",
+                        "state": "off",
+                        "area": "סלון",
+                    }
+                ],
+            }
+        )
         write = _HAWriteProxyStub()
         agent = OrchestratorAgent(
             engine,
@@ -875,24 +899,26 @@ class TestOrchestratorAgent:
 
     def test_ambiguous_light_off_requests_clarification(self):
         engine = _make_engine_no_tools("stale model answer")
-        search = _HASearchActionProxy({
-            "light": [
-                {
-                    "entity_id": "light.a",
-                    "friendly_name": "אור חדר",
-                    "domain": "light",
-                    "state": "on",
-                    "area": "סלון",
-                },
-                {
-                    "entity_id": "light.b",
-                    "friendly_name": "פס לד",
-                    "domain": "light",
-                    "state": "on",
-                    "area": "סלון",
-                },
-            ],
-        })
+        search = _HASearchActionProxy(
+            {
+                "light": [
+                    {
+                        "entity_id": "light.a",
+                        "friendly_name": "אור חדר",
+                        "domain": "light",
+                        "state": "on",
+                        "area": "סלון",
+                    },
+                    {
+                        "entity_id": "light.b",
+                        "friendly_name": "פס לד",
+                        "domain": "light",
+                        "state": "on",
+                        "area": "סלון",
+                    },
+                ],
+            }
+        )
         write = _HAWriteProxyStub()
         agent = OrchestratorAgent(
             engine,
@@ -967,6 +993,45 @@ class TestOrchestratorAgent:
         assert len(result.tool_results) == 1
         assert result.tool_results[0].tool_name == "calculator"
         assert result.tool_results[0].content == "4"
+
+    def test_function_calling_tool_receives_remaining_deadline(self):
+        engine = _make_engine_with_tool_call()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[_CalculatorStub()],
+        )
+        wrapped_execute = MagicMock(wraps=agent._executor.execute)
+        agent._executor.execute = wrapped_execute
+
+        result = agent.run("What is 2+2?", timeout=5.0)
+
+        assert result.content == "The answer is 4."
+        assert wrapped_execute.call_count >= 1
+        for call in wrapped_execute.call_args_list:
+            override = call.kwargs.get("timeout_override")
+            assert override is not None
+            assert 0 < override <= 5.0
+
+    def test_parallel_tools_receive_remaining_deadline(self):
+        engine = _make_engine_multi_tool()
+        agent = OrchestratorAgent(
+            engine,
+            "test-model",
+            tools=[_CalculatorStub(), _ThinkStub()],
+            parallel_tools=True,
+        )
+        wrapped_execute = MagicMock(wraps=agent._executor.execute)
+        agent._executor.execute = wrapped_execute
+
+        result = agent.run("Think and calculate.", timeout=5.0)
+
+        assert result.content == "Done."
+        assert wrapped_execute.call_count == 2
+        for call in wrapped_execute.call_args_list:
+            override = call.kwargs.get("timeout_override")
+            assert override is not None
+            assert 0 < override <= 5.0
 
     def test_multiple_tool_calls_same_turn(self):
         engine = _make_engine_multi_tool()

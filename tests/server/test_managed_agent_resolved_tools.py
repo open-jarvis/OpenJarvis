@@ -399,7 +399,7 @@ async def test_sse_memory_tools_resolve_backend_when_context_injection_is_off(
     )
     engine = _ToolCallingEngine(
         tool_name="memory_store",
-        arguments={"content": "remember me"},
+        arguments={"content": "my name is Alice"},
     )
 
     response = await routes._stream_managed_agent(
@@ -414,7 +414,7 @@ async def test_sse_memory_tools_resolve_backend_when_context_injection_is_off(
                 "tools": ["memory_store"],
             },
         },
-        user_content="Remember this",
+        user_content="Remember that my name is Alice",
         message_id="message-memory-tool",
         engine=engine,
         bus=None,
@@ -428,7 +428,7 @@ async def test_sse_memory_tools_resolve_backend_when_context_injection_is_off(
     assert app_state.memory_backend is backend
     assert app_state._owns_memory_backend is True
     backend.store.assert_called_once_with(
-        "remember me",
+        "my name is Alice",
         source="",
         metadata={"_openjarvis_namespace": "rest:local"},
     )

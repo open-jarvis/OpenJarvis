@@ -1566,9 +1566,6 @@ class TelegramChannel(BaseChannel):
 
         token = _CURRENT_TRACE.set(trace)
         try:
-            if not text:
-                await self._reply_non_text(trace, kind, chat_id, message_id)
-                return
             cm = ChannelMessage(
                 channel="telegram",
                 sender=sender_id,
@@ -1581,12 +1578,18 @@ class TelegramChannel(BaseChannel):
                     "correlation_id": trace.correlation_id,
                 },
             )
-            # Durable receipt before the per-session lock.  A crash while
-            # waiting for that lock must leave an orphan row recoverable at
-            # the next startup instead of losing the update completely.
+            # Durable receipt before either text or textless dispatch.  This
+            # also fences redelivery while a textless handler is in flight.
             for early_handler in self._update_received_handlers:
                 try:
-                    early_handler(cm)
+                    claimed = early_handler(cm)
+                    if claimed is False:
+                        _log_stage(
+                            "duplicate",
+                            trace,
+                            reason="durable_update_already_received",
+                        )
+                        return
                 except Exception as exc:
                     _log_stage(
                         "receipt_record_failed",
@@ -1594,6 +1597,9 @@ class TelegramChannel(BaseChannel):
                         level=logging.WARNING,
                         error=type(exc).__name__,
                     )
+            if not text:
+                await self._reply_non_text(trace, kind, chat_id, message_id)
+                return
             session_key = f"{cm.channel}:{cm.sender}:{cm.conversation_id}"
             session_lock = self._get_session_lock(session_key)
             _log_stage("dispatched", trace, chars=len(text))

@@ -198,6 +198,74 @@ class TestLoaderFiltering:
         tools, _ = load_mcp_tools_from_config(cfg)
         assert [t.spec.name for t in tools] == ["beta"]
 
+    def test_duplicate_tool_name_keeps_first_server(self, _mock_mcp_stack, caplog):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        _mock_mcp_stack["provider"].return_value.discover.side_effect = [
+            [_fake_tool("shared_name")],
+            [_fake_tool("shared_name")],
+        ]
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {"name": "first", "url": "http://first"},
+                {"name": "second", "url": "http://second"},
+            ],
+        )
+        with caplog.at_level("WARNING"):
+            tools, _ = load_mcp_tools_from_config(cfg)
+
+        assert [t.spec.name for t in tools] == ["shared_name"]
+        assert any(
+            "catalog collision" in record.message.lower()
+            for record in caplog.records
+        )
+
+    def test_read_only_filter_keeps_only_home_assistant_reads(
+        self, _mock_mcp_stack
+    ):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        _mock_mcp_stack["provider"].return_value.discover.return_value = [
+            _fake_tool("ha_search"),
+            _fake_tool("ha_call_write_tool"),
+        ]
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {
+                    "name": "homeassistant",
+                    "url": "http://homeassistant.local:8123/api/mcp",
+                    "read_only": True,
+                }
+            ],
+        )
+        tools, _ = load_mcp_tools_from_config(cfg)
+
+        assert [t.spec.name for t in tools] == ["ha_search"]
+
+    def test_custom_named_api_mcp_write_is_removed_in_read_only_mode(
+        self, _mock_mcp_stack
+    ):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        _mock_mcp_stack["provider"].return_value.discover.return_value = [
+            _fake_tool("control_house"),
+        ]
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {
+                    "name": "renamed-home",
+                    "url": "https://ha.example.test/api/mcp",
+                    "read_only": True,
+                }
+            ],
+        )
+        tools, _ = load_mcp_tools_from_config(cfg)
+
+        assert tools == []
+
 
 class TestLoaderClientLifetime:
     def test_returns_live_clients_for_caller_to_hold(self, _mock_mcp_stack):

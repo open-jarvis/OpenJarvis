@@ -25,12 +25,31 @@ class SimpleAgent(BaseAgent):
         self._emit_turn_start(input)
 
         messages = self._build_messages(input, context)
-        result = self._generate(messages, **kwargs)
+        try:
+            result = self._generate(messages, **kwargs)
+        except Exception as exc:
+            from openjarvis.agents._utility_commands import is_timeout_error
+
+            if is_timeout_error(exc):
+                self._emit_turn_end(turns=1, timed_out=True)
+                return AgentResult(
+                    content="I couldn't finish before the request deadline.",
+                    turns=1,
+                    metadata={"timed_out": True},
+                )
+            raise
         content = self._check_continuation(
             result,
             messages,
             **kwargs,
         )
+        if result.get("_continuation_timed_out"):
+            self._emit_turn_end(turns=1, timed_out=True)
+            return AgentResult(
+                content="I couldn't finish before the request deadline.",
+                turns=1,
+                metadata={"timed_out": True},
+            )
         content = self._strip_think_tags(content)
 
         self._emit_turn_end(content_length=len(content))
