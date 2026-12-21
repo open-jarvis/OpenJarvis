@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import stat
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -169,6 +169,32 @@ def test_sync_filters_by_since(connector):
     assert len(docs) == 2
     assert docs[0].title == "Article Two"
     assert docs[1].title == "Article Three"
+
+
+def test_sync_compares_offset_dates_by_utc_instant(connector):
+    """An offset in an RSS date is respected when filtering by a UTC checkpoint."""
+    offset_feed = _SAMPLE_RSS.replace("GMT</pubDate>", "+0200</pubDate>")
+    with patch(
+        "openjarvis.connectors.news_rss._fetch_feed",
+        return_value=offset_feed,
+    ):
+        docs = list(connector.sync(since=datetime(2026, 4, 1, 9, tzinfo=timezone.utc)))
+
+    assert [doc.title for doc in docs] == ["Article Two", "Article Three"]
+
+
+def test_sync_treats_naive_feed_dates_as_utc(connector):
+    """Naive feed dates do not fail against an aware incremental checkpoint."""
+    naive_atom = _SAMPLE_ATOM.replace("2026-04-01T15:00:00Z", "2026-04-01T15:00:00")
+    with patch(
+        "openjarvis.connectors.news_rss._fetch_feed",
+        return_value=naive_atom,
+    ):
+        docs = list(
+            connector.sync(since=datetime(2026, 4, 1, 15, 30, tzinfo=timezone.utc))
+        )
+
+    assert docs == []
 
 
 def test_disconnect(connector):
