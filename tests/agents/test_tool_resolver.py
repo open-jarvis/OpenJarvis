@@ -310,3 +310,76 @@ def test_mcp_tools_can_be_disabled_per_agent() -> None:
 
     assert [tool.spec.name for tool in resolved.instances] == ["shared"]
     assert resolved.mcp_clients == []
+
+
+class _MCPOtherTool(BaseTool):
+    tool_id = "mcp_other"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(name="mcp_other", description="Another MCP tool")
+
+    def execute(self, **params) -> ToolResult:
+        return ToolResult(tool_name="mcp_other", content="other", success=True)
+
+
+def test_named_mcp_tools_act_as_allowlist() -> None:
+    ToolRegistry.register_value("shared", _NativeSharedTool)
+    mcp_only = _MCPOnlyTool()
+    client = object()
+
+    resolved = tool_resolver.resolve_agent_tools(
+        {
+            "agent_type": "simple",
+            "config": {"tools": ["shared", "mcp_only"]},
+        },
+        engine=object(),
+        model="test-model",
+        mcp_tools=[_MCPSharedTool(), mcp_only, _MCPOtherTool()],
+        mcp_clients=[client],
+    )
+
+    assert [tool.spec.name for tool in resolved.instances] == ["shared", "mcp_only"]
+    assert isinstance(resolved.by_name["shared"], _NativeSharedTool)
+    assert resolved.by_name["mcp_only"] is mcp_only
+    assert resolved.mcp_clients == [client]
+
+
+def test_mcp_only_allowlist_keeps_config_order() -> None:
+    other = _MCPOtherTool()
+    mcp_only = _MCPOnlyTool()
+
+    resolved = tool_resolver.resolve_agent_tools(
+        {"agent_type": "simple", "config": {"tools": ["mcp_other", "mcp_only"]}},
+        engine=object(),
+        model="test-model",
+        mcp_tools=[mcp_only, other, _MCPSharedTool()],
+    )
+
+    assert [tool.spec.name for tool in resolved.instances] == [
+        "mcp_other",
+        "mcp_only",
+    ]
+
+
+def test_custom_spec_backed_by_mcp_counts_as_named() -> None:
+    spec = {
+        "type": "function",
+        "function": {
+            "name": "mcp_only",
+            "description": "Agent-specific wording",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    }
+
+    resolved = tool_resolver.resolve_agent_tools(
+        {"agent_type": "simple", "config": {"tools": [spec]}},
+        engine=object(),
+        model="test-model",
+        mcp_tools=[_MCPOnlyTool(), _MCPOtherTool()],
+    )
+
+    assert [tool.spec.name for tool in resolved.instances] == ["mcp_only"]
+    assert resolved.openai_specs[0]["function"]["description"] == (
+        "Agent-specific wording"
+    )

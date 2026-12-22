@@ -330,6 +330,11 @@ def resolve_agent_tools(
     over configured registry tools, which take precedence over MCP adapters.
     ``config["mcp_tools"] = false`` excludes MCP adapters from this agent;
     process-wide runtimes may still own connections used by other agents.
+
+    MCP tools named in ``config["tools"]`` act as an allowlist: once the
+    agent names at least one MCP tool, only the named MCP tools are bound,
+    mirroring how ``ask``/``chat`` filter MCP tools by configured names.
+    An agent that names no MCP tool keeps every discovered MCP tool.
     """
 
     ensure_registries_populated()
@@ -344,6 +349,7 @@ def resolve_agent_tools(
     advertised_specs: list[dict[str, Any]] = []
     owned_resources: list[Any] = []
     seen: set[str] = set()
+    named_mcp = False
 
     def add_instance(
         tool: Any,
@@ -412,6 +418,7 @@ def resolve_agent_tools(
                         )
                 elif name in mcp_by_name:
                     backing_tool = mcp_by_name[name]
+                    named_mcp = True
 
             if backing_tool is not None:
                 add_instance(
@@ -435,8 +442,13 @@ def resolve_agent_tools(
             if ChannelRegistry.contains(name):
                 continue
             if not ToolRegistry.contains(name):
+                if name in mcp_by_name:
+                    add_instance(mcp_by_name[name])
+                    named_mcp = True
+                    continue
                 logger.warning(
-                    "Tool '%s' referenced in agent config but not in ToolRegistry",
+                    "Tool '%s' referenced in agent config but not in ToolRegistry "
+                    "or the discovered MCP tools",
                     name,
                 )
                 continue
@@ -457,7 +469,7 @@ def resolve_agent_tools(
                     "Could not instantiate tool '%s' (%s) — dropping", name, exc
                 )
 
-    if use_mcp:
+    if use_mcp and not named_mcp:
         for tool in mcp_tool_list:
             add_instance(tool)
 

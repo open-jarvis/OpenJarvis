@@ -423,6 +423,11 @@ enabled = true
 | `enabled` | bool | `true` | Whether to enable the MCP adapter for exposing and consuming tools via MCP. |
 | `servers` | string | `""` | JSON-encoded list of external MCP server configuration objects. |
 
+Managed agents share these MCP tools. An agent that names no MCP tool in its
+`config.tools` gets every discovered MCP tool; once it names at least one, it
+gets only the MCP tools it names. Set `config.mcp_tools = false` to give an
+agent none.
+
 ---
 
 ### `[tools.weather]` — Native Weather Tool
