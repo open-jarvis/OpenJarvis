@@ -37,6 +37,43 @@ TIER_TABLE: dict[EditOp, EditRiskTier] = {
 }
 
 
+# Tools that can run code, write files, reach the network or act on other
+# agents.  Giving one of these to an agent is never auto-applied: it is routed
+# to review, whatever the (model-chosen) payload says.
+PRIVILEGED_TOOLS = frozenset(
+    {
+        "shell_exec",
+        "docker_shell_exec",
+        "code_interpreter",
+        "code_interpreter_docker",
+        "repl",
+        "file_write",
+        "apply_patch",
+        "git_commit",
+        "http_request",
+        "db_query",
+        "knowledge_sql",
+        "channel_send",
+        "mcp_adapter",
+        "execute_pending_actions",
+        "queue_action",
+        "agent_spawn",
+        "agent_send",
+        "agent_kill",
+        "browser_navigate",
+        "browser_click",
+        "browser_type",
+        "browser_extract",
+        "browser_screenshot",
+    }
+)
+
+
+def _is_privileged_tool(name: object) -> bool:
+    # A missing or non-string name cannot be vetted, so treat it as privileged.
+    return not isinstance(name, str) or name in PRIVILEGED_TOOLS
+
+
 def assign_tier(op: EditOp) -> EditRiskTier:
     """Return the deterministic risk tier for a given edit op."""
     return TIER_TABLE[op]
@@ -51,6 +88,12 @@ def assign_tiers(edits: Sequence[Edit]) -> list[Edit]:
     result = []
     for edit in edits:
         correct_tier = assign_tier(edit.op)
+        if (
+            edit.op == EditOp.ADD_TOOL_TO_AGENT
+            and correct_tier == EditRiskTier.AUTO
+            and _is_privileged_tool(edit.payload.get("tool_name"))
+        ):
+            correct_tier = EditRiskTier.REVIEW
         if edit.risk_tier != correct_tier:
             logger.info(
                 "Edit %s: overwriting teacher tier %s → %s (op=%s)",

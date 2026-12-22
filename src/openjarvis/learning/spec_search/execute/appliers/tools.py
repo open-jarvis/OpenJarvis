@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import re
 
+from openjarvis.learning.spec_search.execute._toml_safe import (
+    is_safe_identifier,
+    toml_string,
+)
 from openjarvis.learning.spec_search.execute.base import (
     ApplyContext,
     ApplyResult,
@@ -14,6 +18,15 @@ from openjarvis.learning.spec_search.execute.base import (
     ValidationResult,
 )
 from openjarvis.learning.spec_search.models import Edit, EditOp
+
+
+def _bad_name(*names: object) -> ValidationResult | None:
+    for name in names:
+        if not is_safe_identifier(name):
+            return ValidationResult(
+                ok=False, reason=f"Unsafe name in payload: {name!r}"
+            )
+    return None
 
 
 class AddToolToAgentApplier(EditApplier):
@@ -25,6 +38,9 @@ class AddToolToAgentApplier(EditApplier):
         for key in ("agent", "tool_name"):
             if key not in edit.payload:
                 return ValidationResult(ok=False, reason=f"Missing {key} in payload")
+        bad = _bad_name(edit.payload["agent"], edit.payload["tool_name"])
+        if bad is not None:
+            return bad
         return ValidationResult(ok=True)
 
     def apply(self, edit: Edit, ctx: ApplyContext) -> ApplyResult:
@@ -51,12 +67,12 @@ class AddToolToAgentApplier(EditApplier):
                     if match:
                         existing = match.group(1)
                         if tool_name not in existing:
-                            new_list = existing.rstrip() + f', "{tool_name}"'
+                            new_list = existing.rstrip() + f", {toml_string(tool_name)}"
                             lines[i] = f"tools = [{new_list}]"
                     break
             content = "\n".join(lines) + "\n"
         else:
-            content += f'\n{section}\ntools = ["{tool_name}"]\n'
+            content += f"\n{section}\ntools = [{toml_string(tool_name)}]\n"
 
         config_path.write_text(content, encoding="utf-8")
         return ApplyResult(changed_files=[str(config_path)])
@@ -74,6 +90,9 @@ class RemoveToolFromAgentApplier(EditApplier):
         for key in ("agent", "tool_name"):
             if key not in edit.payload:
                 return ValidationResult(ok=False, reason=f"Missing {key} in payload")
+        bad = _bad_name(edit.payload["agent"], edit.payload["tool_name"])
+        if bad is not None:
+            return bad
         return ValidationResult(ok=True)
 
     def apply(self, edit: Edit, ctx: ApplyContext) -> ApplyResult:
@@ -118,11 +137,16 @@ class EditToolDescriptionApplier(EditApplier):
         for key in ("tool_name", "new_description"):
             if key not in edit.payload:
                 return ValidationResult(ok=False, reason=f"Missing {key} in payload")
+        bad = _bad_name(edit.payload["tool_name"])
+        if bad is not None:
+            return bad
+        if not isinstance(edit.payload["new_description"], str):
+            return ValidationResult(ok=False, reason="new_description must be a string")
         return ValidationResult(ok=True)
 
     def apply(self, edit: Edit, ctx: ApplyContext) -> ApplyResult:
         tool_name = edit.payload["tool_name"]
-        new_desc = edit.payload["new_description"]
+        new_desc = toml_string(edit.payload["new_description"])
         desc_path = ctx.tools_dir / "descriptions.toml"
         desc_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -140,17 +164,17 @@ class EditToolDescriptionApplier(EditApplier):
                 if in_section and line.strip().startswith("["):
                     break
                 if in_section and line.strip().startswith("description"):
-                    lines[i] = f'description = "{new_desc}"'
+                    lines[i] = f"description = {new_desc}"
                     found = True
                     break
             if not found:
                 for i, line in enumerate(lines):
                     if line.strip() == section:
-                        lines.insert(i + 1, f'description = "{new_desc}"')
+                        lines.insert(i + 1, f"description = {new_desc}")
                         break
             content = "\n".join(lines) + "\n"
         else:
-            content += f'\n{section}\ndescription = "{new_desc}"\n'
+            content += f"\n{section}\ndescription = {new_desc}\n"
 
         desc_path.write_text(content, encoding="utf-8")
         return ApplyResult(changed_files=[str(desc_path)])

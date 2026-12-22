@@ -9,6 +9,12 @@ import json
 import logging
 from pathlib import Path
 
+from openjarvis.learning.spec_search.execute._toml_safe import (
+    is_safe_identifier,
+    is_safe_toml_value,
+    toml_literal,
+    toml_string,
+)
 from openjarvis.learning.spec_search.execute.base import (
     ApplyContext,
     ApplyResult,
@@ -36,6 +42,13 @@ def _extract_agent_name(edit: Edit) -> str:
     return "default"
 
 
+def _bad_agent(edit: Edit) -> ValidationResult | None:
+    agent = _extract_agent_name(edit)
+    if not is_safe_identifier(agent):
+        return ValidationResult(ok=False, reason=f"Unsafe agent name: {agent!r}")
+    return None
+
+
 class ReplaceSystemPromptApplier(EditApplier):
     """Overwrite an agent's entire system prompt."""
 
@@ -44,6 +57,9 @@ class ReplaceSystemPromptApplier(EditApplier):
     def validate(self, edit: Edit, ctx: ApplyContext) -> ValidationResult:
         if "new_content" not in edit.payload:
             return ValidationResult(ok=False, reason="Missing new_content in payload")
+        bad = _bad_agent(edit)
+        if bad is not None:
+            return bad
         agent = _extract_agent_name(edit)
         prompt_path = _agent_prompt_path(ctx, agent)
         if not prompt_path.parent.exists():
@@ -70,6 +86,9 @@ class PatchSystemPromptApplier(EditApplier):
     def validate(self, edit: Edit, ctx: ApplyContext) -> ValidationResult:
         if "diff" not in edit.payload:
             return ValidationResult(ok=False, reason="Missing diff in payload")
+        bad = _bad_agent(edit)
+        if bad is not None:
+            return bad
         agent = _extract_agent_name(edit)
         prompt_path = _agent_prompt_path(ctx, agent)
         if not prompt_path.exists():
@@ -106,11 +125,16 @@ class SetAgentClassApplier(EditApplier):
     def validate(self, edit: Edit, ctx: ApplyContext) -> ValidationResult:
         if "new_class" not in edit.payload:
             return ValidationResult(ok=False, reason="Missing new_class in payload")
+        bad = _bad_agent(edit)
+        if bad is not None:
+            return bad
+        if not isinstance(edit.payload["new_class"], str):
+            return ValidationResult(ok=False, reason="new_class must be a string")
         return ValidationResult(ok=True)
 
     def apply(self, edit: Edit, ctx: ApplyContext) -> ApplyResult:
         agent = _extract_agent_name(edit)
-        new_class = edit.payload["new_class"]
+        new_class = toml_string(edit.payload["new_class"])
         config_path = ctx.config_path
         content = (
             config_path.read_text(encoding="utf-8") if config_path.exists() else ""
@@ -128,17 +152,17 @@ class SetAgentClassApplier(EditApplier):
                 if in_section and line.strip().startswith("["):
                     break
                 if in_section and line.strip().startswith("class"):
-                    lines[i] = f'class = "{new_class}"'
+                    lines[i] = f"class = {new_class}"
                     found = True
                     break
             if not found:
                 for i, line in enumerate(lines):
                     if line.strip() == section:
-                        lines.insert(i + 1, f'class = "{new_class}"')
+                        lines.insert(i + 1, f"class = {new_class}")
                         break
             content = "\n".join(lines) + "\n"
         else:
-            content += f'\n{section}\nclass = "{new_class}"\n'
+            content += f"\n{section}\nclass = {new_class}\n"
 
         config_path.write_text(content, encoding="utf-8")
         return ApplyResult(changed_files=[str(config_path)])
@@ -156,12 +180,18 @@ class SetAgentParamApplier(EditApplier):
         for key in ("agent", "param", "value"):
             if key not in edit.payload:
                 return ValidationResult(ok=False, reason=f"Missing {key} in payload")
+        if not is_safe_identifier(edit.payload["agent"]) or not is_safe_identifier(
+            edit.payload["param"]
+        ):
+            return ValidationResult(ok=False, reason="Unsafe agent or param name")
+        if not is_safe_toml_value(edit.payload["value"]):
+            return ValidationResult(ok=False, reason="value is not a single TOML value")
         return ValidationResult(ok=True)
 
     def apply(self, edit: Edit, ctx: ApplyContext) -> ApplyResult:
         agent = edit.payload["agent"]
         param = edit.payload["param"]
-        value = edit.payload["value"]
+        value = toml_literal(edit.payload["value"])
         config_path = ctx.config_path
         content = (
             config_path.read_text(encoding="utf-8") if config_path.exists() else ""
@@ -205,6 +235,9 @@ class EditFewShotExemplarsApplier(EditApplier):
     def validate(self, edit: Edit, ctx: ApplyContext) -> ValidationResult:
         if "exemplars" not in edit.payload:
             return ValidationResult(ok=False, reason="Missing exemplars in payload")
+        bad = _bad_agent(edit)
+        if bad is not None:
+            return bad
         agent = _extract_agent_name(edit)
         agent_dir = ctx.agents_dir / agent
         if not agent_dir.exists():

@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from openjarvis.learning.spec_search.diagnose.runner import DiagnosisRunner
+from openjarvis.learning.spec_search.execute._snapshot import (
+    restore_tracked,
+    snapshot_tracked,
+)
 from openjarvis.learning.spec_search.execute.base import ApplyContext
 from openjarvis.learning.spec_search.execute.loop import _build_registry
 from openjarvis.learning.spec_search.gate.benchmark_gate import BenchmarkGate
@@ -333,11 +337,14 @@ class SpecSearchOrchestrator:
                     )
                     continue
 
-                # Apply the edit
+                # Apply the edit.  Most appliers' rollback() is a no-op, so keep
+                # our own snapshot to undo a failed or gate-rejected edit.
+                snapshot = snapshot_tracked(self._home)
                 try:
                     applier.apply(edit, ctx)
                 except Exception as exc:
                     logger.warning("Edit %s apply failed: %s", edit.id, exc)
+                    restore_tracked(self._home, snapshot)
                     outcomes.append(
                         EditOutcome(
                             edit_id=edit.id,
@@ -388,6 +395,7 @@ class SpecSearchOrchestrator:
                         applier.rollback(edit, ctx)
                     except Exception as rb_exc:
                         logger.warning("Edit %s rollback failed: %s", edit.id, rb_exc)
+                    restore_tracked(self._home, snapshot)
                     outcomes.append(
                         EditOutcome(
                             edit_id=edit.id,
