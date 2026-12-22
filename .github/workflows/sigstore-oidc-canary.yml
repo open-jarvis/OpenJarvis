@@ -1,0 +1,134 @@
+name: Sigstore OIDC canary
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sign:
+    name: Sign synthetic data
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Require main branch
+        run: |
+          set -euo pipefail
+          test "${GITHUB_REF:-}" = "refs/heads/main" || {
+            echo "Run this canary from refs/heads/main." >&2
+            exit 1
+          }
+
+      - name: Install pinned Cosign
+        run: |
+          set -euo pipefail
+          # Keep this block in sync with the verify-offline job.
+          curl -fsSL --retry 3 -o cosign \
+            https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign" | sha256sum -c -
+          chmod 755 cosign
+
+      - name: Sign synthetic data with GitHub OIDC
+        run: |
+          set -euo pipefail
+          mkdir -p canary-artifact
+          printf 'synthetic OIDC canary\n' > canary-artifact/canary.txt
+          ./cosign sign-blob --yes --oidc-provider=github-actions \
+            --bundle canary-artifact/canary.sigstore.json \
+            canary-artifact/canary.txt
+          test -s canary-artifact/canary.sigstore.json
+          sha256sum canary-artifact/canary.txt canary-artifact/canary.sigstore.json
+
+      - name: Upload signed canary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sigstore-oidc-canary
+          path: |
+            canary-artifact/canary.txt
+            canary-artifact/canary.sigstore.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # This job fetches a fresh production trusted root over the network and
+  # downloads the signed artifact. Only the final verification step is offline.
+  verify-offline:
+    name: Verify downloaded artifact offline
+    needs: sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Install pinned Cosign
+        run: |
+          set -euo pipefail
+          # Keep this block in sync with the sign job.
+          curl -fsSL --retry 3 -o cosign \
+            https://github.com/sigstore/cosign/releases/download/v3.1.7/cosign-linux-amd64
+          echo "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe  cosign" | sha256sum -c -
+          chmod 755 cosign
+
+      - name: Download signed canary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sigstore-oidc-canary
+          path: downloaded
+
+      - name: Fetch production trusted root (verify job only)
+        run: |
+          set -euo pipefail
+          TRUST_HOME="$PWD/trust-home"
+          mkdir -p "$TRUST_HOME"
+          env -i PATH=/usr/bin:/bin HOME="$TRUST_HOME" \
+            ./cosign initialize --timeout 1m
+          TRUSTED_ROOT="$TRUST_HOME/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json"
+          test -s "$TRUSTED_ROOT"
+          cp "$TRUSTED_ROOT" trusted_root.json
+          sha256sum trusted_root.json
+
+      - name: Verify bundle offline
+        env:
+          EXPECTED_IDENTITY: https://github.com/open-jarvis/OpenJarvis/.github/workflows/sigstore-oidc-canary.yml@refs/heads/main
+          EXPECTED_ISSUER: https://token.actions.githubusercontent.com
+          EXPECTED_WORKFLOW_NAME: Sigstore OIDC canary
+          EXPECTED_REPOSITORY: open-jarvis/OpenJarvis
+          EXPECTED_REF: refs/heads/main
+          EXPECTED_TRIGGER: workflow_dispatch
+        run: |
+          set -euo pipefail
+          command -v curl >/dev/null
+          test -s downloaded/canary.txt
+          test -s downloaded/canary.sigstore.json
+          test -s trusted_root.json
+
+          VERIFY_HOME="$PWD/verify-home"
+          mkdir -p "$VERIFY_HOME"
+
+          # Fail clearly if the runner cannot create an offline network namespace.
+          sudo -n unshare -n true
+
+          # Run the network self-test and verification in a new namespace.
+          # The self-test must fail, proving that the network is unreachable.
+          if sudo -n unshare -n -- env -i PATH=/usr/bin:/bin HOME="$VERIFY_HOME" \
+            curl -fsS --max-time 3 https://fulcio.sigstore.dev/api/v1/rootCert >/dev/null 2>&1; then
+            echo "Offline verification failed: network is reachable." >&2
+            exit 1
+          fi
+
+          # The SHA check uses the commit of this same workflow run. It tests
+          # the certificate claim, but it is not an independent source anchor.
+          sudo -n unshare -n -- env -i PATH=/usr/bin:/bin HOME="$VERIFY_HOME" \
+            HTTP_PROXY=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 ALL_PROXY=http://127.0.0.1:9 NO_PROXY= \
+            ./cosign verify-blob downloaded/canary.txt \
+              --bundle downloaded/canary.sigstore.json \
+              --trusted-root trusted_root.json \
+              --certificate-identity "$EXPECTED_IDENTITY" \
+              --certificate-oidc-issuer "$EXPECTED_ISSUER" \
+              --certificate-github-workflow-name "$EXPECTED_WORKFLOW_NAME" \
+              --certificate-github-workflow-repository "$EXPECTED_REPOSITORY" \
+              --certificate-github-workflow-ref "$EXPECTED_REF" \
+              --certificate-github-workflow-trigger "$EXPECTED_TRIGGER" \
+              --certificate-github-workflow-sha "$GITHUB_SHA"
+
+          test -z "$(find "$VERIFY_HOME" -mindepth 1 -print -quit)"
