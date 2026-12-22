@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Trace, TraceStep
+from openjarvis.learning._sanitize import TextSanitizer
 from openjarvis.skills.manager import SkillManager
 from openjarvis.skills.overlay import SkillOverlay, write_overlay
 
@@ -132,13 +133,27 @@ class SkillOptimizer:
                 )
                 continue
 
+            # Trace text may hold secrets or injected instructions; sanitize
+            # before it becomes part of a persistent skill overlay.
+            sanitizer = TextSanitizer()
+            if sanitizer.has_injection(output.description):
+                description = ""
+            else:
+                description = sanitizer.redact(output.description)
+            few_shot: List[Dict[str, str]] = []
+            for ex in output.few_shot:
+                cleaned = sanitizer.clean_pair(
+                    ex.get("input", ""), ex.get("output", "")
+                )
+                if cleaned is not None:
+                    few_shot.append({"input": cleaned[0], "output": cleaned[1]})
             overlay = SkillOverlay(
                 skill_name=skill_name,
                 optimizer=self._optimizer,
                 optimized_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 trace_count=len(skill_traces),
-                description=output.description,
-                few_shot=list(output.few_shot),
+                description=description,
+                few_shot=few_shot,
             )
             path = write_overlay(overlay, overlay_dir)
             results[skill_name] = SkillOptimizationResult(

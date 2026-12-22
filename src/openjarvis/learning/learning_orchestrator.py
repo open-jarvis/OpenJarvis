@@ -31,6 +31,11 @@ class LearningOrchestrator:
         Called before and after learning to gate acceptance.
     min_improvement:
         Minimum improvement in eval score required to accept the update.
+    require_eval_gate:
+        When ``True`` and no ``eval_fn`` is given, the cycle is skipped
+        before anything is written, instead of accepting changes unmeasured.
+        Defaults to ``False`` for backwards compatibility; a warning is
+        logged whenever a cycle runs without an eval gate.
     min_sft_pairs:
         Minimum number of SFT pairs required to trigger LoRA training.
     min_quality:
@@ -53,6 +58,7 @@ class LearningOrchestrator:
         min_quality: float = 0.7,
         lora_config: Optional[Any] = None,
         model_name: Optional[str] = None,
+        require_eval_gate: bool = False,
     ) -> None:
         from openjarvis.learning.agents.agent_evolver import AgentConfigEvolver
         from openjarvis.learning.training.data import TrainingDataMiner
@@ -64,6 +70,7 @@ class LearningOrchestrator:
         self._min_sft_pairs = min_sft_pairs
         self._lora_config = lora_config
         self._model_name = model_name
+        self._require_eval_gate = require_eval_gate
 
         self._miner = TrainingDataMiner(trace_store, min_quality=min_quality)
         self._evolver = AgentConfigEvolver(trace_store, config_dir=self._config_dir)
@@ -140,6 +147,16 @@ class LearningOrchestrator:
             result["reason"] = "no training data available"
             return result
 
+        if self._eval_fn is None:
+            if self._require_eval_gate:
+                result["status"] = "skipped"
+                result["reason"] = "eval gate required but no eval_fn was provided"
+                return result
+            logger.warning(
+                "Learning cycle running without an eval_fn: changes will be "
+                "accepted without measurement"
+            )
+
         # 3. Run baseline eval
         baseline_score: Optional[float] = None
         if self._eval_fn is not None:
@@ -149,7 +166,9 @@ class LearningOrchestrator:
         # 4. Update routing recommendations
         result["routing_updated"] = len(routing_pairs) > 0
 
-        # 5. Evolve agent configs
+        # 5. Evolve agent configs (snapshot first so a rejected cycle can be
+        # rolled back)
+        snapshot = self._snapshot_configs()
         recommendations = self._evolver.analyze()
         result["agent_configs_evolved"] = len(recommendations) > 0
         for rec in recommendations:
@@ -180,6 +199,8 @@ class LearningOrchestrator:
             else:
                 result["accepted"] = False
                 result["status"] = "rejected"
+                self._restore_configs(snapshot)
+                result["rolled_back"] = True
                 result["reason"] = (
                     f"eval improvement {improvement:.4f} below "
                     f"threshold {self._min_improvement}"
@@ -194,6 +215,37 @@ class LearningOrchestrator:
     # ------------------------------------------------------------------
     # internal helpers
     # ------------------------------------------------------------------
+
+    def _snapshot_configs(self) -> Dict[str, bytes]:
+        """Capture the top-level ``*.toml`` files in ``config_dir``."""
+        snap: Dict[str, bytes] = {}
+        if self._config_dir.is_dir():
+            for path in self._config_dir.glob("*.toml"):
+                try:
+                    snap[path.name] = path.read_bytes()
+                except OSError as exc:
+                    logger.warning("Could not snapshot %s: %s", path, exc)
+        return snap
+
+    def _restore_configs(self, snapshot: Dict[str, bytes]) -> None:
+        """Undo config writes made since *snapshot* was taken.
+
+        Files that did not exist are removed; changed or deleted files get
+        their previous bytes back.  The ``.history`` archive is left alone.
+        """
+        if not self._config_dir.is_dir():
+            return
+        for path in self._config_dir.glob("*.toml"):
+            if path.name not in snapshot:
+                try:
+                    path.unlink()
+                except OSError as exc:
+                    logger.warning("Could not remove %s on rollback: %s", path, exc)
+        for name, data in snapshot.items():
+            try:
+                (self._config_dir / name).write_bytes(data)
+            except OSError as exc:
+                logger.warning("Could not restore %s on rollback: %s", name, exc)
 
     def _try_lora_training(
         self, sft_pairs: list[Dict[str, Any]]

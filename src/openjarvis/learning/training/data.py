@@ -16,6 +16,7 @@ from collections import defaultdict
 from typing import Any, Dict, List
 
 from openjarvis.core.types import StepType, Trace
+from openjarvis.learning._sanitize import TextSanitizer
 from openjarvis.learning.routing._utils import classify_query
 
 
@@ -32,6 +33,9 @@ class TrainingDataMiner:
     min_samples_per_class:
         Minimum number of samples a query class must have to appear in
         routing/agent-config results.
+    sanitize:
+        When ``True`` (default), secrets are redacted from SFT pairs and
+        pairs containing high-severity prompt-injection text are dropped.
     """
 
     def __init__(
@@ -40,7 +44,9 @@ class TrainingDataMiner:
         *,
         min_quality: float = 0.7,
         min_samples_per_class: int = 1,
+        sanitize: bool = True,
     ) -> None:
+        self._sanitizer = TextSanitizer() if sanitize else None
         self._store = trace_store
         self._min_quality = min_quality
         self._min_samples_per_class = min_samples_per_class
@@ -92,10 +98,16 @@ class TrainingDataMiner:
             if key in seen:
                 continue
             seen.add(key)
+            query, output = t.query, t.result
+            if self._sanitizer is not None:
+                cleaned = self._sanitizer.clean_pair(query, output)
+                if cleaned is None:
+                    continue
+                query, output = cleaned
             pairs.append(
                 {
-                    "input": t.query,
-                    "output": t.result,
+                    "input": query,
+                    "output": output,
                     "query_class": classify_query(t.query),
                     "model": t.model,
                     "feedback": t.feedback,
