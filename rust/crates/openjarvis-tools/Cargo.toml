@@ -22,6 +22,4 @@ meval = { workspace = true }
 sha2 = { workspace = true }
 rig-core = { workspace = true }
 schemars = { workspace = true }
-
-[dev-dependencies]
 tempfile = "3"
