@@ -92,6 +92,7 @@ _SAMPLING_OPTION_NAMES = {
     "repetition_penalty": "repeat_penalty",
     "frequency_penalty": "frequency_penalty",
     "presence_penalty": "presence_penalty",
+    "stop": "stop",
 }
 
 
@@ -116,9 +117,9 @@ def _ollama_request_options(
     for kwarg, option in _SAMPLING_OPTION_NAMES.items():
         if kwargs.get(kwarg) is not None:
             options[option] = kwargs[kwarg]
-    stop = kwargs.get("stop")
-    if stop is not None:
+    if "stop" in options:
         # Ollama rejects a bare string here.
+        stop = options["stop"]
         options["stop"] = [stop] if isinstance(stop, str) else list(stop)
     return options
 
