@@ -13,11 +13,29 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any, List, Optional
+from collections.abc import Sequence
+from typing import Any, List, Optional, Tuple
 
 from openjarvis.core.types import Message, Role
 
 logger = logging.getLogger(__name__)
+
+_UPDATE_SYSTEM_PROMPT = (
+    "You extract durable, long-term facts about the user from a single "
+    "conversation exchange and keep existing memory accurate. A good fact is "
+    "stable over time and useful in future conversations: preferences, "
+    "identity, goals, ongoing projects, constraints, or relationships. Ignore "
+    "one-off task details, small talk, and anything the assistant said about "
+    "itself.\n\n"
+    "You are also given existing stored facts. When the new exchange updates, "
+    "corrects, or replaces an existing fact (for example a changed preference, "
+    "role, or location), include the exact existing fact text in "
+    '"supersede".\n\n'
+    'Respond with ONLY a JSON object: {"add": [<new fact strings under 200 '
+    'chars>], "supersede": [<exact outdated fact strings to remove>]}. '
+    'If nothing changed, respond with {"add": [], "supersede": []}.'
+)
+
 
 _DEFAULT_SYSTEM_PROMPT = (
     "You extract durable, long-term facts about the user from a single "
@@ -54,19 +72,66 @@ class FactExtractor:
 
     def extract(self, user_text: str, assistant_text: str = "") -> List[str]:
         """Return durable facts from the exchange. Never raises."""
+        content = self._generate_raw(
+            self._system_prompt,
+            self._format_exchange(user_text, assistant_text),
+        )
+        if not content:
+            return []
+        return self._parse(content)
+
+    def extract_updates(
+        self,
+        user_text: str,
+        assistant_text: str = "",
+        *,
+        existing_facts: Sequence[str] = (),
+    ) -> Tuple[List[str], List[str]]:
+        """Return ``(facts_to_add, existing_facts_to_supersede)``. Never raises."""
+        existing = [
+            f.strip()
+            for f in existing_facts
+            if isinstance(f, str) and f.strip()
+        ]
+        if not existing:
+            return self.extract(user_text, assistant_text), []
+
+        exchange = self._format_exchange(user_text, assistant_text)
+        if not exchange:
+            return [], []
+
+        existing_block = "\n".join(f"- {fact}" for fact in existing)
+        prompt_user = (
+            f"Existing facts:\n{existing_block}\n\n"
+            f"New exchange:\n{exchange}"
+        )
+        content = self._generate_raw(self._update_prompt(), prompt_user)
+        if not content:
+            return [], []
+        return self._parse_updates(content, existing)
+
+    def _update_prompt(self) -> str:
+        if self._system_prompt != _DEFAULT_SYSTEM_PROMPT:
+            return self._system_prompt
+        return _UPDATE_SYSTEM_PROMPT
+
+    @staticmethod
+    def _format_exchange(user_text: str, assistant_text: str = "") -> str:
         user_text = (user_text or "").strip()
         if not user_text:
-            return []
-
+            return ""
         exchange = f"User: {user_text}"
         if assistant_text and assistant_text.strip():
             exchange += f"\nAssistant: {assistant_text.strip()}"
+        return exchange
 
+    def _generate_raw(self, system_prompt: str, user_prompt: str) -> str:
+        if not user_prompt:
+            return ""
         messages = [
-            Message(role=Role.SYSTEM, content=self._system_prompt),
-            Message(role=Role.USER, content=exchange),
+            Message(role=Role.SYSTEM, content=system_prompt),
+            Message(role=Role.USER, content=user_prompt),
         ]
-
         try:
             result = self._engine.generate(
                 messages,
@@ -78,27 +143,55 @@ class FactExtractor:
             # The classic failure mode: the model call's transport died.
             # Extraction is best-effort, so swallow it.
             logger.debug("Memory extraction aborted: broken pipe", exc_info=True)
-            return []
+            return ""
         except Exception:  # noqa: BLE001 — extraction must never crash the worker
             logger.debug("Memory extraction failed", exc_info=True)
-            return []
+            return ""
 
         if isinstance(result, dict):
-            content = result.get("content", "") or ""
-        else:
-            content = str(result)
-
-        return self._parse(content)
+            return result.get("content", "") or ""
+        return str(result)
 
     # -- parsing ------------------------------------------------------------
+
+    def _parse_updates(
+        self, content: str, existing: Sequence[str]
+    ) -> Tuple[List[str], List[str]]:
+        """Parse an ``{"add": [...], "supersede": [...]}`` object, or array fallback."""
+        match = re.search(r"\{.*\}", content, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+                if isinstance(parsed, dict):
+                    raw_add = parsed.get("add") or []
+                    raw_sup = parsed.get("supersede") or []
+                    add_list = (
+                        self._filter_fact_items([str(x) for x in raw_add])
+                        if isinstance(raw_add, list)
+                        else []
+                    )
+                    existing_by_lower = {f.lower(): f for f in existing}
+                    superseded: List[str] = []
+                    seen_sup: set[str] = set()
+                    if isinstance(raw_sup, list):
+                        for item in raw_sup:
+                            key = str(item).strip().lower()
+                            canonical = existing_by_lower.get(key)
+                            if canonical and key not in seen_sup:
+                                seen_sup.add(key)
+                                superseded.append(canonical)
+                    return add_list, superseded
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return self._parse(content), []
 
     def _parse(self, content: str) -> List[str]:
         """Parse model output into a clean, deduped, capped list of facts."""
         if not content or not content.strip():
             return []
+        return self._filter_fact_items(self._coerce_to_list(content))
 
-        raw = self._coerce_to_list(content)
-
+    def _filter_fact_items(self, raw: List[str]) -> List[str]:
         facts: List[str] = []
         seen: set[str] = set()
         for item in raw:
