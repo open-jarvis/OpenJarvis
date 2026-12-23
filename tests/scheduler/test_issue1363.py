@@ -6,6 +6,7 @@ and asserts the four bug fixes plus the security guard.
 
 import tempfile
 import unittest
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -139,7 +140,7 @@ class TestDryRunVsRealExecution(unittest.TestCase):
 class TestSecurityGuard(unittest.TestCase):
     def _tool(self, allowed=None):
         t = ScheduleTaskTool()
-        t._scheduler = TaskScheduler(fresh_store("sec.db"))
+        t._scheduler = TaskScheduler(fresh_store(f"sec-{uuid.uuid4().hex}.db"))
         t._allowed_tools = frozenset(allowed) if allowed else None
         return t
 
