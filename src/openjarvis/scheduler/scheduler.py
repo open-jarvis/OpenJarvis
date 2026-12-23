@@ -319,9 +319,7 @@ class TaskScheduler:
             # when present, otherwise in the system's local timezone.
             tz_name = str((task.metadata or {}).get("timezone") or "")
             tzinfo = (
-                ZoneInfo(tz_name)
-                if tz_name
-                else datetime.now().astimezone().tzinfo
+                ZoneInfo(tz_name) if tz_name else datetime.now().astimezone().tzinfo
             )
             dt = dt.replace(tzinfo=tzinfo)
         return dt.astimezone(timezone.utc).isoformat()

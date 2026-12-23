@@ -742,9 +742,7 @@ def serve(
             _task_db = config.scheduler.db_path or str(
                 get_config_dir() / "scheduler.db"
             )
-            _task_store = SchedulerStore(
-                str(_TaskSchedPath(_task_db).expanduser())
-            )
+            _task_store = SchedulerStore(str(_TaskSchedPath(_task_db).expanduser()))
 
             # The AgentScheduler block above only builds a JarvisSystem when
             # an agent manager is enabled; build one here when it did not, so
