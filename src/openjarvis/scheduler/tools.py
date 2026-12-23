@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
@@ -16,6 +17,10 @@ class ScheduleTaskTool(BaseTool):
 
     tool_id = "schedule_task"
     _scheduler: Optional[Any] = None
+    # Tool names the calling agent is allowed to use, wired by serve.py /
+    # SystemBuilder. When set, a scheduled task may only request a subset of
+    # them (#1363 security note: prevents prompt-injected self-escalation).
+    _allowed_tools: Optional[frozenset] = None
 
     @property
     def spec(self) -> ToolSpec:
@@ -58,6 +63,13 @@ class ScheduleTaskTool(BaseTool):
                             "(e.g. 'calculator,think')."
                         ),
                     },
+                    "timezone": {
+                        "type": "string",
+                        "description": (
+                            "Optional IANA timezone (e.g. 'Europe/Madrid') "
+                            "used to evaluate the schedule. Defaults to UTC."
+                        ),
+                    },
                 },
                 "required": ["prompt", "schedule_type", "schedule_value"],
             },
@@ -83,13 +95,48 @@ class ScheduleTaskTool(BaseTool):
                 ),
                 success=False,
             )
+        # #1363 security note: never let a scheduled task use tools the
+        # calling agent does not itself have. When the caller's allowed set is
+        # wired in (_allowed_tools), any escalation attempt is refused here.
+        requested_tools = str(params.get("tools", "") or "")
+        requested = {t.strip() for t in requested_tools.split(",") if t.strip()}
+        if requested and self._allowed_tools is not None:
+            escalated = requested - set(self._allowed_tools)
+            if escalated:
+                return ToolResult(
+                    tool_name="schedule_task",
+                    content=(
+                        "Refused to schedule task: requested tools "
+                        f"{', '.join(sorted(escalated))} are not available to "
+                        "the calling agent. A scheduled task may only use a "
+                        "subset of the caller's own tools."
+                    ),
+                    success=False,
+                )
+        # Bug #1363 (Bug 4): allow an explicit timezone for cron/naive-once
+        # schedules instead of always evaluating them in UTC.
+        tz_name = str(params.get("timezone", "") or "")
+        if tz_name:
+            try:
+                ZoneInfo(tz_name)
+            except Exception:
+                return ToolResult(
+                    tool_name="schedule_task",
+                    content=(
+                        f"Invalid timezone: {tz_name}. Use an IANA name, "
+                        "e.g. 'Europe/Madrid'."
+                    ),
+                    success=False,
+                )
+        metadata = {"timezone": tz_name} if tz_name else {}
         try:
             task = self._scheduler.create_task(
                 prompt=prompt,
                 schedule_type=schedule_type,
                 schedule_value=schedule_value,
                 agent=params.get("agent", "simple"),
-                tools=params.get("tools", ""),
+                tools=requested_tools,
+                metadata=metadata,
             )
             return ToolResult(
                 tool_name="schedule_task",

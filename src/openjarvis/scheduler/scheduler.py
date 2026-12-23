@@ -292,8 +292,12 @@ class TaskScheduler:
             # If already run, no more runs
             if task.last_run is not None:
                 return None
-            # Otherwise the schedule_value is the target ISO datetime
-            return task.schedule_value
+            # Normalize the target time to UTC. The store selects due tasks
+            # with a lexicographic string comparison (next_run <= now_utc_iso),
+            # so returning schedule_value unchanged made a task such as
+            # "2026-11-21T17:40:00+01:00" fire an hour late in UTC+1 (and
+            # early for negative offsets). See #1363.
+            return self._normalize_once_value(task)
 
         if task.schedule_type == "interval":
             seconds = float(task.schedule_value)
@@ -305,6 +309,22 @@ class TaskScheduler:
             return self._compute_next_cron(task.schedule_value, now, timezone_name)
 
         return None
+
+    @staticmethod
+    def _normalize_once_value(task: "ScheduledTask") -> str:
+        """Return a ``once`` task's target time as a UTC ISO 8601 string."""
+        dt = datetime.fromisoformat(task.schedule_value)
+        if dt.tzinfo is None:
+            # Naive datetime: interpret it in the task's configured timezone
+            # when present, otherwise in the system's local timezone.
+            tz_name = str((task.metadata or {}).get("timezone") or "")
+            tzinfo = (
+                ZoneInfo(tz_name)
+                if tz_name
+                else datetime.now().astimezone().tzinfo
+            )
+            dt = dt.replace(tzinfo=tzinfo)
+        return dt.astimezone(timezone.utc).isoformat()
 
     @staticmethod
     def _compute_next_cron(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import signal
 import sys
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import click
 from rich.console import Console
@@ -52,15 +53,35 @@ def scheduler() -> None:
 )
 @click.option("--agent", default="simple", help="Agent to use for execution.")
 @click.option("--tools", default="", help="Comma-separated tool names.")
+@click.option(
+    "--timezone",
+    "timezone_name",
+    default=None,
+    metavar="IANA_TZ",
+    help=(
+        "IANA timezone for evaluating the schedule, e.g. Europe/Madrid "
+        "(default: UTC). Applies to cron expressions and naive once datetimes."
+    ),
+)
 def scheduler_create(
     prompt: str,
     schedule_type: str,
     schedule_value: str,
     agent: str,
     tools: str,
+    timezone_name: Optional[str],
 ) -> None:
     """Create a new scheduled task."""
     console = Console()
+    if timezone_name:
+        try:
+            ZoneInfo(timezone_name)
+        except Exception:
+            console.print(
+                f"[red]Invalid timezone: {timezone_name}[/red]\n"
+                "Use an IANA name, e.g. Europe/Madrid or America/New_York."
+            )
+            raise SystemExit(1)
     store = _get_store()
     try:
         sched = _get_scheduler(store)
@@ -70,6 +91,7 @@ def scheduler_create(
             schedule_value=schedule_value,
             agent=agent,
             tools=tools,
+            metadata={"timezone": timezone_name} if timezone_name else {},
         )
         console.print(f"[green]Created task {task.id}[/green]")
         console.print(f"  Type: {task.schedule_type}")
@@ -298,18 +320,52 @@ def scheduler_run_task(agent_name: str, dry_run: bool) -> None:
 @scheduler.command("start")
 @click.option(
     "--poll-interval",
-    default=60,
+    default=None,
     type=int,
-    help="Seconds between poll cycles.",
+    help=(
+        "Seconds between poll cycles "
+        "(default: [scheduler].poll_interval from config, else 60)."
+    ),
 )
-def scheduler_start(poll_interval: int) -> None:
+def scheduler_start(poll_interval: Optional[int]) -> None:
     """Start the scheduler daemon (foreground)."""
     console = Console()
     store = _get_store()
 
     from openjarvis.scheduler.scheduler import TaskScheduler
 
-    sched = TaskScheduler(store, poll_interval=poll_interval)
+    if poll_interval is None:
+        from openjarvis.core.config import load_config
+
+        _cfg = load_config()
+        poll_interval = int(
+            getattr(getattr(_cfg, "scheduler", None), "poll_interval", None) or 60
+        )
+
+    # Bug #1363: building TaskScheduler without a system puts it in dry-run
+    # mode -- every due task is logged as "[dry-run] Would execute: ..." and
+    # still consumed (once tasks marked completed, cron tasks advanced)
+    # without ever calling the model. Build a real system here, and refuse to
+    # run when that fails instead of silently burning the user's tasks.
+    system = None
+    try:
+        from openjarvis.core.config import load_config
+        from openjarvis.system import SystemBuilder
+
+        system = SystemBuilder(load_config()).build()
+    except Exception as exc:
+        console.print(
+            "[red bold]Cannot start scheduler: "
+            "no execution system available.[/red bold]\n"
+            f"  Reason: {exc}\n\n"
+            "Without a system, tasks would run in dry-run mode and be consumed\n"
+            "without producing any output. Start the full server instead\n"
+            "([cyan]jarvis serve[/cyan], which runs the scheduler when "
+            "[scheduler] enabled = true) or fix the error above, then retry."
+        )
+        raise SystemExit(1)
+
+    sched = TaskScheduler(store, system=system, poll_interval=poll_interval)
     sched.start()
     console.print(
         f"[green]Scheduler running (poll every {poll_interval}s). "

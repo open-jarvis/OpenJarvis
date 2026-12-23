@@ -119,6 +119,15 @@ def _build_serve_tools(
         channel_backend=channel_backend,
     )
 
+    # Defense in depth (#1363 security note): a scheduled task must not be
+    # able to run with tools the calling agent does not itself have, or a
+    # prompt-injected schedule_task call could escalate to shell_exec /
+    # file_write / http_request. Restrict schedule_task to a subset of the
+    # caller's allowed tools; ScheduleTaskTool enforces this at schedule time.
+    for _tool in tools:
+        if getattr(_tool, "tool_id", "") == "schedule_task":
+            _tool._allowed_tools = frozenset(allowed)
+
     mcp_tools = managed_mcp_tools or []
     if tools_configured:
         mcp_tools = [tool for tool in mcp_tools if tool.spec.name in allowed]
@@ -714,6 +723,65 @@ def serve(
             console.print("  Scheduler: [cyan]active[/cyan]")
         except Exception as exc:
             logger.debug("Agent scheduler init failed: %s", exc)
+
+    # --- Task scheduler: execute `jarvis scheduler create` tasks (#1363) ---
+    # The AgentScheduler above only drives managed *agents*. The TaskScheduler
+    # that executes tasks created via `jarvis scheduler create` (or the
+    # schedule_task tool) is a separate component and was never started by
+    # `jarvis serve` / `jarvis start`, so those tasks stayed "active" forever
+    # with no run logs. Start it here when [scheduler] enabled = true,
+    # respecting config.scheduler.db_path and poll_interval (#1363).
+    task_scheduler = None
+    if config.scheduler.enabled:
+        try:
+            from pathlib import Path as _TaskSchedPath
+
+            from openjarvis.scheduler.scheduler import TaskScheduler
+            from openjarvis.scheduler.store import SchedulerStore
+
+            _task_db = config.scheduler.db_path or str(
+                get_config_dir() / "scheduler.db"
+            )
+            _task_store = SchedulerStore(
+                str(_TaskSchedPath(_task_db).expanduser())
+            )
+
+            # The AgentScheduler block above only builds a JarvisSystem when
+            # an agent manager is enabled; build one here when it did not, so
+            # tasks run through the real agent and model instead of the
+            # dry-run branch in TaskScheduler._execute_task.
+            try:
+                _task_system = system
+            except NameError:
+                _task_system = None
+            if _task_system is None:
+                from openjarvis.system import JarvisSystem
+
+                _task_system = JarvisSystem(
+                    config=config,
+                    bus=bus,
+                    engine=engine,
+                    engine_key=engine_name,
+                    model=model_name,
+                    agent=agent,
+                    agent_name=agent_key or "",
+                    tools=resolved_tools,
+                    mcp_tools=managed_mcp_tools,
+                    memory_backend=memory_backend,
+                    telemetry_store=telem_store,
+                    _mcp_clients=mcp_clients,
+                )
+
+            task_scheduler = TaskScheduler(
+                _task_store,
+                _task_system,
+                poll_interval=config.scheduler.poll_interval,
+                bus=bus,
+            )
+            task_scheduler.start()
+            console.print("  Task scheduler: [cyan]active[/cyan]")
+        except Exception as exc:
+            logger.warning("Task scheduler init failed: %s", exc)
 
     # --- Channel Gateway: API key, sessions, ChannelBridge ---
     import os as _os
