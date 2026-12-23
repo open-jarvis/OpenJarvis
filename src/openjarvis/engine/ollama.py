@@ -84,6 +84,17 @@ def _default_num_ctx() -> int:
         return 16384
 
 
+# Sampler kwargs callers may pass, mapped to Ollama's ``options`` names.
+_SAMPLING_OPTION_NAMES = {
+    "top_p": "top_p",
+    "top_k": "top_k",
+    "min_p": "min_p",
+    "repetition_penalty": "repeat_penalty",
+    "frequency_penalty": "frequency_penalty",
+    "presence_penalty": "presence_penalty",
+}
+
+
 def _ollama_request_options(
     *,
     temperature: float,
@@ -101,6 +112,14 @@ def _ollama_request_options(
         options["num_ctx"] = _default_num_ctx()
     if kwargs.get("num_gpu") is not None:
         options["num_gpu"] = int(kwargs["num_gpu"])
+    # Unset params stay out of the request so the model's own defaults apply.
+    for kwarg, option in _SAMPLING_OPTION_NAMES.items():
+        if kwargs.get(kwarg) is not None:
+            options[option] = kwargs[kwarg]
+    stop = kwargs.get("stop")
+    if stop is not None:
+        # Ollama rejects a bare string here.
+        options["stop"] = [stop] if isinstance(stop, str) else list(stop)
     return options
 
 
