@@ -269,6 +269,8 @@ class TestMiniMaxModelDiscovery:
         engine = _make_cloud_engine(monkeypatch)
         engine._minimax_client = mock.MagicMock()
         models = engine.list_models()
+        assert "MiniMax-M4" in models
+        assert engine.can_serve("MiniMax-M4")
         for m in _MINIMAX_MODELS:
             assert m in models
 
@@ -291,6 +293,10 @@ class TestMiniMaxPricing:
         assert "MiniMax-M2.7-highspeed" in PRICING
         assert "MiniMax-M2.5" in PRICING
         assert "MiniMax-M2.5-highspeed" in PRICING
+
+    def test_minimax_m4_cost_estimate(self) -> None:
+        assert estimate_cost("MiniMax-M4", 600_000, 10_000) == pytest.approx(0.511)
+        assert estimate_cost("MiniMax-M4-Highspeed", 600_000, 10_000) == 0.0
 
     def test_minimax_m3_standard_cost_estimate(self) -> None:
         # Official permanent-discount tier for requests at or below 512k input.
@@ -326,6 +332,7 @@ class TestMiniMaxPricing:
         specs = {
             spec.model_id: spec for spec in BUILTIN_MODELS if spec.provider == "minimax"
         }
+        assert specs["MiniMax-M4"].context_length == 1_000_000
         assert specs["MiniMax-M3"].context_length == 1_000_000
         for model_id in (
             "MiniMax-M2.7",
