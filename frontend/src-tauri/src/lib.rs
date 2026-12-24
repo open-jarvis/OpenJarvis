@@ -138,12 +138,7 @@ fn boot_plan(cfg: &InferenceConfig, ram_gb: f64) -> BootPlan {
                 launch_ollama: true,
                 model_to_pull: Some(model.clone()),
                 engine_host: None,
-                serve_args: vec![
-                    "--engine".into(),
-                    "ollama".into(),
-                    "--model".into(),
-                    model,
-                ],
+                serve_args: vec!["--engine".into(), "ollama".into(), "--model".into(), model],
             }
         }
         SourceKind::Custom => {
@@ -167,12 +162,7 @@ fn boot_plan(cfg: &InferenceConfig, ram_gb: f64) -> BootPlan {
                 launch_ollama: false,
                 model_to_pull: None,
                 engine_host,
-                serve_args: vec![
-                    "--engine".into(),
-                    engine,
-                    "--model".into(),
-                    model,
-                ],
+                serve_args: vec!["--engine".into(), engine, "--model".into(), model],
             }
         }
     }
