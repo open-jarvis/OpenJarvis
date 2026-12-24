@@ -117,6 +117,7 @@ struct BootPlan {
     /// ~/.openjarvis/config.toml so `jarvis serve` picks it up.
     engine_host: Option<(String, String)>,
     /// Args appended after `uv run jarvis serve --port <port>`.
+    /// No `--agent` here: it would override `[server] agent` in config.toml.
     serve_args: Vec<String>,
 }
 
@@ -142,8 +143,6 @@ fn boot_plan(cfg: &InferenceConfig, ram_gb: f64) -> BootPlan {
                     "ollama".into(),
                     "--model".into(),
                     model,
-                    "--agent".into(),
-                    "orchestrator".into(),
                 ],
             }
         }
@@ -173,8 +172,6 @@ fn boot_plan(cfg: &InferenceConfig, ram_gb: f64) -> BootPlan {
                     engine,
                     "--model".into(),
                     model,
-                    "--agent".into(),
-                    "orchestrator".into(),
                 ],
             }
         }
@@ -3925,10 +3922,7 @@ mod tests {
             .serve_args
             .windows(2)
             .any(|w| w == ["--model", "qwen3.5:4b"]));
-        assert!(plan
-            .serve_args
-            .windows(2)
-            .any(|w| w == ["--agent", "orchestrator"]));
+        assert!(!plan.serve_args.iter().any(|a| a == "--agent"));
     }
 
     #[test]
@@ -3966,10 +3960,7 @@ mod tests {
             .serve_args
             .windows(2)
             .any(|w| w == ["--model", "qwen2.5-7b"]));
-        assert!(plan
-            .serve_args
-            .windows(2)
-            .any(|w| w == ["--agent", "orchestrator"]));
+        assert!(!plan.serve_args.iter().any(|a| a == "--agent"));
     }
 
     #[test]
