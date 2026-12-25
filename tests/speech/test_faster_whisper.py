@@ -238,3 +238,42 @@ def test_faster_whisper_without_hotwords_keeps_defaults():
         backend.transcribe(b"audio", language="en")
 
     assert model.transcribe.call_args.kwargs == {"language": "en"}
+
+
+def test_faster_whisper_configured_hotwords_and_vad_filter():
+    model = _mock_model()
+    response = model.transcribe.return_value
+    calls = []
+
+    def transcribe(path, *, language=None, hotwords=None, vad_filter=False):
+        calls.append((language, hotwords, vad_filter))
+        return response
+
+    model.transcribe = transcribe
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        backend = FasterWhisperBackend(
+            model_size="base",
+            device="cpu",
+            hotwords="Jarvis, Claude",
+            vad_filter=True,
+        )
+        backend.transcribe(b"audio", language="pt")
+
+    assert calls == [("pt", "Jarvis, Claude", True)]
+
+
+def test_faster_whisper_vad_filter_works_without_hotwords():
+    model = _mock_model()
+    response = model.transcribe.return_value
+    calls = []
+
+    def transcribe(path, *, vad_filter=False):
+        calls.append(vad_filter)
+        return response
+
+    model.transcribe = transcribe
+    with patch("openjarvis.speech.faster_whisper.WhisperModel", return_value=model):
+        backend = FasterWhisperBackend(model_size="base", device="cpu", vad_filter=True)
+        backend.transcribe(b"audio")
+
+    assert calls == [True]
