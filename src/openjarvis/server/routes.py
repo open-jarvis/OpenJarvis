@@ -1463,6 +1463,65 @@ async def list_cloud_provider_models(request: Request):
     return {"provider": provider, "models": models}
 
 
+@router.get("/v1/cloud/keys")
+async def get_cloud_keys_status_route():
+    """Return configured cloud API key booleans for web UI."""
+    from openjarvis.server.cloud_router import get_cloud_key_status
+
+    return {"keys": get_cloud_key_status()}
+
+
+@router.post("/v1/cloud/keys")
+async def save_cloud_key_route(request: Request):
+    """Save or remove a cloud API key on the local server and hot-reload cloud engine."""
+    from openjarvis.server.cloud_router import save_cloud_key
+
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Expected JSON body") from exc
+
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object body")
+
+    key_name = str(body.get("key_name", "")).strip()
+    key_value = str(body.get("key_value", "") or "")
+    if not key_name:
+        raise HTTPException(status_code=400, detail="'key_name' is required")
+
+    try:
+        save_cloud_key(key_name, key_value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Hot-reload the cloud engine if available so newly added keys take effect immediately.
+    try:
+        from openjarvis.engine.cloud import CloudEngine
+        from openjarvis.engine.multi import MultiEngine
+
+        cloud = CloudEngine()
+        if cloud.health():
+            outer = request.app.state.engine
+            inner = getattr(outer, "_inner", outer)
+            if isinstance(inner, MultiEngine):
+                new_engines = [(k, e) for k, e in inner._engines if k != "cloud"]
+                new_engines.append(("cloud", cloud))
+                inner._engines = new_engines
+                inner._refresh_map()
+            else:
+                engine_name = getattr(request.app.state, "engine_name", "local")
+                new_multi = MultiEngine([(engine_name, inner), ("cloud", cloud)])
+                if hasattr(outer, "_inner"):
+                    outer._inner = new_multi
+                else:
+                    request.app.state.engine = new_multi
+                request.app.state.engine_name = "multi"
+    except Exception:
+        pass
+
+    return {"status": "ok", "key_name": key_name, "set": bool(key_value.strip())}
+
+
 @router.get("/v1/savings")
 async def savings(request: Request):
     """Return savings summary compared to cloud providers.

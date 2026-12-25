@@ -74,6 +74,67 @@ def _load_keys() -> dict[str, str]:
     return keys
 
 
+MANAGED_CLOUD_KEYS = (
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "MINIMAX_API_KEY",
+    "ATLASCLOUD_API_KEY",
+)
+
+
+def get_cloud_key_status() -> dict[str, bool]:
+    """Return which managed cloud API keys are configured (without exposing values)."""
+    keys = _load_keys()
+    status = {name: bool(keys.get(name)) for name in MANAGED_CLOUD_KEYS}
+    if not status.get("GEMINI_API_KEY") and keys.get("GOOGLE_API_KEY"):
+        status["GEMINI_API_KEY"] = True
+    return status
+
+
+def save_cloud_key(key_name: str, key_value: str) -> None:
+    """Persist or remove a cloud API key in cloud-keys.env and process env."""
+    if key_name not in MANAGED_CLOUD_KEYS:
+        raise ValueError(f"Unsupported cloud key: {key_name!r}")
+
+    value = key_value.strip()
+    existing: dict[str, str] = {}
+    if _CLOUD_ENV_FILE.exists():
+        for raw in _CLOUD_ENV_FILE.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                val = v.strip()
+                if (val.startswith('"') and val.endswith('"')) or (
+                    val.startswith("'") and val.endswith("'")
+                ):
+                    if len(val) >= 2:
+                        val = val[1:-1]
+                existing[k.strip()] = val
+
+    if value:
+        existing[key_name] = value
+        os.environ[key_name] = value
+    else:
+        existing.pop(key_name, None)
+        os.environ.pop(key_name, None)
+        if key_name == "GEMINI_API_KEY":
+            existing.pop("GOOGLE_API_KEY", None)
+            os.environ.pop("GOOGLE_API_KEY", None)
+
+    _CLOUD_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{k}={v}" for k, v in existing.items() if v]
+    _CLOUD_ENV_FILE.write_text(
+        ("\n".join(lines) + "\n") if lines else "",
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(_CLOUD_ENV_FILE, 0o600)
+    except OSError:
+        pass
+
+
 def get_provider(model: str) -> str | None:
     """Return the provider for a model name, or None if it's a local model."""
     # Bare GPT-OSS names and Ollama tags are local, despite the "gpt-" prefix.

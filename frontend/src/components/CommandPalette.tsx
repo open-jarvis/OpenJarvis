@@ -132,10 +132,6 @@ export function CommandPalette() {
   }, []);
 
   const refreshCloudKeyStatus = useCallback(async () => {
-    if (!desktopKeyStorage) {
-      setCloudKeyStatus({});
-      return {};
-    }
     try {
       const status = await getCloudKeyStatus();
       setCloudKeyStatus(status);
@@ -145,7 +141,7 @@ export function CommandPalette() {
       setCloudKeyError(e?.message || 'Failed to read cloud key status');
       return {};
     }
-  }, [desktopKeyStorage]);
+  }, []);
 
   const filtered = tab === 'installed'
     ? (query
@@ -509,7 +505,7 @@ export function CommandPalette() {
               <div className="text-[11px] mb-3" style={{ color: 'var(--color-text-tertiary)' }}>
                 {desktopKeyStorage
                   ? 'Add your API keys to use cloud models. Keys are stored in secure desktop storage.'
-                  : 'Configure cloud provider keys in the server environment to use cloud models.'}
+                  : 'Add your API keys to use cloud models. Keys are stored locally on your machine.'}
               </div>
 
               {CLOUD_PROVIDERS.map((provider) => {
@@ -566,8 +562,14 @@ export function CommandPalette() {
                           value={key}
                           onChange={(e) => setApiKeys((prev) => ({ ...prev, [provider.envKey]: e.target.value }))}
                           onBlur={() => handleKeyBlur(provider)}
-                          placeholder={hasSavedKey ? 'Saved in secure storage' : provider.envKey}
-                          disabled={!desktopKeyStorage || isSaving}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && key.trim()) {
+                              e.preventDefault();
+                              void handleSaveKey(provider, key);
+                            }
+                          }}
+                          placeholder={hasSavedKey ? (desktopKeyStorage ? 'Saved in secure storage' : 'Saved on local server') : provider.envKey}
+                          disabled={isSaving}
                           className="flex-1 text-xs px-2 py-1.5 bg-transparent outline-none font-mono"
                           style={{ color: 'var(--color-text)' }}
                         />
