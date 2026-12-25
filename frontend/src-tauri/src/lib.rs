@@ -839,7 +839,9 @@ fn format_uv_sync_failure(root: &std::path::Path, exit_code: Option<i32>, stderr
         .map(|c| c.to_string())
         .unwrap_or_else(|| "unknown".to_string());
     let tail = uv_sync_stderr_tail(stderr, 800);
-    let rust_hint = if looks_like_rust_extension_build_error(stderr) {
+    let rust_hint = if is_rust_proc_macro_resolution_error(stderr) {
+        format!("\n\n{}", rust_proc_macro_resolution_hint())
+    } else if looks_like_rust_extension_build_error(stderr) {
         format!("\n\n{}", rust_toolchain_install_hint())
     } else {
         String::new()
@@ -915,23 +917,82 @@ fn rust_toolchain_install_hint() -> &'static str {
 /// Windows ARM64 runs the current Python dependency stack under x64 emulation:
 /// the locked numpy/pyarrow and speech wheels do not support win_arm64.
 /// The Tauri shell and bundled Ollama remain native ARM64 processes.
-#[cfg_attr(
-    not(all(target_os = "windows", target_arch = "aarch64")),
-    allow(unused_variables)
-)]
+#[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 fn prepare_backend_python(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        // Build with the current stable compiler instead of the MSRV pin in
+        // rust/rust-toolchain.toml. Rust 1.89 is affected by a Windows-only
+        // proc-macro resolution bug that reports missing crates such as
+        // `async_trait` (rust-lang/cargo#15137, #1326).
+        cmd.env("RUSTUP_TOOLCHAIN", "stable");
+    }
     #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
     {
         cmd.env("UV_PYTHON", "cpython-3.12-windows-x86_64-none");
         // The PyO3 module must match the interpreter, not the desktop shell.
         cmd.env("CARGO_BUILD_TARGET", "x86_64-pc-windows-msvc");
-        // Use the same stable compiler where the x64 target was installed,
-        // rather than selecting a separate toolchain through the MSRV pin.
-        cmd.env("RUSTUP_TOOLCHAIN", "stable");
         // PyO3 cannot infer the target interpreter's ABI across host arches.
         cmd.env("PYO3_CROSS_PYTHON_VERSION", "3.12");
         cmd.env("PYO3_CROSS_PYTHON_IMPLEMENTATION", "CPython");
     }
+}
+
+fn is_rust_proc_macro_resolution_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("e0463")
+        || lower.contains("can't find crate for")
+        || lower.contains("cannot find crate for")
+}
+
+fn rust_proc_macro_resolution_hint() -> &'static str {
+    "Rust could not find a compiled dependency while building `openjarvis_rust` (error E0463). \
+     This usually means the Rust build cache is stale or the pinned 1.89 toolchain hit the \
+     known Windows-only proc-macro resolution bug (rust-lang/cargo#15137). Run \
+     `cargo clean` in the `rust` directory, run `rustup update stable`, then relaunch."
+}
+
+/// Remove `<root>/rust/target` so a retry rebuilds the Rust extension from
+/// scratch. Returns true when a build cache was actually removed.
+fn clear_rust_build_cache(root: &std::path::Path) -> bool {
+    let target = root.join("rust").join("target");
+    if !target.exists() {
+        return false;
+    }
+    std::fs::remove_dir_all(&target).is_ok()
+}
+
+fn uv_sync_command(root: &std::path::Path, uv_bin: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(uv_bin);
+    cmd.args([
+        "sync",
+        "--extra",
+        "desktop",
+        "--extra",
+        "inference-cloud",
+        "--extra",
+        "inference-google",
+        // openjarvis_rust lives in a uv dependency group (not the published
+        // `desktop` extra) so pip installs from PyPI don't require it (#584).
+        "--group",
+        "desktop-native",
+        // Install what is missing while retaining unrelated packages.
+        // Optional features are opt-in installs on top of
+        // this set: spoken replies need `uv sync --inexact --extra voice`,
+        // and Kokoro downloads its spaCy English model at first use. An
+        // exact sync would uninstall both on every app launch, so voice
+        // output would silently disappear again after each restart.
+        "--inexact",
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped())
+    .current_dir(root);
+    // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455).
+    prepare_subprocess_for_appimage(&mut cmd);
+    prepare_backend_python(&mut cmd);
+    add_cargo_bin_to_path(&mut cmd);
+    cmd.kill_on_drop(true);
+    cmd
 }
 
 fn looks_like_rust_extension_build_error(stderr: &str) -> bool {
@@ -1525,37 +1586,21 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
         let mut s = status.lock().await;
         s.detail = "Installing dependencies (uv sync — may take 1-2 min on first boot)...".into();
     }
-    let mut sync_cmd = tokio::process::Command::new(&uv_bin);
-    sync_cmd
-        .args([
-            "sync",
-            "--extra",
-            "desktop",
-            "--extra",
-            "inference-cloud",
-            "--extra",
-            "inference-google",
-            // openjarvis_rust lives in a uv dependency group (not the published
-            // `desktop` extra) so pip installs from PyPI don't require it (#584).
-            "--group",
-            "desktop-native",
-            // Install what is missing while retaining unrelated packages.
-            // Optional features are opt-in installs on top of
-            // this set: spoken replies need `uv sync --inexact --extra voice`,
-            // and Kokoro downloads its spaCy English model at first use. An
-            // exact sync would uninstall both on every app launch, so voice
-            // output would silently disappear again after each restart.
-            "--inexact",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .current_dir(root);
-    // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455).
-    prepare_subprocess_for_appimage(&mut sync_cmd);
-    prepare_backend_python(&mut sync_cmd);
-    add_cargo_bin_to_path(&mut sync_cmd);
-    sync_cmd.kill_on_drop(true);
-    let sync_output = sync_cmd.output().await;
+    let mut sync_output = uv_sync_command(root, &uv_bin).output().await;
+    let should_clear_rust_cache = match &sync_output {
+        Ok(out) if !out.status.success() => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            is_rust_proc_macro_resolution_error(&stderr)
+        }
+        _ => false,
+    };
+    if should_clear_rust_cache && clear_rust_build_cache(root) {
+        {
+            let mut s = status.lock().await;
+            s.detail = "Rebuilding Rust extension after clearing stale build cache...".into();
+        }
+        sync_output = uv_sync_command(root, &uv_bin).output().await;
+    }
     match sync_output {
         Ok(out) if !out.status.success() => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -3515,10 +3560,10 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_plan, default_local_model, discard_pending_inference_setup_at,
+        boot_plan, clear_rust_build_cache, default_local_model, discard_pending_inference_setup_at,
         format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
-        format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
-        matching_installed_model, model_names_match, normalize_host,
+        format_uv_sync_failure, format_uv_sync_spawn_error, is_rust_proc_macro_resolution_error,
+        managed_cloud_key_names, matching_installed_model, model_names_match, normalize_host,
         parse_configured_inference_config, parse_ollama_model_names,
         persist_confirmed_inference_config_at, preferred_installed_model,
         project_root_near_executable, reload_cloud_keys_for_owned_backend_at,
@@ -3696,6 +3741,47 @@ mod tests {
         assert!(msg.contains("link.exe"));
         assert!(msg.contains("https://rustup.rs"));
         assert!(msg.contains("Visual Studio Build Tools"));
+    }
+
+    #[test]
+    fn detects_rust_proc_macro_resolution_error() {
+        let stderr = "error[E0463]: can't find crate for `async_trait`\n\
+                      --> crates\\openjarvis-engine\\src\\traits.rs:14:3";
+        assert!(is_rust_proc_macro_resolution_error(stderr));
+        assert!(!is_rust_proc_macro_resolution_error(
+            "error: failed to resolve numpy==2.1.3"
+        ));
+    }
+
+    #[test]
+    fn e0463_failure_message_suggests_clearing_rust_build_cache() {
+        let msg = format_uv_sync_failure(
+            Path::new("C:\\Users\\me\\OpenJarvis"),
+            Some(1),
+            "error[E0463]: can't find crate for `async_trait`\n\
+             --> crates\\openjarvis-engine\\src\\traits.rs:14:3",
+        );
+        assert!(msg.contains("E0463"));
+        assert!(msg.contains("cargo clean"));
+        assert!(msg.contains("rustup update stable"));
+        assert!(msg.contains("rust-lang/cargo#15137"));
+    }
+
+    #[test]
+    fn clear_rust_build_cache_removes_only_rust_target() {
+        let root = unique_test_root("clear-rust-cache");
+        let target = root.join("rust").join("target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(target.join("debug").join("artifact"), "x").unwrap();
+        let keep = root.join("pyproject.toml");
+        std::fs::write(&keep, "[project]\n").unwrap();
+
+        assert!(clear_rust_build_cache(&root));
+        assert!(!target.exists());
+        assert!(keep.exists());
+        assert!(!clear_rust_build_cache(&root));
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
