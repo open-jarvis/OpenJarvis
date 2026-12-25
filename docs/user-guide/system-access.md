@@ -102,12 +102,14 @@ What that translates to depends entirely on how you launched the agent:
 | `jarvis chat` | Prompts before each call. |
 | `jarvis ask` | Auto-approves. |
 | `jarvis agent ask` | Auto-approves. Pass `--no-yes` if you want prompts. |
-| HTTP server, desktop app | Auto-approves. Tools you added to an agent's toolkit count as pre-approved. |
+| HTTP server and desktop main chat (`/v1/chat/completions`) | Refuses. `jarvis serve` builds the agent without a confirmation callback, so these tools fail closed. |
+| Managed-agent chat (Run Now, immediate messages) | Auto-approves. Tools you added to an agent's toolkit count as pre-approved. |
 | Embedded via `SystemBuilder` | No callback is wired, so these tools fail closed. |
 
-That last row catches people out. If `shell_exec` returns "requires
-confirmation but no confirmation callback is available", you're constructing the
-agent yourself and need to pass a `confirm_callback`.
+If `shell_exec` returns "requires confirmation but no confirmation callback is
+available", either you constructed the agent yourself without a
+`confirm_callback`, or the call went through the HTTP server or desktop main
+chat. Those paths do not prompt; they refuse the tool.
 
 !!! note "`enforce_tool_confirmation` doesn't do anything"
     The config loader accepts `security.enforce_tool_confirmation`, but nothing
