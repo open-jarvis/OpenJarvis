@@ -7,7 +7,7 @@ All API calls are in module-level functions for easy mocking in tests.
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
@@ -83,7 +83,9 @@ class GitHubNotificationsConnector(BaseConnector):
         token = self._load_token()
         params: Dict[str, str] = {}
         if since is not None:
-            params["since"] = f"{since.isoformat()}Z"
+            params["since"] = since.astimezone(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
 
         notifications = _github_api_get(token, params=params)
 

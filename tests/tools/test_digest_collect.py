@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import importlib
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from openjarvis.connectors._stubs import Document
@@ -104,3 +104,21 @@ def test_oura_line_without_day_uses_timestamp_date():
     )
 
     assert _format_doc("oura", doc).startswith("[oura] Sleep — April 1: score 82")
+
+
+def test_digest_collect_passes_an_aware_cutoff():
+    """Connectors that read a naive cutoff as UTC must get the right instant."""
+    from openjarvis.tools.digest_collect import DigestCollectTool
+
+    mock_connector = MagicMock()
+    mock_connector.return_value.is_connected.return_value = True
+    mock_connector.return_value.sync.return_value = []
+
+    with patch.object(ConnectorRegistry, "contains", return_value=True):
+        with patch.object(ConnectorRegistry, "get", return_value=mock_connector):
+            DigestCollectTool().execute(sources=["news_rss"], hours_back=24)
+
+    since = mock_connector.return_value.sync.call_args.kwargs["since"]
+    assert since.utcoffset() is not None
+    expected = datetime.now(timezone.utc) - timedelta(hours=24)
+    assert abs(since - expected) < timedelta(minutes=1)
