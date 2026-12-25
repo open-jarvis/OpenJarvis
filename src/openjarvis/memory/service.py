@@ -50,6 +50,7 @@ class MemoryService:
         event_bus: EventBus | None = None,
         scanner: Any = None,
         max_queue: int = 256,
+        shutdown_timeout: float = 30.0,
     ) -> None:
         self._store = store
         self._extractor = extractor
@@ -59,6 +60,7 @@ class MemoryService:
         self._queue: "queue.Queue[Any]" = queue.Queue(maxsize=max(1, max_queue))
         self._thread: Optional[threading.Thread] = None
         self._running = threading.Event()
+        self._shutdown_timeout = max(0.0, float(shutdown_timeout))
 
     # -- lifecycle ----------------------------------------------------------
 
@@ -76,25 +78,53 @@ class MemoryService:
         self._thread.start()
         logger.debug("Memory service started")
 
-    def stop(self, timeout: float = 2.0) -> None:
-        """Signal the worker to drain and stop, then join it (idempotent)."""
+    def stop(self, timeout: float | None = None) -> bool:
+        """Signal the worker to drain and stop, then join it (idempotent).
+
+        Exchanges already queued are extracted before the worker exits. Each
+        extraction is a model call that can take tens of seconds on CPU-only
+        hardware, so the join waits up to *timeout* seconds (default: the
+        ``shutdown_timeout`` given at construction). The worker is a daemon
+        thread: whatever is still pending when a short-lived process such as
+        ``jarvis chat`` exits is lost.
+
+        Returns ``True`` when the worker finished all pending work (or was not
+        running), ``False`` when the timeout expired first.
+        """
         if not self._running.is_set():
-            return
+            return True
+        if timeout is None:
+            timeout = self._shutdown_timeout
         self._running.clear()
         try:
             self._queue.put_nowait(_STOP)
         except queue.Full:
             pass  # worker will notice the cleared flag on its next loop
         thread = self._thread
+        drained = True
         if thread is not None:
             thread.join(timeout=timeout)
+            drained = not thread.is_alive()
         self._thread = None
         self._unsubscribe_events()
-        logger.debug("Memory service stopped")
+        if drained:
+            logger.debug("Memory service stopped")
+        else:
+            logger.warning(
+                "Memory service stop timed out after %.1fs; pending exchanges "
+                "may not be saved (raise [memory] shutdown_timeout)",
+                timeout,
+            )
+        return drained
 
     @property
     def is_running(self) -> bool:
         return self._running.is_set()
+
+    @property
+    def pending(self) -> int:
+        """Number of exchanges queued or currently being extracted."""
+        return self._queue.unfinished_tasks
 
     # -- submission ---------------------------------------------------------
 
@@ -264,9 +294,10 @@ def build_memory_service(
     """Build a :class:`MemoryService` from config, or ``None`` if disabled.
 
     Reads the ``[memory]`` section (``config.memory`` / ``config.tools.storage``)
-    for ``enabled``, ``backend``, ``extraction_model``, ``max_facts`` and
-    ``facts_path``.  Returns ``None`` when memory is disabled or no engine /
-    extraction model is available, so callers can simply do::
+    for ``enabled``, ``backend``, ``extraction_model``, ``max_facts``,
+    ``facts_path`` and ``shutdown_timeout``.  Returns ``None`` when memory is
+    disabled or no engine / extraction model is available, so callers can
+    simply do::
 
         svc = build_memory_service(config, engine, model)
         if svc is not None:
@@ -290,7 +321,11 @@ def build_memory_service(
     )
     extractor = FactExtractor(engine, model)
     return MemoryService(
-        store, extractor, event_bus=event_bus, scanner=_build_scanner()
+        store,
+        extractor,
+        event_bus=event_bus,
+        scanner=_build_scanner(),
+        shutdown_timeout=getattr(mem, "shutdown_timeout", 30.0),
     )
 
 
