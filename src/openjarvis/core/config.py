@@ -957,7 +957,8 @@ class StorageConfig:
     Covers both the retrieval/document store (``default_backend``, ``db_path``,
     chunking, context injection) and the automatic long-term memory service
     (``enabled``, ``backend``, ``extraction_model``, ``max_facts``,
-    ``facts_path``) configured under ``[memory]`` in ``config.toml``.
+    ``facts_path``, ``shutdown_timeout``) configured under ``[memory]`` in
+    ``config.toml``.
     """
 
     default_backend: str = "sqlite"
@@ -974,6 +975,9 @@ class StorageConfig:
     backend: str = "local"  # fact-store backend ("local" = on-disk JSONL)
     extraction_model: str = ""  # model for fact extraction ("" = active model)
     max_facts: int = 1000  # cap on stored facts (oldest evicted past the cap)
+    # Seconds to wait at shutdown for queued extractions to finish. Extraction
+    # is a model call, which can take tens of seconds on CPU-only hardware.
+    shutdown_timeout: float = 30.0
     facts_path: str = field(
         default_factory=lambda: str(get_config_dir() / "memory_facts.jsonl")
     )
@@ -2367,6 +2371,7 @@ enabled = false               # set true to enable the memory service
 backend = "local"             # fact-store backend (local = on-disk JSONL)
 extraction_model = ""         # model for fact extraction ("" = active model)
 max_facts = 1000              # cap on stored facts
+shutdown_timeout = 30.0       # seconds to finish pending extractions on exit
 
 [tools.mcp]
 enabled = true

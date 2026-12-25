@@ -51,9 +51,7 @@ def create_digest_router(*, db_path: str = "") -> APIRouter:
             "generated_at": artifact.generated_at.isoformat(),
             "model_used": artifact.model_used,
             "voice_used": artifact.voice_used,
-            "audio_available": (
-                artifact.audio_path.exists() if artifact.audio_path.name else False
-            ),
+            "audio_available": artifact.audio_path.is_file(),
         }
 
     @router.get("/audio")
@@ -62,7 +60,7 @@ def create_digest_router(*, db_path: str = "") -> APIRouter:
         artifact = store.get_today()
         if artifact is None:
             raise HTTPException(status_code=404, detail="No digest for today")
-        if not artifact.audio_path.exists():
+        if not artifact.audio_path.is_file():
             raise HTTPException(status_code=404, detail="Audio not available")
         return FileResponse(
             str(artifact.audio_path),

@@ -233,3 +233,41 @@ jobs:
           cargo fmt --manifest-path ../examples/cross_device_travel/Cargo.toml --check
           cargo clippy --locked --manifest-path ../examples/cross_device_travel/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path ../examples/cross_device_travel/Cargo.toml
+
+  macos-rust-extension:
+    name: Rust extension (${{ matrix.runner }}, min macOS ${{ matrix.deployment_target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            deployment_target: "11.0"
+          - runner: macos-15-intel
+            deployment_target: "10.15"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@1.89.0
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.3.3
+
+      - name: Build the release extension and verify it loads
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.deployment_target }}
+          RUSTUP_TOOLCHAIN: "1.89.0"
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python maturin
+          source .venv/bin/activate
+          maturin develop --release --manifest-path rust/crates/openjarvis-python/Cargo.toml
+          python -c "import openjarvis_rust; print('openjarvis_rust imports on macOS')"
