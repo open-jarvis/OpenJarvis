@@ -315,9 +315,8 @@ class GranolaConnector(BaseConnector):
         # Granola API requires ISO 8601 with Z suffix (not +00:00).
         created_after: Optional[str] = None
         if since is not None:
-            if since.tzinfo is not None:
-                since = since.replace(tzinfo=None)
-            created_after = since.strftime("%Y-%m-%dT%H:%M:%SZ")
+            since_utc = since.astimezone(timezone.utc)
+            created_after = since_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         page_cursor: Optional[str] = cursor
         synced = 0
