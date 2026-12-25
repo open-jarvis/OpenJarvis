@@ -40,6 +40,37 @@ export async function saveCloudKey(keyName: string, keyValue: string): Promise<v
   }
 }
 
+export interface CloudProviderModel {
+  id: string;
+  desc: string;
+}
+
+export async function fetchCloudProviderModels(
+  provider: string,
+  apiKey?: string,
+): Promise<CloudProviderModel[]> {
+  const res = await apiFetch('/v1/cloud/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      provider,
+      ...(apiKey?.trim() ? { api_key: apiKey.trim() } : {}),
+    }),
+  });
+  if (!res.ok) {
+    let detail = `Failed to load ${provider} models (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) detail = String(data.detail);
+    } catch {
+      // Keep default message
+    }
+    throw new Error(detail);
+  }
+  const data = await res.json();
+  return Array.isArray(data?.models) ? (data.models as CloudProviderModel[]) : [];
+}
+
 // Cached API base URL fetched from the Tauri backend at startup.
 // This avoids hardcoding the port — the Rust backend is the single
 // source of truth for JARVIS_PORT.

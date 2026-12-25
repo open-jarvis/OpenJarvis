@@ -366,6 +366,52 @@ async def list_local_models() -> list[str]:
         return []
 
 
+async def list_google_models(api_key: str | None = None) -> list[dict[str, str]]:
+    """Return Gemini models accessible with the given or configured API key."""
+    key = (api_key or "").strip()
+    if not key:
+        keys = _load_keys()
+        key = keys.get("GEMINI_API_KEY") or keys.get("GOOGLE_API_KEY", "")
+    if not key:
+        raise ValueError("GEMINI_API_KEY not set — add it in the Cloud Models tab")
+
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    page_token: str | None = None
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        for _ in range(5):
+            params: dict[str, str] = {"pageSize": "100"}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = await client.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params=params,
+                headers={"x-goog-api-key": key},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            for item in payload.get("models", []):
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                raw_name = str(item.get("name", ""))
+                model_id = raw_name.removeprefix("models/")
+                if not model_id.startswith(_GOOGLE_PREFIXES) or model_id in seen:
+                    continue
+                seen.add(model_id)
+                desc = str(
+                    item.get("displayName") or item.get("description") or model_id
+                )
+                models.append({"id": model_id, "desc": desc})
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+
+    models.sort(key=lambda m: m["id"], reverse=True)
+    return models
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------

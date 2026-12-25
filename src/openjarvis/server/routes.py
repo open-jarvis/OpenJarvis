@@ -1414,6 +1414,55 @@ async def reload_cloud_engine(request: Request):
     return {"status": "ok", "message": "Cloud engine reloaded"}
 
 
+@router.post("/v1/cloud/models")
+async def list_cloud_provider_models(request: Request):
+    """List models available from a cloud provider for the active or supplied API key."""
+    import httpx
+
+    from openjarvis.server.cloud_router import list_google_models
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object body")
+
+    provider = str(body.get("provider", "")).strip().lower()
+    raw_key = body.get("api_key")
+    api_key = str(raw_key).strip() if isinstance(raw_key, str) else None
+
+    if provider != "google":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Dynamic model listing is not supported for provider: {provider!r}",
+        )
+
+    try:
+        models = await list_google_models(api_key=api_key or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        detail = f"Google API returned HTTP {status}"
+        try:
+            err_body = exc.response.json()
+            err_msg = err_body.get("error", {}).get("message")
+            if err_msg:
+                detail = str(err_msg)
+        except Exception:
+            pass
+        raise HTTPException(status_code=status if 400 <= status < 500 else 502, detail=detail) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to contact Google API: {exc}",
+        ) from exc
+
+    return {"provider": provider, "models": models}
+
+
 @router.get("/v1/savings")
 async def savings(request: Request):
     """Return savings summary compared to cloud providers.
