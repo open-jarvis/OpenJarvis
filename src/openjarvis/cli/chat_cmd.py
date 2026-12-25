@@ -385,7 +385,22 @@ def chat(
 
         memory_service = build_memory_service(config, engine, model, event_bus=bus)
         if memory_service is not None:
-            context.call_on_close(memory_service.stop)
+
+            def _stop_memory_service(svc=memory_service) -> None:
+                # Extraction is a model call that can outlive the last reply,
+                # so tell the user why exit waits instead of silently dropping
+                # the facts from the final exchange.
+                if getattr(svc, "pending", 0):
+                    console.print("[dim]  Saving memory…[/dim]")
+                # ``False`` means timed out; ``None`` is a stop() without status.
+                if svc.stop() is False:
+                    console.print(
+                        "[yellow]Memory: facts from the last exchange could "
+                        "not be saved in time (see \\[memory] shutdown_timeout)."
+                        "[/yellow]"
+                    )
+
+            context.call_on_close(_stop_memory_service)
             memory_service.start()
             console.print("[dim]  Memory: active[/dim]")
     except Exception as exc:
