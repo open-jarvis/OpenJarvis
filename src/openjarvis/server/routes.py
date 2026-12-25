@@ -1509,8 +1509,13 @@ async def server_info(request: Request):
 
 
 @router.get("/health")
-async def health(request: Request):
-    """Health check endpoint."""
+def health(request: Request):
+    """Health check endpoint.
+
+    ``engine.health()`` performs blocking network I/O. Defining this endpoint
+    synchronously lets FastAPI run it in its threadpool so a slow engine check
+    cannot stop the event loop from serving other requests.
+    """
     engine = request.app.state.engine
     healthy = engine.health()
     if not healthy:
