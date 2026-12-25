@@ -48,6 +48,7 @@ PRICING: Dict[str, tuple[float, float]] = {
     "gemini-3.1-flash-lite-preview": (0.30, 2.50),
     "gemini-3-flash-preview": (0.50, 3.00),
     "claude-haiku-4-5-20251001": (1.00, 5.00),
+    "MiniMax-M4": (0.80, 3.10),
     "MiniMax-M3": (0.30, 1.20),
     "MiniMax-M2.7": (0.30, 1.20),
     "MiniMax-M2.7-highspeed": (0.60, 2.40),
@@ -114,6 +115,7 @@ _MINIMAX_MODELS = [
     "MiniMax-M2.7-highspeed",
     "MiniMax-M2.5",
     "MiniMax-M2.5-highspeed",
+    "MiniMax-M4",
 ]
 _DEEPSEEK_MODELS = [
     "deepseek-v4-flash",
@@ -275,7 +277,8 @@ def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> flo
     """Estimate USD cost based on the hardcoded pricing table."""
     # Try exact match first, then prefix match
     prices = PRICING.get(model)
-    if prices is None:
+    # M4 variants (e.g. Highspeed) have separate rates, not the base M4 rate.
+    if prices is None and not model.startswith("MiniMax-M4"):
         for key, val in PRICING.items():
             if model.startswith(key):
                 prices = val
