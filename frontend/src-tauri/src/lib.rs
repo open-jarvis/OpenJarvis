@@ -964,9 +964,13 @@ fn format_missing_rust_toolchain() -> String {
 
 fn format_extension_import_failure(root: &std::path::Path, stderr: &str) -> String {
     let tail = uv_sync_stderr_tail(stderr, 4000);
+    let rebuild_command = format!(
+        "{} --no-cache --reinstall-package openjarvis-rust",
+        DESKTOP_UV_SYNC_COMMAND
+    );
     format!(
         "`openjarvis_rust` is still not importable after building. Last output:\n\n{}\n\n\
-         Run these manually for the full build log:\n\n\
+         Force a rebuild of the cached native extension with:\n\n\
            cd {}\n\
            {}\n\
            uv run python -c \"import openjarvis_rust\"",
@@ -976,7 +980,7 @@ fn format_extension_import_failure(root: &std::path::Path, stderr: &str) -> Stri
             &tail
         },
         root.display(),
-        DESKTOP_UV_SYNC_COMMAND,
+        rebuild_command,
     )
 }
 
@@ -993,6 +997,59 @@ fn add_cargo_bin_to_path(cmd: &mut tokio::process::Command) {
     if let Ok(joined) = std::env::join_paths(paths) {
         cmd.env("PATH", joined);
     }
+}
+
+fn desktop_uv_sync_args(reinstall_rust_extension: bool) -> Vec<&'static str> {
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    let mut args = vec![
+        "sync",
+        "--python",
+        "cpython-3.12-windows-x86_64-none",
+        "--extra",
+        "desktop",
+        "--extra",
+        "inference-cloud",
+        "--extra",
+        "inference-google",
+        "--group",
+        "desktop-native",
+        "--inexact",
+    ];
+    #[cfg(not(all(target_os = "windows", target_arch = "aarch64")))]
+    let mut args = vec![
+        "sync",
+        "--extra",
+        "desktop",
+        "--extra",
+        "inference-cloud",
+        "--extra",
+        "inference-google",
+        "--group",
+        "desktop-native",
+        "--inexact",
+    ];
+
+    if reinstall_rust_extension {
+        args.extend(["--no-cache", "--reinstall-package", "openjarvis-rust"]);
+    }
+    args
+}
+
+fn desktop_uv_sync_command(
+    uv_bin: &str,
+    root: &std::path::Path,
+    reinstall_rust_extension: bool,
+) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new(uv_bin);
+    cmd.args(desktop_uv_sync_args(reinstall_rust_extension))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .current_dir(root);
+    prepare_subprocess_for_appimage(&mut cmd);
+    prepare_backend_python(&mut cmd);
+    add_cargo_bin_to_path(&mut cmd);
+    cmd.kill_on_drop(true);
+    cmd
 }
 
 async fn verify_openjarvis_rust_extension(
@@ -1602,36 +1659,7 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
         let mut s = status.lock().await;
         s.detail = "Installing dependencies (uv sync — may take 1-2 min on first boot)...".into();
     }
-    let mut sync_cmd = tokio::process::Command::new(&uv_bin);
-    sync_cmd
-        .args([
-            "sync",
-            "--extra",
-            "desktop",
-            "--extra",
-            "inference-cloud",
-            "--extra",
-            "inference-google",
-            // openjarvis_rust lives in a uv dependency group (not the published
-            // `desktop` extra) so pip installs from PyPI don't require it (#584).
-            "--group",
-            "desktop-native",
-            // Install what is missing while retaining unrelated packages.
-            // Optional features are opt-in installs on top of
-            // this set: spoken replies need `uv sync --inexact --extra voice`,
-            // and Kokoro downloads its spaCy English model at first use. An
-            // exact sync would uninstall both on every app launch, so voice
-            // output would silently disappear again after each restart.
-            "--inexact",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .current_dir(root);
-    // Avoid LD_LIBRARY_PATH leak when running inside an AppImage (#455).
-    prepare_subprocess_for_appimage(&mut sync_cmd);
-    prepare_backend_python(&mut sync_cmd);
-    add_cargo_bin_to_path(&mut sync_cmd);
-    sync_cmd.kill_on_drop(true);
+    let mut sync_cmd = desktop_uv_sync_command(&uv_bin, root, false);
     let sync_output = sync_cmd.output().await;
     match sync_output {
         Ok(out) if !out.status.success() => {
@@ -1653,9 +1681,35 @@ async fn boot_backend(backend: SharedBackend, status: SharedStatus) {
         s.detail = "Verifying Rust extension (openjarvis_rust)...".into();
     }
     if let Err(err) = verify_openjarvis_rust_extension(root, &uv_bin).await {
-        let mut s = status.lock().await;
-        s.error = Some(err);
-        return;
+        {
+            let mut s = status.lock().await;
+            s.detail = "Rebuilding cached Rust extension after import failure...".into();
+        }
+
+        let mut rebuild_cmd = desktop_uv_sync_command(&uv_bin, root, true);
+        let rebuild_error = match rebuild_cmd.output().await {
+            Ok(out) if out.status.success() => None,
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                Some(format_uv_sync_failure(root, out.status.code(), &stderr))
+            }
+            Err(e) => Some(format_uv_sync_spawn_error(root, &uv_bin, &e.to_string())),
+        };
+        if let Some(rebuild_error) = rebuild_error {
+            let mut s = status.lock().await;
+            s.error = Some(format!(
+                "{err}\n\nThe automatic forced rebuild failed:\n{rebuild_error}"
+            ));
+            return;
+        }
+
+        if let Err(rebuild_error) = verify_openjarvis_rust_extension(root, &uv_bin).await {
+            let mut s = status.lock().await;
+            s.error = Some(format!(
+                "{err}\n\nAfter the forced rebuild:\n{rebuild_error}"
+            ));
+            return;
+        }
     }
 
     {
@@ -3592,7 +3646,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        boot_plan, default_local_model, discard_pending_inference_setup_at,
+        boot_plan, default_local_model, desktop_uv_sync_args, discard_pending_inference_setup_at,
         existing_server_probe_failed_message, existing_server_probe_timeout_message,
         format_extension_import_failure, format_missing_rust_toolchain, format_port_unavailable,
         format_uv_sync_failure, format_uv_sync_spawn_error, managed_cloud_key_names,
@@ -3613,6 +3667,16 @@ mod tests {
     #[test]
     fn atlas_cloud_key_is_loaded_with_managed_desktop_keys() {
         assert!(managed_cloud_key_names().contains(&"ATLASCLOUD_API_KEY".to_string()));
+    }
+
+    #[test]
+    fn desktop_sync_only_forces_extension_reinstall_during_recovery() {
+        let normal = desktop_uv_sync_args(false);
+        assert!(!normal.contains(&"--no-cache"));
+        assert!(!normal.contains(&"--reinstall-package"));
+
+        let recovery = desktop_uv_sync_args(true);
+        assert!(recovery.ends_with(&["--no-cache", "--reinstall-package", "openjarvis-rust"]));
     }
 
     #[derive(Default)]
@@ -3784,7 +3848,7 @@ mod tests {
             "ModuleNotFoundError: No module named 'openjarvis_rust'",
         );
         assert!(msg.contains("openjarvis_rust"));
-        assert!(msg.contains(DESKTOP_UV_SYNC_COMMAND));
+        assert!(msg.contains("--no-cache --reinstall-package openjarvis-rust"));
         assert!(msg.contains("uv run python -c \"import openjarvis_rust\""));
         assert!(msg.contains("ModuleNotFoundError"));
     }
