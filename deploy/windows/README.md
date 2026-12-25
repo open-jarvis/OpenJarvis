@@ -72,7 +72,7 @@ up if missed).
 ## Loopback vs LAN-exposed
 
 By default the scheduled task binds `127.0.0.1` — reachable only from
-this machine, no API key required. This matches launchd parity (see
+this machine, no API key required. This matches launchd (see
 `deploy/launchd/com.openjarvis.plist`).
 
 To expose on your LAN:
