@@ -103,13 +103,18 @@ What that translates to depends entirely on how you launched the agent:
 | `jarvis ask` | Auto-approves. |
 | `jarvis agent ask` | Auto-approves. Pass `--no-yes` if you want prompts. |
 | HTTP server and desktop main chat (`/v1/chat/completions`) | Refuses. `jarvis serve` builds the agent without a confirmation callback, so these tools fail closed. |
-| Managed-agent chat (Run Now, immediate messages) | Auto-approves. Tools you added to an agent's toolkit count as pre-approved. |
+| Managed-agent Run Now | Refuses. The tick executor has no confirmation callback. |
+| Managed-agent non-streaming immediate message | Refuses. Same tick path as Run Now; no confirmation callback is wired. |
+| Managed-agent streaming chat | Auto-approves. Tools you added to an agent's toolkit count as pre-approved. |
+| Scheduled managed-agent ticks | Refuses. The scheduler executor has no confirmation callback. |
 | Embedded via `SystemBuilder` | No callback is wired, so these tools fail closed. |
 
 If `shell_exec` returns "requires confirmation but no confirmation callback is
-available", either you constructed the agent yourself without a
-`confirm_callback`, or the call went through the HTTP server or desktop main
-chat. Those paths do not prompt; they refuse the tool.
+available", the call went through a path with no confirmation callback. That
+includes constructing the agent yourself, the HTTP server or desktop main chat,
+managed-agent Run Now, a non-streaming immediate message, and scheduled ticks.
+Those paths do not prompt; they refuse the tool. Streaming managed-agent chat
+auto-approves instead.
 
 !!! note "`enforce_tool_confirmation` doesn't do anything"
     The config loader accepts `security.enforce_tool_confirmation`, but nothing
