@@ -2,6 +2,20 @@
   "schema": 1,
   "exceptions": [
     {
+      "lockfile": "uv.lock",
+      "package": "pillow",
+      "version": "13.0.0",
+      "advisories": [
+        "GHSA-rr9w-vmjp-9cg9"
+      ],
+      "only_parents": {
+        "pdfplumber": "0.11.10"
+      },
+      "reason": "No patched Pillow release is available. OpenJarvis and pdfplumber do not use the affected ImageMath division or modulo operations. Remove this exception as soon as a patched release is available.",
+      "upstream": "https://github.com/advisories/GHSA-rr9w-vmjp-9cg9",
+      "expires": "2027-01-15"
+    },
+    {
       "lockfile": "frontend/src-tauri/Cargo.lock",
       "package": "zvariant",
       "version": "5.12.0",
