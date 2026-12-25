@@ -1494,15 +1494,15 @@ async def save_cloud_key_route(request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # Hot-reload the cloud engine if available so newly added keys take effect immediately.
+    # Hot-reload the cloud engine if available so newly added or removed keys take effect immediately.
     try:
         from openjarvis.engine.cloud import CloudEngine
         from openjarvis.engine.multi import MultiEngine
 
         cloud = CloudEngine()
+        outer = request.app.state.engine
+        inner = getattr(outer, "_inner", outer)
         if cloud.health():
-            outer = request.app.state.engine
-            inner = getattr(outer, "_inner", outer)
             if isinstance(inner, MultiEngine):
                 new_engines = [(k, e) for k, e in inner._engines if k != "cloud"]
                 new_engines.append(("cloud", cloud))
@@ -1516,6 +1516,11 @@ async def save_cloud_key_route(request: Request):
                 else:
                     request.app.state.engine = new_multi
                 request.app.state.engine_name = "multi"
+        elif isinstance(inner, MultiEngine):
+            new_engines = [(k, e) for k, e in inner._engines if k != "cloud"]
+            if new_engines:
+                inner._engines = new_engines
+                inner._refresh_map()
     except Exception:
         pass
 

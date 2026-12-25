@@ -264,6 +264,7 @@ export function CommandPalette() {
       await saveCloudKey(provider.envKey, keyValue);
       setApiKeys((prev) => ({ ...prev, [provider.envKey]: '' }));
       await refreshCloudKeyStatus();
+      window.dispatchEvent(new Event('openjarvis-cloud-key-status-changed'));
       useAppStore.getState().addLogEntry({
         timestamp: Date.now(), level: 'info', category: 'model',
         message: `${provider.name} API key ${keyValue ? 'saved' : 'removed'}. Refreshing model list...`,
@@ -273,7 +274,11 @@ export function CommandPalette() {
         if (keyValue) {
           await loadDynamicProviderModels(provider, keyValue);
         } else {
-          setDynamicModels((prev) => ({ ...prev, [provider.envKey]: [] }));
+          setDynamicModels((prev) => {
+            const next = { ...prev };
+            delete next[provider.envKey];
+            return next;
+          });
           setDynamicErrors((prev) => ({ ...prev, [provider.envKey]: null }));
           setProviderFilter((prev) => ({ ...prev, [provider.envKey]: '' }));
         }
@@ -580,6 +585,16 @@ export function CommandPalette() {
                           {isVisible ? <EyeOff size={12} /> : <Eye size={12} />}
                         </button>
                       </div>
+                      {key.trim() && (
+                        <button
+                          onClick={() => void handleSaveKey(provider, key)}
+                          disabled={isSaving}
+                          className="px-2.5 py-1 rounded-lg text-[10px] font-medium cursor-pointer"
+                          style={{ background: 'var(--color-accent)', color: 'var(--color-on-accent)', opacity: isSaving ? 0.5 : 1 }}
+                        >
+                          {isSaving ? 'Saving' : 'Save'}
+                        </button>
+                      )}
                       {hasSavedKey && (
                         <button
                           onClick={() => handleSaveKey(provider, '')}
@@ -592,7 +607,7 @@ export function CommandPalette() {
                       )}
                     </div>
 
-                    {/* Models for this provider (only show if key is set) */}
+                    {/* Models for this provider (only show if key is saved/loaded) */}
                     {hasKey && (
                       <div className="ml-5 flex flex-col gap-1">
                         {isDynamic && isLoadingList && (
@@ -614,7 +629,7 @@ export function CommandPalette() {
                           </div>
                         )}
 
-                        {isDynamic && !isLoadingList && !listError && availableModels.length === 0 && (
+                        {isDynamic && !isLoadingList && !listError && dynamicModels[provider.envKey] !== undefined && availableModels.length === 0 && (
                           <div className="px-2.5 py-1.5 text-[11px]" style={{ color: 'var(--color-text-tertiary)' }}>
                             No compatible {provider.name} models found for this key.
                           </div>

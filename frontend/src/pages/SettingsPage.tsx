@@ -144,6 +144,15 @@ function ApiKeyInput({
         placeholder={hasKey ? (desktopKeyStorage ? 'Saved in secure storage' : 'Saved on local server') : placeholder}
         className="w-48 px-2 py-1 rounded text-xs"
         style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
+      {value.trim() && (
+        <button
+          onClick={() => void save(value)}
+          className="px-2 py-1 rounded text-[10px] cursor-pointer font-medium"
+          style={{ background: 'var(--color-accent)', color: 'var(--color-on-accent)' }}
+        >
+          Save
+        </button>
+      )}
       {hasKey && (
         <button
           onClick={() => void remove()}
