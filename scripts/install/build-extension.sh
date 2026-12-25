@@ -13,6 +13,9 @@ OPENJARVIS_HOME="${OPENJARVIS_HOME:-$HOME/.openjarvis}"
 # and install.sh installs uv to ~/.local/bin, but neither export propagates
 # to subsequent subprocess invocations.
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+# maturin refuses to run when both VIRTUAL_ENV and CONDA_PREFIX are set, and
+# the build targets the uv venv below, so drop an active conda env.
+unset CONDA_PREFIX CONDA_DEFAULT_ENV
 SRC_DIR="$OPENJARVIS_HOME/src"
 # The venv the runtime actually uses. jarvis-wrapper.sh execs
 # "$OPENJARVIS_HOME/.venv/bin/jarvis", so this — not a venv that `uv run`

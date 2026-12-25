@@ -1768,6 +1768,42 @@ class TestHealthEndpoint:
         resp = client.get("/health")
         assert resp.status_code == 503
 
+    @pytest.mark.asyncio
+    async def test_slow_engine_health_does_not_block_other_requests(self):
+        import asyncio
+        import threading
+
+        import httpx
+
+        started = threading.Event()
+        release = threading.Event()
+        engine = _make_engine()
+
+        def slow_health():
+            started.set()
+            if not release.wait(timeout=10):
+                raise RuntimeError("test health wait expired")
+            return True
+
+        engine.health.side_effect = slow_health
+        app = create_app(engine, "test-model", config=_test_config())
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            pending = asyncio.create_task(client.get("/health"))
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                info = await asyncio.wait_for(client.get("/v1/info"), timeout=5)
+                assert info.status_code == 200
+                assert not pending.done()
+            finally:
+                release.set()
+            health = await asyncio.wait_for(pending, timeout=5)
+
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+
 
 # ---------------------------------------------------------------------------
 # App creation tests

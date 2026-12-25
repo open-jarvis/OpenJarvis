@@ -6,6 +6,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -96,6 +97,41 @@ def test_rejects_arm64_archive_without_inference_runtime(sidecar_download):
     assert result.returncode != 0
     assert "missing its lib/ollama" in result.stdout
     assert not (script.parent.parent / "binaries" / f"ollama-{ARM_TARGET}.exe").exists()
+
+
+def test_stages_arm64_runtime_without_unzip(sidecar_download, tmp_path):
+    script, _, env = sidecar_download
+    stubs = tmp_path / "stubs"
+    for tool in (
+        "bash",
+        "basename",
+        "chmod",
+        "cp",
+        "dirname",
+        "ls",
+        "mkdir",
+        "mktemp",
+        "rm",
+    ):
+        (stubs / tool).symlink_to(shutil.which(tool))
+    env["PATH"] = str(stubs)
+    env["SYSTEMROOT"] = str(tmp_path / "Windows root")
+    env["TEST_PYTHON"] = sys.executable
+    tar = Path(env["SYSTEMROOT"]) / "System32" / "tar.exe"
+    tar.parent.mkdir(parents=True)
+    tar.write_text(
+        "#!/bin/bash\n"
+        '[[ "$1" == -xf && "$3" == -C ]] || exit 1\n'
+        'exec "$TEST_PYTHON" -m zipfile -e "$2" "$4"\n'
+    )
+    tar.chmod(0o755)
+
+    result = download(script, env, ARM_TARGET)
+    assert result.returncode == 0, result.stderr
+    binaries = script.parent.parent / "binaries"
+    assert (binaries / f"ollama-{ARM_TARGET}.exe").read_bytes() == pe_executable(0xAA64)
+    runtime = binaries / f"ollama-runtime-{ARM_TARGET}"
+    assert (runtime / "lib/ollama/ggml-cpu.dll").read_bytes() == b"CPU runtime"
 
 
 def test_old_binary_only_cache_is_restaged(sidecar_download):

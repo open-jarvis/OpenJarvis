@@ -362,7 +362,6 @@ class AppleContactsConnector(BaseConnector):
                     # Deduplicate across sources
                     if unique_id in seen_ids:
                         continue
-                    seen_ids.add(unique_id)
 
                     timestamp = (
                         _apple_ts_to_datetime(mod_ts)
@@ -378,6 +377,8 @@ class AppleContactsConnector(BaseConnector):
                         if timestamp < since_utc:
                             continue
 
+                    # An old local copy must not mask a newer source record.
+                    seen_ids.add(unique_id)
                     name = _build_name(first, middle, last, org)
                     birthday = ""
                     if birthday_ts:

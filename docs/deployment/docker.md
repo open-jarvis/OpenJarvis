@@ -333,12 +333,14 @@ services:
 
 ### Adding Extra Dependencies
 
-To include additional engine backends (such as vLLM or ColBERT memory), modify the install command in the Dockerfile:
+To include ColBERT memory, modify the install command in the Dockerfile.
 
 ```dockerfile
 RUN pip install --no-cache-dir uv && \
-    uv pip install --system ".[server,inference-vllm,memory-colbert]"
+    uv pip install --system ".[server,memory-colbert]"
 ```
+
+Run vLLM in a separate container or Python environment. In the OpenJarvis configuration, set `host` under `[engine.vllm]` to the server URL reachable from the OpenJarvis container.
 
 ### Overriding the Default Command
 
