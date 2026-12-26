@@ -196,3 +196,27 @@ async def test_local_ollama_accepts_scheme_less_ollama_host(
             return_value=httpx.Response(200, json={"models": [{"name": "qwen3.5:9b"}]})
         )
         assert await cloud_router.list_local_models() == ["qwen3.5:9b"]
+
+
+@pytest.mark.asyncio
+async def test_stream_openai_error_includes_upstream_body(monkeypatch):
+    import httpx
+
+    body = '{"error":{"message":"No endpoints found for deepseek/deepseek-r1."}}'
+    transport = httpx.MockTransport(lambda request: httpx.Response(404, text=body))
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        cloud_router.httpx,
+        "AsyncClient",
+        lambda **kw: real_client(transport=transport, **kw),
+    )
+    monkeypatch.setattr(cloud_router, "_load_keys", lambda: {"OPENAI_API_KEY": "k"})
+
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        async for _ in cloud_router._stream_openai(
+            "m", [Message(role="user", content="hi")], 0.7, 16
+        ):
+            pass
+
+    assert "404" in str(excinfo.value)
+    assert "No endpoints found for deepseek/deepseek-r1" in str(excinfo.value)
