@@ -25,8 +25,9 @@ _DEFAULT_SYSTEM_PROMPT = (
     "future conversations: preferences, identity, goals, ongoing projects, "
     "constraints, or relationships. Ignore one-off task details, small talk, "
     "and anything the assistant said about itself.\n\n"
-    "Respond with ONLY a JSON array of short fact strings (each under 200 "
-    "characters). If there is nothing worth remembering, respond with []."
+    "Respond with ONLY a valid JSON array of short fact strings, each wrapped "
+    "in double quotes (each under 200 characters). If there is nothing worth "
+    "remembering, respond with []."
 )
 
 
@@ -147,6 +148,17 @@ class FactExtractor:
         # Drop obvious non-facts the model sometimes emits.
         if not fact or fact.lower() in ("[]", "none", "n/a", "null"):
             return ""
+        # Small models often answer with an unquoted list such as
+        # ``[Likes tea]`` or ``[Likes tea, Lives in Lyon]``: not JSON, so the
+        # line fallback sees the brackets. Drop the wrapping pair, but do not
+        # split on commas — a single fact can contain one ("Lives in Lyon,
+        # France").
+        if fact.startswith("[") and fact.endswith("]"):
+            inner = fact[1:-1]
+            if "[" not in inner and "]" not in inner:
+                fact = inner.strip().strip("\"'").strip()
+                if not fact:
+                    return ""
         if len(fact) > self._max_fact_chars:
             fact = fact[: self._max_fact_chars].rstrip()
         return fact
