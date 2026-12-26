@@ -167,6 +167,20 @@ class TestLiteLLMDiscovery:
 
         assert engine.list_models() == ["groq/llama-3.3-70b-versatile"]
 
+    def test_self_hosted_litellm_config_is_forwarded(self) -> None:
+        cfg = JarvisConfig()
+        cfg.engine.litellm.host = "http://litellm:4000"
+        cfg.engine.litellm.api_key = "sk_local"
+        cfg.intelligence.default_model = "labteam/demo"
+        EngineRegistry.register_value("litellm", LiteLLMEngine)
+
+        engine = _make_engine("litellm", cfg)
+
+        assert isinstance(engine, LiteLLMEngine)
+        assert engine._api_base == "http://litellm:4000/v1"
+        assert engine._api_key == "sk_local"
+        assert engine.is_cloud is False
+
 
 class TestGetEngine:
     def test_fallback_when_default_unhealthy(self) -> None:
