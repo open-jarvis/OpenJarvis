@@ -74,6 +74,21 @@ def _validate_point(x: int, y: int) -> tuple[int, int]:
     return x, y
 
 
+def _validate_region(x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
+    """Validate a crop rectangle fully contained by the primary display."""
+    values = (x, y, width, height)
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
+        raise ValueError("Region coordinates and dimensions must be integers.")
+    if width <= 0 or height <= 0:
+        raise ValueError("Region width and height must be positive.")
+    screen_width, screen_height = _screen_size()
+    if x < 0 or y < 0 or x + width > screen_width or y + height > screen_height:
+        raise ValueError(
+            f"Region must fit inside the primary screen ({screen_width}x{screen_height})."
+        )
+    return x, y, width, height
+
+
 @mcp.tool()
 def computer_status() -> dict[str, Any]:
     """Report operating system, screen dimensions, and input-control state."""
@@ -95,6 +110,34 @@ def computer_screenshot() -> Image:
     buffer = io.BytesIO()
     screenshot.save(buffer, format="PNG")
     return Image(data=buffer.getvalue(), format="png")
+
+
+@mcp.tool()
+def computer_screenshot_region(x: int, y: int, width: int, height: int) -> Image:
+    """Capture only a validated rectangular region of the primary display."""
+    region = _validate_region(x, y, width, height)
+    screenshot = _pyautogui().screenshot(region=region)
+    buffer = io.BytesIO()
+    screenshot.save(buffer, format="PNG")
+    return Image(data=buffer.getvalue(), format="png")
+
+
+@mcp.tool()
+def computer_pointer_position() -> dict[str, int]:
+    """Return the current pointer coordinates (read-only)."""
+    x, y = _pyautogui().position()
+    return {"x": int(x), "y": int(y)}
+
+
+@mcp.tool()
+def computer_wait(seconds: float = 1.0) -> str:
+    """Wait for a UI transition; duration is limited to 0.1–10 seconds."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise ValueError("seconds must be a number between 0.1 and 10.")
+    if not 0.1 <= seconds <= 10:
+        raise ValueError("seconds must be between 0.1 and 10.")
+    time.sleep(float(seconds))
+    return f"Waited {seconds:.1f} second(s)."
 
 
 @mcp.tool()
@@ -160,8 +203,13 @@ def computer_type_text(text: str) -> str:
         _pyautogui().hotkey("ctrl", "v")
         time.sleep(0.35)
     finally:
-        if previous_clipboard is not None:
-            pyperclip.copy(previous_clipboard)
+        # Do not leave the prompt text in the clipboard after it was pasted.
+        # Restore the prior clipboard text when it was readable; otherwise
+        # clear the clipboard rather than retaining newly typed content.
+        try:
+            pyperclip.copy(previous_clipboard if previous_clipboard is not None else "")
+        except Exception:
+            pass
     return f"Typed {len(text)} characters into the focused field."
 
 
