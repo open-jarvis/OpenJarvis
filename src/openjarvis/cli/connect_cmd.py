@@ -109,6 +109,10 @@ def _connect_source(registry: object, source: str, path: str = "") -> None:
                 console.print(f"[green]{source} is already connected.[/green]")
                 return
 
+            outlook_email = ""
+            if source == "outlook":
+                outlook_email = click.prompt("Outlook email address")
+
             provider = get_provider_for_connector(source)
             if provider is None:
                 console.print(f"[red]No OAuth provider configured for {source}.[/red]")
@@ -125,13 +129,34 @@ def _connect_source(registry: object, source: str, path: str = "") -> None:
                 )
                 console.print(f"[dim]{provider.setup_hint}[/dim]")
                 client_id = click.prompt("Client ID")
-                client_secret = click.prompt("Client Secret")
+                client_secret = click.prompt(
+                    "Client Secret", hide_input=source == "outlook"
+                )
                 save_client_credentials(provider, client_id, client_secret)
 
-            run_connector_oauth(source, client_id, client_secret)
+            tokens = run_connector_oauth(
+                source,
+                client_id,
+                client_secret,
+                persist=source != "outlook",
+            )
+            if source == "outlook":
+                instance.connect_with_oauth_tokens(
+                    tokens,
+                    client_id,
+                    client_secret,
+                    email_address=outlook_email,
+                )
             console.print(f"[green]{source} authorised successfully.[/green]")
         except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]OAuth flow failed for {source}: {exc}[/red]")
+            if source == "outlook":
+                console.print(
+                    "[red]Outlook OAuth connection failed. Verify the Microsoft "
+                    "app registration, account, and IMAP permission, then try again."
+                    "[/red]"
+                )
+            else:
+                console.print(f"[red]OAuth flow failed for {source}: {exc}[/red]")
 
     elif auth_type == "token":
         # Token-based connectors (e.g. Oura) — prompt for personal access token
