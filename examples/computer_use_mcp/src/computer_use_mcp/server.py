@@ -74,7 +74,9 @@ def _validate_point(x: int, y: int) -> tuple[int, int]:
     return x, y
 
 
-def _validate_region(x: int, y: int, width: int, height: int) -> tuple[int, int, int, int]:
+def _validate_region(
+    x: int, y: int, width: int, height: int
+) -> tuple[int, int, int, int]:
     """Validate a crop rectangle fully contained by the primary display."""
     values = (x, y, width, height)
     if any(isinstance(value, bool) or not isinstance(value, int) for value in values):
@@ -84,7 +86,8 @@ def _validate_region(x: int, y: int, width: int, height: int) -> tuple[int, int,
     screen_width, screen_height = _screen_size()
     if x < 0 or y < 0 or x + width > screen_width or y + height > screen_height:
         raise ValueError(
-            f"Region must fit inside the primary screen ({screen_width}x{screen_height})."
+            f"Region must fit inside the primary screen "
+            f"({screen_width}x{screen_height})."
         )
     return x, y, width, height
 
@@ -146,7 +149,8 @@ def computer_click(x: int, y: int, button: str = "left", clicks: int = 1) -> str
     _require_control()
     point = _validate_point(x, y)
     if button not in _ALLOWED_BUTTONS:
-        raise ValueError(f"button must be one of: {', '.join(sorted(_ALLOWED_BUTTONS))}")
+        allowed = ", ".join(sorted(_ALLOWED_BUTTONS))
+        raise ValueError(f"button must be one of: {allowed}")
     if isinstance(clicks, bool) or clicks not in {1, 2}:
         raise ValueError("clicks must be 1 or 2.")
     _pyautogui().click(point[0], point[1], clicks=clicks, button=button)
@@ -191,7 +195,9 @@ def computer_type_text(text: str) -> str:
     try:
         import pyperclip
     except ImportError as exc:
-        raise RuntimeError("pyperclip is missing; reinstall the optional package.") from exc
+        raise RuntimeError(
+            "pyperclip is missing; reinstall the optional package."
+        ) from exc
 
     previous_clipboard: str | None
     try:
@@ -219,7 +225,8 @@ def computer_press_key(key: str) -> str:
     _require_control()
     normalized = key.strip().lower()
     if normalized not in _ALLOWED_KEYS:
-        raise ValueError(f"key is not allowed. Choose from: {', '.join(sorted(_ALLOWED_KEYS))}")
+        allowed = ", ".join(sorted(_ALLOWED_KEYS))
+        raise ValueError(f"key is not allowed. Choose from: {allowed}")
     _pyautogui().press(normalized)
     return f"Pressed {normalized}."
 
@@ -261,7 +268,9 @@ def computer_open_application(name: str) -> str:
     """Open one allowlisted Windows app: Notepad, Calculator, Paint, or Explorer."""
     _require_control()
     if sys.platform != "win32":
-        raise RuntimeError("computer_open_application currently supports native Windows only.")
+        raise RuntimeError(
+            "computer_open_application currently supports native Windows only."
+        )
     normalized = name.strip().lower()
     command = _ALLOWED_APPS.get(normalized)
     if command is None:
@@ -277,14 +286,18 @@ def computer_focus_window(title_contains: str) -> str:
     """Focus a window by a unique, case-insensitive substring of its title."""
     _require_control()
     if sys.platform != "win32":
-        raise RuntimeError("computer_focus_window currently supports native Windows only.")
+        raise RuntimeError(
+            "computer_focus_window currently supports native Windows only."
+        )
     query = title_contains.strip().casefold()
     if not query:
         raise ValueError("title_contains must not be empty.")
     try:
         import pygetwindow
     except ImportError as exc:
-        raise RuntimeError("pygetwindow is missing; reinstall the optional package.") from exc
+        raise RuntimeError(
+            "pygetwindow is missing; reinstall the optional package."
+        ) from exc
     matches = [
         window for window in pygetwindow.getAllWindows()
         if query in (window.title or "").casefold()
@@ -293,7 +306,10 @@ def computer_focus_window(title_contains: str) -> str:
         if not matches:
             raise ValueError(f"No window title matched {title_contains!r}.")
         titles = [window.title for window in matches]
-        raise ValueError(f"More than one window matched; use a more specific title: {titles}")
+        raise ValueError(
+            "More than one window matched; use a more specific title: "
+            f"{titles}"
+        )
     matches[0].activate()
     return f"Focused window: {matches[0].title}"
 
@@ -302,7 +318,9 @@ def computer_focus_window(title_contains: str) -> str:
 def computer_list_windows() -> list[str]:
     """List visible window titles without reading window contents."""
     if sys.platform != "win32":
-        raise RuntimeError("computer_list_windows currently supports native Windows only.")
+        raise RuntimeError(
+            "computer_list_windows currently supports native Windows only."
+        )
     try:
         import pygetwindow
     except ImportError as exc:
