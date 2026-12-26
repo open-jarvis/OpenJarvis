@@ -16,6 +16,9 @@ dependencies = [
   "pygetwindow>=0.0.9; sys_platform == 'win32'",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
 [project.scripts]
 openjarvis-computer-use = "computer_use_mcp.server:main"
 
