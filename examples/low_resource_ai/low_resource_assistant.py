@@ -15,7 +15,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from routing import choose_route
+try:
+    from .routing import choose_route
+except ImportError:  # direct execution as a script from this folder
+    from routing import choose_route
 
 DEFAULT_LOCAL_MODEL = "qwen3.5:2b"
 DEFAULT_CLOUD_MODEL = "gpt-5-mini"
