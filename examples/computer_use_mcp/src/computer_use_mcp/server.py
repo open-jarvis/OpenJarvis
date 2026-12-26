@@ -324,7 +324,9 @@ def computer_list_windows() -> list[str]:
     try:
         import pygetwindow
     except ImportError as exc:
-        raise RuntimeError("pygetwindow is missing; reinstall the optional package.") from exc
+        raise RuntimeError(
+            "pygetwindow is missing; reinstall the optional package."
+        ) from exc
     return [title for title in pygetwindow.getAllTitles() if title.strip()]
 
 
