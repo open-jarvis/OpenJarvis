@@ -93,7 +93,7 @@ This is a local automation example, not an operating-system security boundary. D
 From this directory:
 
 ```powershell
-uv sync
+uv sync --extra dev
 uv run pytest -q
 uv run python -m computer_use_mcp.server
 ```
