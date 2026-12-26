@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 """Run OpenJarvis on weak hardware with explicit local/cloud model routing.
 
-Examples:
-  python examples/low_resource_ai/low_resource_assistant.py --query "What is 2+2?"
-  python examples/low_resource_ai/low_resource_assistant.py --allow-cloud --query "Compare these architectures..."
-  python examples/low_resource_ai/low_resource_assistant.py --route local --query "Summarize this private note..."
-  python examples/low_resource_ai/low_resource_assistant.py --cloud-engine ollama --cloud-model gemma4:cloud --allow-cloud --query "..."
+See the example README for local, cloud, and LAN inference commands.
 """
 from __future__ import annotations
 
@@ -40,7 +36,8 @@ class HybridAssistant:
         except ImportError as exc:
             raise RuntimeError(
                 "OpenJarvis is not installed in this Python environment. "
-                "Run this script from the OpenJarvis repository after syncing dependencies."
+                "Run this script from the OpenJarvis repository "
+                "after syncing dependencies."
             ) from exc
 
         engine = self.args.local_engine if route == "local" else self.args.cloud_engine
@@ -69,7 +66,9 @@ class HybridAssistant:
                         "reason": decision.reason,
                         "complexity_score": round(decision.complexity_score, 3),
                         "local_model": self.args.local_model,
-                        "cloud_model": self.args.cloud_model if self.args.allow_cloud else None,
+                        "cloud_model": (
+                            self.args.cloud_model if self.args.allow_cloud else None
+                        ),
                     },
                     ensure_ascii=False,
                     indent=2,
@@ -84,7 +83,10 @@ class HybridAssistant:
             # to the local engine. A local-only request is never escalated.
             if decision.route != "cloud" or not self.args.fallback_local:
                 raise
-            print("Remote request failed; falling back to the local model.", file=sys.stderr)
+            print(
+                "Remote request failed; falling back to the local model.",
+                file=sys.stderr,
+            )
             return self._ask_on_route(query, "local")
 
     def _ask_on_route(self, query: str, route: str) -> dict[str, Any]:
@@ -94,7 +96,9 @@ class HybridAssistant:
         client = self._client(route)
         kwargs: dict[str, Any] = {
             "max_tokens": (
-                self.args.cloud_max_tokens if route == "cloud" else self.args.local_max_tokens
+                self.args.cloud_max_tokens
+                if route == "cloud"
+                else self.args.local_max_tokens
             ),
             "temperature": self.args.temperature,
             "context": False,
@@ -102,7 +106,11 @@ class HybridAssistant:
         if self.args.agent:
             kwargs["agent"] = self.args.agent
             if self.args.tools:
-                kwargs["tools"] = [name.strip() for name in self.args.tools.split(",") if name.strip()]
+                kwargs["tools"] = [
+                    name.strip()
+                    for name in self.args.tools.split(",")
+                    if name.strip()
+                ]
         return client.ask_full(query, **kwargs)
 
     def close(self) -> None:
@@ -115,20 +123,29 @@ class HybridAssistant:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run OpenJarvis on a low-resource computer with privacy-first model routing."
+        description=(
+            "Run OpenJarvis on a low-resource computer with privacy-first model routing."
+        )
     )
-    parser.add_argument("--query", required=True, help="Prompt to send to the assistant.")
+    parser.add_argument(
+        "--query", required=True, help="Prompt to send to the assistant."
+    )
     parser.add_argument("--config", help="Optional OpenJarvis config.toml path.")
     parser.add_argument("--route", choices=["auto", "local", "cloud"], default="auto")
     parser.add_argument(
         "--allow-cloud",
         action="store_true",
-        help="Explicitly allow complex prompts to be sent to the configured remote model.",
+        help=(
+            "Explicitly allow complex prompts to be sent to the configured remote model."
+        ),
     )
     parser.add_argument(
         "--fallback-local",
         action="store_true",
-        help="If an authorized cloud request fails, retry locally. Never escalates local to cloud.",
+        help=(
+            "If an authorized cloud request fails, retry locally. "
+            "Never escalates local to cloud."
+        ),
     )
     parser.add_argument("--local-engine", default="ollama")
     parser.add_argument("--local-model", default=DEFAULT_LOCAL_MODEL)
@@ -139,11 +156,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.2)
     parser.add_argument(
         "--agent",
-        help="Optional OpenJarvis agent, e.g. orchestrator. Configure tools/MCP separately.",
+        help=(
+            "Optional OpenJarvis agent, e.g. orchestrator. Configure tools/MCP separately."
+        ),
     )
     parser.add_argument(
         "--tools",
-        help="Comma-separated tool names when --agent is set, e.g. calculator,web_search.",
+        help=(
+            "Comma-separated tool names when --agent is set, "
+            "e.g. calculator,web_search."
+        ),
     )
     parser.add_argument("--verbose", action="store_true")
     return parser
@@ -153,7 +175,10 @@ def main() -> int:
     args = build_parser().parse_args()
     for name in ("local_max_tokens", "cloud_max_tokens"):
         if getattr(args, name) <= 0:
-            print(f"Error: --{name.replace('_', '-')} must be positive.", file=sys.stderr)
+            print(
+                f"Error: --{name.replace('_', '-')} must be positive.",
+                file=sys.stderr,
+            )
             return 2
     if args.route == "cloud" and not args.allow_cloud:
         print("Error: --route cloud requires --allow-cloud.", file=sys.stderr)
