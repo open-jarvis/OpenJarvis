@@ -86,6 +86,12 @@ EXPECTED_TOOLS = {
     # apple_calendar.py
     "calendar_upcoming",
     "calendar_search",
+    # apple_contacts.py
+    "contacts_search",
+    "contacts_get_contact",
+    # apple_notes.py
+    "notes_search",
+    "notes_get_note",
     # knowledge_search.py
     "knowledge_search",
     # browser.py
@@ -170,6 +176,31 @@ def test_calendar_tools_register_when_connector_is_imported_first():
                 "import openjarvis.connectors.apple_calendar; "
                 "from openjarvis.core.registry import ToolRegistry; "
                 "expected = {'calendar_upcoming', 'calendar_search'}; "
+                "missing = expected - set(ToolRegistry.keys()); "
+                "assert not missing, f'Missing tools: {sorted(missing)}'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_contacts_and_notes_tools_register_when_connectors_imported_first():
+    """Connector imports must not suppress Apple Contacts or Notes tool registration."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import openjarvis.connectors.apple_contacts; "
+                "import openjarvis.connectors.apple_notes; "
+                "from openjarvis.core.registry import ToolRegistry; "
+                "expected = {"
+                "'contacts_search', 'contacts_get_contact', "
+                "'notes_search', 'notes_get_note'}; "
                 "missing = expected - set(ToolRegistry.keys()); "
                 "assert not missing, f'Missing tools: {sorted(missing)}'"
             ),
