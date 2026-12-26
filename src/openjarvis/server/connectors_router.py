@@ -844,8 +844,30 @@ def create_connectors_router():
                 provider, code, client_id, client_secret, redirect_uri
             )
             access_token = require_access_token(tokens)
+            if provider.name == "microsoft":
+                from starlette.concurrency import run_in_threadpool
+
+                instance = _get_or_create(connector_id)
+                await run_in_threadpool(
+                    instance.connect_with_oauth_tokens,
+                    tokens,
+                    client_id,
+                    client_secret,
+                )
         except Exception as exc:
             _style = "font-family:system-ui;text-align:center;padding:60px"
+            if provider.name == "microsoft":
+                return HTMLResponse(
+                    content=(
+                        f"<html><body style='{_style}'>"
+                        "<h2 style='color:#ef4444'>"
+                        "Outlook IMAP Authorization Failed</h2>"
+                        "<p>Check the Microsoft account and delegated "
+                        "IMAP permission.</p>"
+                        "</body></html>"
+                    ),
+                    status_code=400,
+                )
             return HTMLResponse(
                 content=(
                     f"<html><body style='{_style}'>"
@@ -856,17 +878,18 @@ def create_connectors_router():
                 status_code=500,
             )
 
-        payload = {
-            "access_token": access_token,
-            "refresh_token": tokens.get("refresh_token", ""),
-            "token_type": tokens.get("token_type", "Bearer"),
-            "expires_in": tokens.get("expires_in", 3600),
-            "client_id": client_id,
-            "client_secret": client_secret,
-        }
+        if provider.name != "microsoft":
+            payload = {
+                "access_token": access_token,
+                "refresh_token": tokens.get("refresh_token", ""),
+                "token_type": tokens.get("token_type", "Bearer"),
+                "expires_in": tokens.get("expires_in", 3600),
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }
 
-        for filename in provider.credential_files:
-            save_tokens(str(_CONNECTORS_DIR / filename), payload)
+            for filename in provider.credential_files:
+                save_tokens(str(_CONNECTORS_DIR / filename), payload)
 
         # Clear cached instance so it picks up new credentials
         _instances.pop(connector_id, None)

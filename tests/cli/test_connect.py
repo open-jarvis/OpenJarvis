@@ -116,11 +116,14 @@ def test_connect_disconnect() -> None:
 def test_connect_outlook_validates_credentials_before_reporting_success(
     tmp_path: Path,
 ) -> None:
-    """Outlook CLI setup validates and persists credentials without printing them."""
+    """Outlook CLI validates OAuth with IMAP before reporting success."""
     credentials_path = tmp_path / "outlook.json"
     connector = OutlookConnector(credentials_path=str(credentials_path))
+    connector_cls = mock.MagicMock()
+    connector_cls.auth_type = "oauth"
+    connector_cls.return_value = connector
     mock_imap = mock.MagicMock()
-    mock_imap.login.return_value = ("OK", [])
+    mock_imap.authenticate.return_value = ("OK", [])
     mock_imap.select.return_value = ("OK", [])
     mock_imap.response.return_value = ("UIDVALIDITY", [b"777"])
 
@@ -131,34 +134,59 @@ def test_connect_outlook_validates_credentials_before_reporting_success(
         ),
         mock.patch(
             "openjarvis.core.registry.ConnectorRegistry.get",
-            return_value=lambda: connector,
+            return_value=connector_cls,
         ),
+        mock.patch(
+            "openjarvis.connectors.oauth.get_client_credentials",
+            return_value=None,
+        ),
+        mock.patch(
+            "openjarvis.connectors.oauth.save_client_credentials"
+        ) as save_client_credentials,
+        mock.patch(
+            "openjarvis.connectors.oauth.run_connector_oauth",
+            return_value={
+                "access_token": "access-token",
+                "refresh_token": "refresh-token",
+                "expires_in": 3600,
+            },
+        ) as run_oauth,
         mock.patch.object(connector, "_make_imap_client", return_value=mock_imap),
     ):
         result = CliRunner().invoke(
             cli,
             ["connect", "outlook"],
-            input="user@outlook.com\nsecret-app-password\n",
+            input="user@outlook.com\nclient-id\nclient-secret\n",
         )
 
     assert result.exit_code == 0
-    assert "connected successfully" in result.output
-    assert "secret-app-password" not in result.output
+    assert "authorised successfully" in result.output
+    assert "client-secret" not in result.output
+    save_client_credentials.assert_called_once()
+    run_oauth.assert_called_once_with(
+        "outlook",
+        "client-id",
+        "client-secret",
+        persist=False,
+    )
     tokens = load_tokens(str(credentials_path))
     assert tokens is not None
     assert tokens["email"] == "user@outlook.com"
-    assert tokens["password"] == "secret-app-password"
+    assert tokens["access_token"] == "access-token"
     assert tokens["validated"] is True
 
 
 def test_connect_outlook_validation_failure_does_not_persist_credentials(
     tmp_path: Path,
 ) -> None:
-    """Invalid Outlook IMAP credentials fail safely without writing credentials."""
+    """Failed OAuth IMAP validation does not persist the user's tokens."""
     credentials_path = tmp_path / "outlook.json"
     connector = OutlookConnector(credentials_path=str(credentials_path))
+    connector_cls = mock.MagicMock()
+    connector_cls.auth_type = "oauth"
+    connector_cls.return_value = connector
     mock_imap = mock.MagicMock()
-    mock_imap.login.return_value = ("NO", [b"Invalid credentials"])
+    mock_imap.authenticate.return_value = ("NO", [b"Invalid credentials"])
 
     with (
         mock.patch(
@@ -167,17 +195,29 @@ def test_connect_outlook_validation_failure_does_not_persist_credentials(
         ),
         mock.patch(
             "openjarvis.core.registry.ConnectorRegistry.get",
-            return_value=lambda: connector,
+            return_value=connector_cls,
+        ),
+        mock.patch(
+            "openjarvis.connectors.oauth.get_client_credentials",
+            return_value=("client-id", "client-secret"),
+        ),
+        mock.patch(
+            "openjarvis.connectors.oauth.run_connector_oauth",
+            return_value={
+                "access_token": "access-token",
+                "refresh_token": "refresh-token",
+                "expires_in": 3600,
+            },
         ),
         mock.patch.object(connector, "_make_imap_client", return_value=mock_imap),
     ):
         result = CliRunner().invoke(
             cli,
             ["connect", "outlook"],
-            input="user@outlook.com\nsecret-app-password\n",
+            input="user@outlook.com\n",
         )
 
     assert result.exit_code == 0
-    assert "connection failed" in result.output
-    assert "secret-app-password" not in result.output
-    assert not credentials_path.exists()
+    assert "OAuth connection failed" in result.output
+    tokens = load_tokens(str(credentials_path))
+    assert tokens is None or "access_token" not in tokens

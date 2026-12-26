@@ -27,10 +27,11 @@ shared file when the caller-supplied path does not yet exist on disk).
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 from typing import Any, Iterator
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -100,6 +101,7 @@ def hermetic_connectors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
         # them too so the client-pair-detection tests below are hermetic.
         "openjarvis.connectors.spotify",
         "openjarvis.connectors.strava",
+        "openjarvis.connectors.outlook",
     ]
     for name in google_mods:
         module = importlib.import_module(name)
@@ -370,3 +372,80 @@ def test_oauth_callback_rejects_missing_access_token_without_false_success(
     from openjarvis.connectors.spotify import SpotifyConnector
 
     assert SpotifyConnector().is_connected() is False
+
+
+def _microsoft_token_response() -> dict[str, str | int]:
+    claims = (
+        base64.urlsafe_b64encode(
+            json.dumps({"preferred_username": "user@outlook.com"}).encode()
+        )
+        .decode()
+        .rstrip("=")
+    )
+    return {
+        "access_token": "microsoft-access-token",
+        "refresh_token": "microsoft-refresh-token",
+        "expires_in": 3600,
+        "id_token": f"header.{claims}.signature",
+    }
+
+
+def test_microsoft_oauth_callback_validates_imap_before_persisting(
+    client: TestClient,
+    hermetic_connectors: Path,
+) -> None:
+    import openjarvis.connectors.oauth as oauth_mod
+    from openjarvis.connectors.outlook import OutlookConnector
+
+    client.post(
+        "/v1/connectors/outlook/connect",
+        json={"code": "microsoft-client-id:microsoft-client-secret"},
+    )
+    imap = MagicMock()
+    imap.authenticate.return_value = ("OK", [])
+    imap.select.return_value = ("OK", [])
+    imap.response.return_value = ("UIDVALIDITY", [b"777"])
+
+    with (
+        patch.object(
+            oauth_mod, "_exchange_token", return_value=_microsoft_token_response()
+        ),
+        patch.object(OutlookConnector, "_make_imap_client", return_value=imap),
+    ):
+        resp = client.get("/v1/connectors/outlook/oauth/callback?code=auth-code")
+
+    assert resp.status_code == 200, resp.text
+    saved = json.loads((hermetic_connectors / "outlook.json").read_text())
+    assert saved["email"] == "user@outlook.com"
+    assert saved["access_token"] == "microsoft-access-token"
+    assert saved["validated"] is True
+    assert "password" not in saved
+
+
+def test_microsoft_oauth_callback_keeps_tokens_unpersisted_on_imap_failure(
+    client: TestClient,
+    hermetic_connectors: Path,
+) -> None:
+    import openjarvis.connectors.oauth as oauth_mod
+    from openjarvis.connectors.outlook import OutlookConnector
+
+    client.post(
+        "/v1/connectors/outlook/connect",
+        json={"code": "microsoft-client-id:microsoft-client-secret"},
+    )
+    imap = MagicMock()
+    imap.authenticate.return_value = ("NO", [b"Invalid OAuth credentials"])
+
+    with (
+        patch.object(
+            oauth_mod, "_exchange_token", return_value=_microsoft_token_response()
+        ),
+        patch.object(OutlookConnector, "_make_imap_client", return_value=imap),
+    ):
+        resp = client.get("/v1/connectors/outlook/oauth/callback?code=auth-code")
+
+    assert resp.status_code == 400
+    assert "authorization failed" in resp.text.lower()
+    saved = json.loads((hermetic_connectors / "outlook.json").read_text())
+    assert "access_token" not in saved
+    assert saved["client_id"] == "microsoft-client-id"

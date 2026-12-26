@@ -89,7 +89,7 @@ def detect_local_sources(
 
 
 # ---------------------------------------------------------------------------
-# Token-based source detection
+# Credential-backed source detection
 # ---------------------------------------------------------------------------
 
 _TOKEN_SOURCES = [
@@ -97,12 +97,6 @@ _TOKEN_SOURCES = [
         "connector_id": "gmail_imap",
         "display_name": "Gmail (IMAP)",
         "creds_file": "gmail_imap.json",
-        "prompt_label": "email:app_password",
-    },
-    {
-        "connector_id": "outlook",
-        "display_name": "Outlook / Microsoft 365",
-        "creds_file": "outlook.json",
         "prompt_label": "email:app_password",
     },
     {
@@ -151,6 +145,19 @@ def detect_token_sources(
                 "config": {},
             }
         )
+
+    outlook_credentials = cdir / "outlook.json"
+    if outlook_credentials.exists():
+        from openjarvis.connectors.outlook import OutlookConnector
+
+        if OutlookConnector(credentials_path=str(outlook_credentials)).is_connected():
+            sources.append(
+                {
+                    "connector_id": "outlook",
+                    "display_name": "Outlook / Microsoft 365",
+                    "config": {},
+                }
+            )
 
     return sources
 

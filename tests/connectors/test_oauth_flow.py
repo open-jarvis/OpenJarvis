@@ -53,6 +53,37 @@ def test_generic_exchange_rejects_response_without_access_token() -> None:
     mock_resp.raise_for_status.assert_called_once()
 
 
+def test_microsoft_oauth_flow_returns_tokens_without_persisting_them(
+    tmp_path: Path,
+) -> None:
+    import openjarvis.connectors.oauth as oauth_mod
+
+    fake_tokens = {
+        "access_token": "microsoft-access-token",
+        "refresh_token": "microsoft-refresh-token",
+        "expires_in": 3600,
+        "id_token": "microsoft-id-token",
+    }
+    with (
+        patch.object(oauth_mod, "_CONNECTORS_DIR", tmp_path),
+        patch.object(oauth_mod, "open_browser") as open_browser,
+        patch.object(oauth_mod, "_wait_for_callback_code", return_value="auth-code"),
+        patch.object(oauth_mod, "_exchange_token", return_value=fake_tokens),
+    ):
+        tokens = oauth_mod.run_connector_oauth(
+            "outlook",
+            "microsoft-client-id",
+            "microsoft-client-secret",
+            persist=False,
+        )
+
+    assert tokens == fake_tokens
+    assert not (tmp_path / "outlook.json").exists()
+    auth_url = open_browser.call_args.args[0]
+    assert "login.microsoftonline.com/common" in auth_url
+    assert "IMAP.AccessAsUser.All" in auth_url
+
+
 def test_gdrive_handle_callback_persists_creds_no_background_flow(
     tmp_path: Path,
 ) -> None:
