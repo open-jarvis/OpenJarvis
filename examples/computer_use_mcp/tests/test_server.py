@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 
@@ -68,3 +68,44 @@ def test_click_rejects_out_of_bounds(monkeypatch):
     monkeypatch.setattr(server, "_screen_size", lambda: (100, 100))
     with pytest.raises(ValueError, match="inside the screen"):
         server._validate_point(100, 10)
+
+
+def test_region_validation_accepts_in_bounds_region(monkeypatch):
+    monkeypatch.setattr(server, "_screen_size", lambda: (100, 80))
+    assert server._validate_region(10, 20, 50, 30) == (10, 20, 50, 30)
+
+
+@pytest.mark.parametrize(
+    "region",
+    [(90, 10, 20, 10), (0, 70, 10, 20), (-1, 0, 10, 10), (0, 0, 0, 1)],
+)
+def test_region_validation_rejects_invalid_regions(monkeypatch, region):
+    monkeypatch.setattr(server, "_screen_size", lambda: (100, 80))
+    with pytest.raises(ValueError):
+        server._validate_region(*region)
+
+
+def test_region_validation_rejects_boolean_coordinates(monkeypatch):
+    monkeypatch.setattr(server, "_screen_size", lambda: (100, 80))
+    with pytest.raises(ValueError, match="integers"):
+        server._validate_region(True, 0, 10, 10)
+
+
+def test_computer_wait_rejects_unbounded_duration(monkeypatch):
+    with pytest.raises(ValueError, match="between 0.1 and 10"):
+        server.computer_wait(30)
+
+
+def test_computer_wait_uses_bounded_sleep(monkeypatch):
+    sleep = MagicMock()
+    monkeypatch.setattr(server.time, "sleep", sleep)
+    result = server.computer_wait(0.5)
+    sleep.assert_called_once_with(0.5)
+    assert "0.5" in result
+
+
+def test_pointer_position_is_read_only(monkeypatch):
+    fake_gui = MagicMock()
+    fake_gui.position.return_value = (15, 25)
+    monkeypatch.setattr(server, "_pyautogui", lambda: fake_gui)
+    assert server.computer_pointer_position() == {"x": 15, "y": 25}
