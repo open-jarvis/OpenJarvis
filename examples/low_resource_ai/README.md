@@ -103,6 +103,35 @@ First install/configure the optional MCP server described in [Computer Use](../c
 
 Not every model/provider supports tool calls equally. Use a model known to support tool calling when running an agent.
 
+## Use a more powerful computer without moving your workflow
+
+If you have access to another computer with a stronger GPU, you can keep the chat, tools, files, and UI on the HP laptop while running the model on that other computer.
+
+### A private workstation or home server
+
+Run an OpenAI-compatible inference server such as vLLM or llama.cpp on the stronger computer, then set its private LAN address in your OpenJarvis config:
+
+~~~toml
+[engine.vllm]
+host = "http://192.168.1.20:8000"
+~~~
+
+Use the model name exposed by that server:
+
+~~~powershell
+uv run python examples/low_resource_ai/low_resource_assistant.py --allow-cloud --cloud-engine vllm --cloud-model "MODEL_ID_FROM_SERVER" --query "..." --verbose
+~~~
+
+Keep that endpoint on a trusted private network, restrict it with a firewall and authentication where available, and never port-forward an unauthenticated inference server to the public internet.
+
+### Multiple computers
+
+OpenJarvis also documents an Exo engine for distributed inference across multiple compatible devices. It can split work across a group of computers rather than asking the HP laptop to hold the entire model. It requires additional machines and setup; the laptop itself does not gain extra RAM or GPU power.
+
+### Make local inference less demanding
+
+For CPU-only local inference, llama.cpp with a GGUF quantized model is the practical path. Choose a small 2B–4B quantized model, keep the context window modest, and limit generated tokens. More aggressive quantization may reduce memory use but can reduce answer quality. A 7B model may start with some low-bit quantizations, but on this dual-core CPU it is likely to be slow; large 30B/70B models are not realistic as a comfortable on-device workload.
+
 ## Important limits
 
 - Remote models require internet access and may incur charges or account usage.
