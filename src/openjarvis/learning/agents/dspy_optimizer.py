@@ -8,8 +8,10 @@ config updates written via AgentConfigEvolver.
 from __future__ import annotations
 
 import logging
+import re
+from collections import Counter
 from importlib.util import find_spec
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from openjarvis.core.config import DSPyOptimizerConfig
 from openjarvis.core.registry import LearningRegistry
@@ -24,6 +26,92 @@ except (ImportError, ValueError):
     HAS_DSPY = False
 dspy: Any = None
 
+_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+_FAILED_OUTCOMES = frozenset({"error", "failure", "failed"})
+
+MetricFn = Callable[[Any, Any, Any], float | bool]
+
+
+def _token_f1(expected: str, predicted: str) -> float:
+    """Compute normalized token-level F1 in ``[0.0, 1.0]``."""
+    exp_clean = expected.strip()
+    pred_clean = predicted.strip()
+    if not exp_clean or not pred_clean:
+        return 0.0
+    if exp_clean.lower() == pred_clean.lower():
+        return 1.0
+
+    exp_tokens = _TOKEN_RE.findall(exp_clean.lower())
+    pred_tokens = _TOKEN_RE.findall(pred_clean.lower())
+    if not exp_tokens or not pred_tokens:
+        return 0.0
+    if exp_tokens == pred_tokens:
+        return 1.0
+
+    common = sum((Counter(exp_tokens) & Counter(pred_tokens)).values())
+    if common == 0:
+        return 0.0
+    precision = common / len(pred_tokens)
+    recall = common / len(exp_tokens)
+    return (2.0 * precision * recall) / (precision + recall)
+
+
+def _score_prediction(
+    example: Any,
+    prediction: Any,
+    trace: Any = None,
+    *,
+    threshold: float = 0.7,
+) -> float | bool:
+    """Evaluate a DSPy prediction against ``example.answer``.
+
+    In evaluation mode (``trace is None``) returns a continuous token-F1
+    score in ``[0.0, 1.0]``. During bootstrapping (``trace is not None``)
+    returns a boolean indicating whether the score meets *threshold* so
+    low-quality predictions are not accepted as few-shot demos.
+    """
+    expected = str(getattr(example, "answer", "") or "")
+    predicted = str(getattr(prediction, "answer", "") or "")
+    score = _token_f1(expected, predicted)
+    if trace is not None:
+        return score >= threshold
+    return score
+
+
+def _select_reference_traces(
+    traces: List[Any],
+    *,
+    min_feedback: float,
+) -> List[Any]:
+    """Filter usable traces and deduplicate by query (keeping best feedback)."""
+    best_by_query: Dict[str, tuple[float, Any]] = {}
+    order: List[str] = []
+
+    for tr in traces:
+        query = getattr(tr, "query", None)
+        answer = getattr(tr, "result", None)
+        if not isinstance(query, str) or not query.strip():
+            continue
+        if not isinstance(answer, str) or not answer.strip():
+            continue
+
+        outcome = str(getattr(tr, "outcome", "") or "").lower()
+        if outcome in _FAILED_OUTCOMES:
+            continue
+
+        feedback = getattr(tr, "feedback", None)
+        if feedback is not None and float(feedback) < min_feedback:
+            continue
+
+        rank_score = float(feedback) if feedback is not None else min_feedback
+        if query not in best_by_query:
+            best_by_query[query] = (rank_score, tr)
+            order.append(query)
+        elif rank_score > best_by_query[query][0]:
+            best_by_query[query] = (rank_score, tr)
+
+    return [best_by_query[q][1] for q in order]
+
 
 class DSPyAgentOptimizer:
     """Optimize agent configs using DSPy teleprompters.
@@ -32,12 +120,27 @@ class DSPyAgentOptimizer:
     ----------
     config:
         DSPyOptimizerConfig controlling optimizer type and parameters.
+    metric_fn:
+        Optional custom DSPy metric ``(example, prediction, trace=None)``.
+        Defaults to normalized answer-similarity scoring against
+        ``example.answer`` gated by ``config.metric_threshold``.
     """
 
-    def __init__(self, config: DSPyOptimizerConfig) -> None:
+    def __init__(
+        self,
+        config: DSPyOptimizerConfig,
+        *,
+        metric_fn: Optional[MetricFn] = None,
+    ) -> None:
         self.config = config
+        self.metric_fn = metric_fn
 
-    def optimize(self, trace_store: Any) -> Dict[str, Any]:
+    def optimize(
+        self,
+        trace_store: Any,
+        *,
+        metric_fn: Optional[MetricFn] = None,
+    ) -> Dict[str, Any]:
         """Run DSPy optimization on traces from the store.
 
         1. Extract traces and convert to DSPy Examples
@@ -69,11 +172,22 @@ class DSPyAgentOptimizer:
                 ),
             }
 
+        active_metric = metric_fn if metric_fn is not None else self.metric_fn
+
         try:
-            optimized = self._run_dspy_optimization(traces)
+            optimized = self._run_dspy_optimization(traces, metric_fn=active_metric)
         except Exception as exc:
             logger.warning("DSPy optimization failed: %s", exc)
             return {"status": "error", "reason": str(exc)}
+
+        if optimized is None:
+            return {
+                "status": "skipped",
+                "reason": (
+                    f"fewer than {self.config.min_traces} usable traces "
+                    f"meeting metric_threshold={self.config.metric_threshold}"
+                ),
+            }
 
         config_updates = self._to_config_updates(optimized)
 
@@ -87,7 +201,12 @@ class DSPyAgentOptimizer:
             "config_updates": config_updates,
         }
 
-    def _run_dspy_optimization(self, traces: List[Any]) -> Dict[str, Any]:
+    def _run_dspy_optimization(
+        self,
+        traces: List[Any],
+        *,
+        metric_fn: Optional[MetricFn] = None,
+    ) -> Optional[Dict[str, Any]]:
         """Run the DSPy teleprompter on converted trace examples."""
         global dspy
         if dspy is None:
@@ -102,21 +221,34 @@ class DSPyAgentOptimizer:
             enable_memory_cache=True,
             restrict_pickle=True,
         )
-        # Convert traces to dspy.Example objects
-        examples = []
-        for t in traces:
-            ex = dspy.Example(
+
+        selected_traces = _select_reference_traces(
+            traces,
+            min_feedback=self.config.metric_threshold,
+        )
+        if len(selected_traces) < self.config.min_traces:
+            return None
+
+        # Convert filtered reference traces to dspy.Example objects
+        examples = [
+            dspy.Example(
                 question=t.query,
                 answer=t.result,
             ).with_inputs("question")
-            examples.append(ex)
+            for t in selected_traces
+        ]
 
-        # Define a simple metric based on trace feedback
-        def metric(example: Any, prediction: Any, trace: Any = None) -> float:
-            for tr in traces:
-                if tr.query == example.question:
-                    return tr.feedback if tr.feedback is not None else 0.5
-            return 0.5
+        threshold = self.config.metric_threshold
+        if metric_fn is not None:
+            metric = metric_fn
+        else:
+
+            def metric(
+                example: Any, prediction: Any, trace: Any = None
+            ) -> float | bool:
+                return _score_prediction(
+                    example, prediction, trace=trace, threshold=threshold
+                )
 
         # Build a minimal DSPy program
         class AgentModule(dspy.Module):
@@ -150,10 +282,21 @@ class DSPyAgentOptimizer:
                 max_bootstrapped_demos=self.config.max_bootstrapped_demos,
             )
 
-        # Split data for train/test
-        split = max(1, int(len(examples) * 0.8))
-        train_set = examples[:split]
-        optimized_program = teleprompter.compile(program, trainset=train_set)
+        # Split data for train/validation
+        if len(examples) >= 2:
+            split = max(1, min(len(examples) - 1, int(len(examples) * 0.8)))
+            train_set = examples[:split]
+            val_set = examples[split:]
+        else:
+            train_set = examples
+            val_set = []
+
+        if optimizer_name == "BootstrapFewShotWithRandomSearch" and val_set:
+            optimized_program = teleprompter.compile(
+                program, trainset=train_set, valset=val_set
+            )
+        else:
+            optimized_program = teleprompter.compile(program, trainset=train_set)
 
         # Extract optimized parameters
         result: Dict[str, Any] = {}
@@ -217,7 +360,11 @@ class _DSPyLearningPolicy(AgentLearningPolicy):
 
     def update(self, trace_store: Any, **kwargs: object) -> Dict[str, Any]:
         config = DSPyOptimizerConfig()
-        optimizer = DSPyAgentOptimizer(config)
+        metric_fn = kwargs.get("metric_fn")
+        optimizer = DSPyAgentOptimizer(
+            config,
+            metric_fn=metric_fn if callable(metric_fn) else None,
+        )
         return optimizer.optimize(trace_store)
 
 

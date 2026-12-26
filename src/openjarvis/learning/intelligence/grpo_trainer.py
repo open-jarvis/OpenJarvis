@@ -1,14 +1,18 @@
 """General-purpose GRPO trainer -- Group Relative Policy Optimization.
 
 Fine-tunes any local model by sampling N responses per prompt,
-computing group-relative advantages, and applying a clipped policy
-gradient with KL penalty vs a frozen reference model.
+computing group-relative advantages, and applying a per-token clipped
+policy gradient against frozen rollout log-probabilities with an unbiased
+non-negative Schulman k3 KL penalty vs a frozen reference model.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Protocol, runtime_checkable
+import math
+import re
+from collections import Counter
+from typing import Any, Dict, List, Protocol, Sequence, runtime_checkable
 
 from openjarvis.core.config import GRPOConfig
 from openjarvis.core.registry import LearningRegistry
@@ -32,6 +36,107 @@ try:
 except ImportError:
     HAS_TRANSFORMERS = False
 
+_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _response_token_f1(expected: str, predicted: str) -> float:
+    """Compute normalized token-level F1 in ``[0.0, 1.0]``."""
+    exp_clean = expected.strip()
+    pred_clean = predicted.strip()
+    if not exp_clean or not pred_clean:
+        return 0.0
+    if exp_clean.lower() == pred_clean.lower():
+        return 1.0
+
+    exp_tokens = _TOKEN_RE.findall(exp_clean.lower())
+    pred_tokens = _TOKEN_RE.findall(pred_clean.lower())
+    if not exp_tokens or not pred_tokens:
+        return 0.0
+    if exp_tokens == pred_tokens:
+        return 1.0
+
+    common = sum((Counter(exp_tokens) & Counter(pred_tokens)).values())
+    if common == 0:
+        return 0.0
+    precision = common / len(pred_tokens)
+    recall = common / len(exp_tokens)
+    return (2.0 * precision * recall) / (precision + recall)
+
+
+def compute_group_advantages(rewards: Sequence[float]) -> List[float]:
+    """Compute zero-mean, unit-std group-relative advantages safely.
+
+    Uses population standard deviation and returns all zeros when fewer than
+    two rewards are provided or reward variance is effectively zero, avoiding
+    ``NaN`` gradients for single-sample or uniform-reward groups.
+    """
+    n = len(rewards)
+    if n <= 1:
+        return [0.0] * n
+    mean_r = sum(rewards) / n
+    var_r = sum((r - mean_r) ** 2 for r in rewards) / n
+    std_r = math.sqrt(var_r)
+    if std_r < 1e-8:
+        return [0.0] * n
+    return [(r - mean_r) / std_r for r in rewards]
+
+
+def _response_token_log_probs(logits: Any, full_ids: Any, prompt_len: int) -> Any:
+    """Gather per-token log-probabilities strictly over generated response tokens.
+
+    Excludes all prompt tokens so neither policy gradients nor KL penalties
+    are applied to the user prompt.
+    """
+    seq_len = int(full_ids.shape[1])
+    if seq_len <= prompt_len or prompt_len < 1:
+        return logits.new_empty((0,))
+
+    # Logit at position t predicts token t + 1; response starts at prompt_len.
+    response_logits = logits[:, prompt_len - 1 : -1, :]
+    response_targets = full_ids[:, prompt_len:]
+    log_probs = torch.nn.functional.log_softmax(response_logits, dim=-1)
+    return (
+        torch.gather(log_probs, 2, response_targets.unsqueeze(-1))
+        .squeeze(-1)
+        .squeeze(0)
+    )
+
+
+def compute_grpo_sample_loss(
+    policy_token_lps: Any,
+    old_token_lps: Any,
+    ref_token_lps: Any,
+    advantage: float,
+    *,
+    clip_ratio: float,
+    kl_coef: float,
+) -> Any:
+    """Compute per-token clipped GRPO surrogate + Schulman k3 KL loss.
+
+    - Importance ratio is ``exp(policy_lp - old_lp)`` against the rollout policy.
+    - Surrogate loss clips ratios outside ``[1 - clip_ratio, 1 + clip_ratio]``.
+    - KL penalty uses the unbiased non-negative Schulman k3 estimator
+      ``exp(ref_lp - policy_lp) - (ref_lp - policy_lp) - 1``, which is ``>= 0``
+      and has zero gradient when ``policy_lp == ref_lp``.
+    """
+    log_ratio = torch.clamp(
+        policy_token_lps - old_token_lps.detach(),
+        min=-20.0,
+        max=20.0,
+    )
+    ratio = torch.exp(log_ratio)
+    clipped = torch.clamp(ratio, 1.0 - clip_ratio, 1.0 + clip_ratio)
+    policy_loss = -torch.min(ratio * advantage, clipped * advantage)
+
+    log_ref_ratio = torch.clamp(
+        ref_token_lps.detach() - policy_token_lps,
+        min=-20.0,
+        max=20.0,
+    )
+    per_token_kl = torch.exp(log_ref_ratio) - log_ref_ratio - 1.0
+
+    return (policy_loss + kl_coef * per_token_kl).mean()
+
 
 @runtime_checkable
 class RewardFn(Protocol):
@@ -41,30 +146,62 @@ class RewardFn(Protocol):
 
 
 class DefaultRewardFn:
-    """Default reward function using length-normalized response quality heuristics."""
+    """Default reward function scoring reference alignment and response quality."""
 
     def score(self, prompt: str, response: str, ground_truth: str | None) -> float:
-        """Score a response. Higher is better, range [0, 1]."""
-        score = 0.5  # baseline
+        """Score a response in ``[0.0, 1.0]`` (higher is better).
 
-        # Length heuristic: prefer non-empty, not-too-long responses
-        if not response.strip():
+        When *ground_truth* is available, scores normalized exact match and
+        token-level F1 overlap against *ground_truth* (with a mild length
+        penalty for overly verbose responses). Without *ground_truth*, falls
+        back to non-degeneracy (repetition resistance), length sanity, and
+        prompt-term relevance.
+        """
+        resp_clean = response.strip()
+        if not resp_clean:
             return 0.0
-        resp_len = len(response)
-        if resp_len < 10:
-            score -= 0.1
-        elif resp_len > 5000:
-            score -= 0.05
 
-        # Ground truth matching
-        if ground_truth is not None:
-            gt_lower = ground_truth.strip().lower()
-            resp_lower = response.strip().lower()
-            if gt_lower == resp_lower:
-                score += 0.4
-            elif gt_lower in resp_lower:
-                score += 0.2
+        if ground_truth is not None and ground_truth.strip():
+            gt_clean = ground_truth.strip()
+            f1 = _response_token_f1(gt_clean, resp_clean)
+            # Mild credit when the exact normalized answer appears inside a
+            # concise explanation (bounded so long rambling cannot game it).
+            gt_tokens = _TOKEN_RE.findall(gt_clean.lower())
+            resp_tokens = _TOKEN_RE.findall(resp_clean.lower())
+            containment = 0.0
+            if (
+                gt_tokens
+                and resp_tokens
+                and len(resp_tokens) <= max(20, len(gt_tokens) * 6)
+            ):
+                gt_len = len(gt_tokens)
+                for idx in range(len(resp_tokens) - gt_len + 1):
+                    if resp_tokens[idx : idx + gt_len] == gt_tokens:
+                        containment = 0.7
+                        break
+            score = max(f1, containment)
+            if len(resp_clean) > 5000:
+                score -= 0.1
+            return max(0.0, min(1.0, score))
 
+        # Reference-free fallback: non-empty, low repetition, prompt relevance
+        resp_tokens = _TOKEN_RE.findall(resp_clean.lower())
+        if not resp_tokens:
+            return 0.1
+
+        unique_ratio = len(set(resp_tokens)) / len(resp_tokens)
+        prompt_tokens = set(_TOKEN_RE.findall(prompt.lower()))
+        relevance = (
+            len(set(resp_tokens) & prompt_tokens) / len(prompt_tokens)
+            if prompt_tokens
+            else 0.0
+        )
+
+        score = 0.3 + 0.4 * unique_ratio + 0.2 * relevance
+        if len(resp_clean) < 10:
+            score -= 0.15
+        elif len(resp_clean) > 5000:
+            score -= 0.15
         return max(0.0, min(1.0, score))
 
 
@@ -86,17 +223,23 @@ class GRPOTrainer:
     ) -> None:
         self.config = config
         self.reward_fn: RewardFn = reward_fn or DefaultRewardFn()
+        self._mined_ground_truths: Dict[str, str | None] = {}
 
     def train(self, trace_store: Any) -> Dict[str, Any]:
-        """End-to-end: mine prompts from traces, then train.
+        """End-to-end: mine prompts and reference answers from traces, then train.
 
         Parameters
         ----------
         trace_store:
             Object with ``list_traces()`` returning trace objects.
         """
+        self._mined_ground_truths = {}
         prompts = self._mine_prompts(trace_store)
-        return self.train_on_prompts(prompts)
+        ground_truths: List[str | None] | None = None
+        if prompts and self._mined_ground_truths:
+            ground_truths = [self._mined_ground_truths.get(p) for p in prompts]
+        self._mined_ground_truths = {}
+        return self.train_on_prompts(prompts, ground_truths=ground_truths)
 
     def train_on_prompts(
         self,
@@ -137,20 +280,24 @@ class GRPOTrainer:
             return {"status": "error", "reason": str(exc)}
 
     def _mine_prompts(self, trace_store: Any) -> List[str]:
-        """Extract unique prompts from the trace store."""
+        """Extract unique prompts (and stash paired targets) from the trace store."""
         from openjarvis.learning.training.data import TrainingDataMiner
 
         miner = TrainingDataMiner(trace_store, min_quality=0.5)
         agent_filter = self.config.agent_filter or None
         pairs = miner.extract_sft_pairs(agent=agent_filter)
-        # Deduplicate prompts
+        # Deduplicate prompts while preserving paired reference outputs
         seen: set[str] = set()
         prompts: List[str] = []
+        ground_truths: Dict[str, str | None] = {}
         for pair in pairs:
             q = pair.get("input", "")
             if q and q not in seen:
                 seen.add(q)
                 prompts.append(q)
+                out = pair.get("output")
+                ground_truths[q] = out if isinstance(out, str) and out.strip() else None
+        self._mined_ground_truths = ground_truths
         return prompts
 
     def _run_grpo(
@@ -162,11 +309,9 @@ class GRPOTrainer:
 
         1. Load policy model and frozen reference model
         2. For each epoch:
-           a. For each prompt, sample N responses from policy
-           b. Score responses with reward_fn
-           c. Compute group-relative advantages
-           d. Compute clipped policy gradient + KL penalty
-           e. Update policy weights
+           a. Sample N responses per prompt under ``pi_old`` (no grad)
+           b. Score responses with ``reward_fn`` and normalize group advantages
+           c. Run ``num_iterations`` clipped policy-gradient + Schulman k3 KL steps
         """
         if ground_truths is None:
             ground_truths = [None] * len(prompts)
@@ -265,25 +410,24 @@ class GRPOTrainer:
         prompts: List[str],
         ground_truths: List[str | None],
     ) -> float:
-        """Execute one GRPO gradient step on a batch of prompts."""
-        all_rewards: List[List[float]] = []
-        all_log_probs: List[List[Any]] = []
-        all_ref_log_probs: List[List[Any]] = []
+        """Execute one GRPO rollout + clipped policy-update step on a batch."""
+        # Phase 1: Collect rollouts and freeze rollout (pi_old) & reference
+        # per-token log-probabilities strictly over generated response tokens.
+        rollouts: List[Dict[str, Any]] = []
 
         for prompt, gt in zip(prompts, ground_truths):
-            rewards = []
-            log_probs = []
-            ref_lps = []
+            inputs = tokenizer(
+                prompt,
+                return_tensors="pt",
+                truncation=True,
+                max_length=self.config.max_seq_length,
+            ).to(policy_model.device)
+            prompt_len = int(inputs["input_ids"].shape[1])
+
+            group_rewards: List[float] = []
+            group_entries: List[Dict[str, Any]] = []
 
             for _ in range(self.config.num_samples_per_prompt):
-                # Sample response from policy
-                inputs = tokenizer(
-                    prompt,
-                    return_tensors="pt",
-                    truncation=True,
-                    max_length=self.config.max_seq_length,
-                ).to(policy_model.device)
-
                 with torch.no_grad():
                     gen_ids = policy_model.generate(
                         **inputs,
@@ -293,66 +437,85 @@ class GRPOTrainer:
                         pad_token_id=tokenizer.pad_token_id,
                     )
 
-                response_ids = gen_ids[0, inputs["input_ids"].shape[1] :]
-                response = tokenizer.decode(response_ids, skip_special_tokens=True)
-
-                # Score with reward function
-                reward = self.reward_fn.score(prompt, response, gt)
-                rewards.append(reward)
-
-                # Compute log probabilities
                 full_ids = gen_ids[0].unsqueeze(0)
-                policy_logits = policy_model(full_ids).logits
-                policy_lp = torch.nn.functional.log_softmax(policy_logits, dim=-1)
-                token_lps = torch.gather(
-                    policy_lp[:, :-1, :], 2, full_ids[:, 1:].unsqueeze(-1)
-                ).squeeze(-1)
-                log_probs.append(token_lps.sum())
+                response_ids = full_ids[0, prompt_len:]
+                response = tokenizer.decode(response_ids, skip_special_tokens=True)
+                reward = float(self.reward_fn.score(prompt, response, gt))
+                group_rewards.append(reward)
+
+                if response_ids.numel() == 0:
+                    group_entries.append({"empty": True})
+                    continue
 
                 with torch.no_grad():
-                    ref_logits = ref_model(full_ids.to(ref_model.device)).logits
-                    ref_lp = torch.nn.functional.log_softmax(ref_logits, dim=-1)
-                    ref_token_lps = torch.gather(
-                        ref_lp[:, :-1, :],
-                        2,
-                        full_ids[:, 1:].to(ref_model.device).unsqueeze(-1),
-                    ).squeeze(-1)
-                    ref_lps.append(ref_token_lps.sum())
+                    old_logits = policy_model(full_ids).logits
+                    old_token_lps = _response_token_log_probs(
+                        old_logits, full_ids, prompt_len
+                    ).detach()
 
-            all_rewards.append(rewards)
-            all_log_probs.append(log_probs)
-            all_ref_log_probs.append(ref_lps)
+                    ref_full_ids = full_ids.to(ref_model.device)
+                    ref_logits = ref_model(ref_full_ids).logits
+                    ref_token_lps = (
+                        _response_token_log_probs(ref_logits, ref_full_ids, prompt_len)
+                        .to(policy_model.device)
+                        .detach()
+                    )
 
-        # Compute group-relative advantages and loss
-        total_loss = torch.tensor(0.0, device=policy_model.device, requires_grad=True)
-
-        for rewards, log_probs, ref_lps in zip(
-            all_rewards, all_log_probs, all_ref_log_probs
-        ):
-            r_tensor = torch.tensor(rewards, device=policy_model.device)
-            mean_r = r_tensor.mean()
-            std_r = r_tensor.std() + 1e-8
-            advantages = (r_tensor - mean_r) / std_r
-
-            for adv, lp, ref_lp in zip(advantages, log_probs, ref_lps):
-                ratio = torch.exp(lp - lp.detach())  # importance ratio
-                clipped = torch.clamp(
-                    ratio,
-                    1 - self.config.clip_ratio,
-                    1 + self.config.clip_ratio,
+                group_entries.append(
+                    {
+                        "empty": False,
+                        "full_ids": full_ids,
+                        "prompt_len": prompt_len,
+                        "old_token_lps": old_token_lps,
+                        "ref_token_lps": ref_token_lps,
+                    }
                 )
-                policy_loss = -torch.min(ratio * adv, clipped * adv)
-                kl = lp - ref_lp.to(policy_model.device)
-                total_loss = total_loss + policy_loss + self.config.kl_coef * kl
 
-        optimizer.zero_grad()
-        total_loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            policy_model.parameters(), self.config.max_grad_norm
-        )
-        optimizer.step()
+            advantages = compute_group_advantages(group_rewards)
+            for entry, adv in zip(group_entries, advantages):
+                if not entry["empty"]:
+                    entry["advantage"] = adv
+                    rollouts.append(entry)
 
-        return total_loss.item()
+        if not rollouts:
+            return 0.0
+
+        # Phase 2: Perform num_iterations clipped policy updates against frozen
+        # rollout log-probabilities (pi_old).
+        num_iterations = max(1, int(getattr(self.config, "num_iterations", 1)))
+        num_samples = len(rollouts)
+        last_avg_loss = 0.0
+
+        for _ in range(num_iterations):
+            optimizer.zero_grad()
+            iter_loss = 0.0
+
+            for sample in rollouts:
+                policy_logits = policy_model(sample["full_ids"]).logits
+                policy_token_lps = _response_token_log_probs(
+                    policy_logits,
+                    sample["full_ids"],
+                    sample["prompt_len"],
+                )
+                sample_loss = compute_grpo_sample_loss(
+                    policy_token_lps,
+                    sample["old_token_lps"],
+                    sample["ref_token_lps"],
+                    sample["advantage"],
+                    clip_ratio=self.config.clip_ratio,
+                    kl_coef=self.config.kl_coef,
+                )
+                scaled_loss = sample_loss / num_samples
+                scaled_loss.backward()
+                iter_loss += float(scaled_loss.detach().item())
+
+            torch.nn.utils.clip_grad_norm_(
+                policy_model.parameters(), self.config.max_grad_norm
+            )
+            optimizer.step()
+            last_avg_loss = iter_loss
+
+        return last_avg_loss
 
 
 @LearningRegistry.register("grpo")
@@ -370,4 +533,10 @@ class _GRPOLearningPolicy(IntelligenceLearningPolicy):
         return trainer.train(trace_store)
 
 
-__all__ = ["DefaultRewardFn", "GRPOTrainer", "RewardFn"]
+__all__ = [
+    "DefaultRewardFn",
+    "GRPOTrainer",
+    "RewardFn",
+    "compute_group_advantages",
+    "compute_grpo_sample_loss",
+]

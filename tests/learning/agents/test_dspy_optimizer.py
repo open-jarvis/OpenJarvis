@@ -175,6 +175,167 @@ class TestDSPyOptimizerTraceConversion:
             {"input": "How are you?", "output": "Well"}
         ]
 
+    def test_default_metric_evaluates_prediction_and_gates_bootstrapping(
+        self, monkeypatch
+    ) -> None:
+        """Metric inspects prediction.answer instead of returning trace.feedback."""
+        import openjarvis.learning.agents.dspy_optimizer as mod
+        from openjarvis.core.config import DSPyOptimizerConfig
+
+        captured_metric = {}
+
+        class FakeExample:
+            def __init__(self, *, question: str, answer: str) -> None:
+                self.question = question
+                self.answer = answer
+
+            def with_inputs(self, *names: str):
+                return self
+
+        class FakeModule:
+            pass
+
+        class FakeChainOfThought:
+            def __init__(self, signature: str) -> None:
+                self.signature = signature
+
+        class FakeRandomSearch:
+            def __init__(self, *, metric, **kwargs) -> None:
+                captured_metric["fn"] = metric
+
+            def compile(self, program, *, trainset, valset=None):
+                captured_metric["trainset"] = trainset
+                captured_metric["valset"] = valset
+                return SimpleNamespace(
+                    generate=SimpleNamespace(predict=SimpleNamespace(demos=[]))
+                )
+
+        fake_dspy = SimpleNamespace(
+            Example=FakeExample,
+            Module=FakeModule,
+            ChainOfThought=FakeChainOfThought,
+            BootstrapFewShotWithRandomSearch=FakeRandomSearch,
+            configure_cache=MagicMock(),
+        )
+        monkeypatch.setattr(mod, "dspy", fake_dspy)
+        monkeypatch.setattr(mod, "HAS_DSPY", True)
+
+        traces = [
+            SimpleNamespace(
+                query="What is 2+2?", result="4", feedback=1.0, outcome="success"
+            ),
+            SimpleNamespace(
+                query="Capital of France?",
+                result="Paris",
+                feedback=0.95,
+                outcome="success",
+            ),
+            # Low-feedback and error traces must be filtered out of reference examples
+            SimpleNamespace(
+                query="Broken query", result="bad", feedback=0.1, outcome="success"
+            ),
+            SimpleNamespace(
+                query="Errored query", result="err", feedback=0.9, outcome="error"
+            ),
+        ]
+        store = SimpleNamespace(list_traces=lambda **kw: traces)
+        optimizer = mod.DSPyAgentOptimizer(
+            DSPyOptimizerConfig(
+                optimizer="BootstrapFewShotWithRandomSearch",
+                min_traces=1,
+                metric_threshold=0.7,
+            )
+        )
+
+        result = optimizer.optimize(store)
+        assert result["status"] == "completed"
+
+        # Low-feedback and errored traces excluded; held-out valset passed
+        assert [ex.question for ex in captured_metric["trainset"]] == ["What is 2+2?"]
+        assert [ex.question for ex in captured_metric["valset"]] == [
+            "Capital of France?"
+        ]
+
+        metric = captured_metric["fn"]
+        ex = FakeExample(question="What is 2+2?", answer="4")
+
+        # Evaluation mode (trace=None): exact match > wrong/empty answer
+        assert metric(ex, SimpleNamespace(answer="4")) == 1.0
+        assert metric(ex, SimpleNamespace(answer="5")) == 0.0
+        assert metric(ex, SimpleNamespace(answer="")) == 0.0
+
+        # Bootstrapping mode (trace is not None): boolean gated by metric_threshold
+        assert metric(ex, SimpleNamespace(answer="4"), trace=["step"]) is True
+        assert metric(ex, SimpleNamespace(answer="5"), trace=["step"]) is False
+        assert metric(ex, SimpleNamespace(answer=""), trace=["step"]) is False
+
+    def test_custom_metric_fn_override_and_all_low_feedback_skipped(
+        self, monkeypatch
+    ) -> None:
+        import openjarvis.learning.agents.dspy_optimizer as mod
+        from openjarvis.core.config import DSPyOptimizerConfig
+
+        seen_metric = {}
+
+        class FakeExample:
+            def __init__(self, *, question: str, answer: str) -> None:
+                self.question = question
+                self.answer = answer
+
+            def with_inputs(self, *names: str):
+                return self
+
+        class FakeBootstrapFewShot:
+            def __init__(self, *, metric, **kwargs) -> None:
+                seen_metric["fn"] = metric
+
+            def compile(self, program, *, trainset):
+                return SimpleNamespace(
+                    generate=SimpleNamespace(predict=SimpleNamespace(demos=[]))
+                )
+
+        fake_dspy = SimpleNamespace(
+            Example=FakeExample,
+            Module=type("FakeModule", (), {}),
+            ChainOfThought=lambda sig: None,
+            BootstrapFewShot=FakeBootstrapFewShot,
+            configure_cache=MagicMock(),
+        )
+        monkeypatch.setattr(mod, "dspy", fake_dspy)
+        monkeypatch.setattr(mod, "HAS_DSPY", True)
+
+        # Low-feedback traces below threshold -> cleanly skipped
+        bad_store = SimpleNamespace(
+            list_traces=lambda **kw: [
+                SimpleNamespace(
+                    query="q", result="bad", feedback=0.2, outcome="success"
+                )
+            ]
+        )
+        opt = mod.DSPyAgentOptimizer(
+            DSPyOptimizerConfig(
+                optimizer="BootstrapFewShot", min_traces=1, metric_threshold=0.7
+            )
+        )
+        assert opt.optimize(bad_store)["status"] == "skipped"
+
+        # Custom metric_fn is wired directly to the teleprompter
+        custom_metric = lambda ex, pred, trace=None: 0.77  # noqa: E731
+        good_store = SimpleNamespace(
+            list_traces=lambda **kw: [
+                SimpleNamespace(
+                    query="q", result="good", feedback=0.9, outcome="success"
+                )
+            ]
+        )
+        opt_custom = mod.DSPyAgentOptimizer(
+            DSPyOptimizerConfig(optimizer="BootstrapFewShot", min_traces=1),
+            metric_fn=custom_metric,
+        )
+        res = opt_custom.optimize(good_store)
+        assert res["status"] == "completed"
+        assert seen_metric["fn"] is custom_metric
+
 
 def test_importing_optimizer_does_not_load_optional_sdk(tmp_path):
     (tmp_path / "dspy.py").write_text(

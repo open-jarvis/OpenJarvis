@@ -180,3 +180,41 @@ class TestSkillOptimizerOptimize:
         assert overlay.few_shot == [
             {"input": "synthesized question", "output": "synthesized answer"}
         ]
+
+    def test_gepa_config_updates_reach_skill_overlay(
+        self, tmp_path: Path, monkeypatch: Any
+    ) -> None:
+        """GEPA path must unwrap nested config_updates just like the DSPy path."""
+        from openjarvis.learning.agents.gepa_optimizer import GEPAAgentOptimizer
+        from openjarvis.learning.agents.skill_optimizer import SkillOptimizer
+        from openjarvis.skills.overlay import SkillOverlayLoader
+
+        traces = [_make_skill_trace("research-skill")]
+        store = _FakeTraceStore(traces)
+        manager = _make_manager_with_skill("research-skill", tmp_path)
+
+        def fake_optimize(self, trace_store, **kwargs):
+            return {
+                "status": "completed",
+                "config_updates": {
+                    "system_prompt": "GEPA-optimized skill description",
+                    "few_shot_examples": [
+                        {
+                            "input": "gepa question",
+                            "output": "gepa answer",
+                        }
+                    ],
+                },
+            }
+
+        monkeypatch.setattr(GEPAAgentOptimizer, "optimize", fake_optimize)
+        overlay_dir = tmp_path / "overlays"
+        result = SkillOptimizer(min_traces_per_skill=1, optimizer="gepa").optimize(
+            store, manager, overlay_dir=overlay_dir
+        )
+
+        assert result["research-skill"].status == "optimized"
+        overlay = SkillOverlayLoader(overlay_dir).load("research-skill")
+        assert overlay is not None
+        assert overlay.description == "GEPA-optimized skill description"
+        assert overlay.few_shot == [{"input": "gepa question", "output": "gepa answer"}]
