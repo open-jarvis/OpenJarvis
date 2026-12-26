@@ -465,15 +465,17 @@ Same as Apple Notes — requires Full Disk Access.
 
 **What it indexes:** Inbox email via IMAP. Calendar sync is unavailable.
 
-The Outlook connector uses password-based IMAP at `outlook.office365.com`.
-It does not implement Microsoft OAuth.
-[Outlook.com](https://support.microsoft.com/en-us/outlook/settings-for-imap4-access-to-microsoft-personal-email-accounts)
-and [Exchange Online](https://learn.microsoft.com/en-us/exchange/clients-and-mobile-in-exchange-online/deprecation-of-basic-authentication-exchange-online)
-require OAuth for IMAP, so these accounts cannot connect through this form.
-An app password cannot replace OAuth.
+Outlook IMAP requires Microsoft OAuth 2.0; app passwords are not supported.
+Run `jarvis connect outlook`, enter the mailbox email address, then authorize
+the account in the browser. On first use, the CLI also asks for a Microsoft
+application client ID and secret.
 
-The fields under **Data Sources → Outlook** are for a mailbox email address
-and app password. Do not enter an Azure application ID or client secret.
+Create an app registration in the
+[Microsoft Entra admin center](https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade)
+that supports organizational and personal Microsoft accounts. Add the redirect
+URI `http://127.0.0.1:8789/callback`, grant the delegated
+`IMAP.AccessAsUser.All` permission, and create a client secret. The CLI
+validates IMAP access before saving the account tokens locally.
 
 ---
 
@@ -550,6 +552,6 @@ All credentials are saved locally at `~/.openjarvis/connectors/` with file permi
 ├── slack.json         # Slack bot token
 ├── notion.json        # Notion integration token
 ├── granola.json       # Granola API key
-├── outlook.json       # Outlook email + app password
+├── outlook.json       # Outlook OAuth tokens and client credentials
 └── dropbox.json       # Dropbox access token
 ```

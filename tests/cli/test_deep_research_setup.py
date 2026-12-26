@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import sqlite3
 from pathlib import Path
 
@@ -181,3 +182,28 @@ def test_detect_token_sources_empty_dir(tmp_path: Path) -> None:
 
     sources = detect_token_sources(connectors_dir=connectors_dir)
     assert len(sources) == 0
+
+
+def test_detect_token_sources_requires_validated_outlook_oauth(
+    tmp_path: Path,
+) -> None:
+    """Outlook is detected only after OAuth credentials pass IMAP validation."""
+    from openjarvis.cli.deep_research_setup_cmd import detect_token_sources
+
+    connectors_dir = tmp_path / "connectors"
+    connectors_dir.mkdir()
+    outlook_path = connectors_dir / "outlook.json"
+    outlook_path.write_text('{"client_id": "id", "client_secret": "secret"}')
+    assert detect_token_sources(connectors_dir=connectors_dir) == []
+
+    outlook_path.write_text(
+        json.dumps(
+            {
+                "email": "user@outlook.com",
+                "access_token": "access-token",
+                "validated": True,
+            }
+        )
+    )
+    sources = detect_token_sources(connectors_dir=connectors_dir)
+    assert [source["connector_id"] for source in sources] == ["outlook"]
