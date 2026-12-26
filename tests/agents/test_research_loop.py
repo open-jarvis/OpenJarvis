@@ -616,3 +616,113 @@ def test_final_answer_event_carries_renumbered_sources(
     # Two cited sources, in the order they appeared in the synthesis.
     assert [s["ref"] for s in final["sources"]] == [1, 2]
     assert [s["title"] for s in final["sources"]] == ["B", "A"]
+
+
+# ---------------------------------------------------------------------------
+# time_range fallback — the date filter is on document timestamps
+# ---------------------------------------------------------------------------
+
+
+def _timed_search_call(query: str, start: str, end: str) -> Dict[str, Any]:
+    return {
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "s1",
+                "name": "search",
+                "arguments": json.dumps(
+                    {"query": query, "time_range": {"start": start, "end": end}}
+                ),
+            }
+        ],
+        "usage": {},
+    }
+
+
+def _run_with_events(engine, search) -> tuple[Any, list[dict]]:
+    captured: list[dict] = []
+    agent = ResearchAgent(
+        engine,
+        search,
+        model="mock",
+        max_iterations=2,
+        on_event=captured.append,
+        available_sources=["obsidian"],
+    )
+    return agent.run("Is the Q1 2027 flour budget still right?"), captured
+
+
+def test_empty_time_filtered_search_retries_without_time_range(
+    stub_search: MagicMock,
+) -> None:
+    """A budget *about* Q1 2027 written in 2026 must still be found.
+
+    Planners turn the period a document is about into a ``time_range``,
+    which filters on when the document was written and so excludes it.
+    """
+    budget = _mk_hit(source="obsidian", document_id="obsidian:budget", title="Budget")
+    stub_search.search.side_effect = lambda *a, time_range=None, **kw: (
+        [] if time_range else [budget]
+    )
+    engine = _MockEngine(
+        responses=[
+            _timed_search_call(
+                "flour budget Q1 2027", "2027-01-01T00:00:00", "2027-03-31T23:59:59"
+            ),
+            _text_response("The budget is out of date [1]."),
+        ]
+    )
+
+    result, events = _run_with_events(engine, stub_search)
+
+    assert stub_search.search.call_count == 2
+    assert stub_search.search.call_args_list[0].kwargs["time_range"] is not None
+    assert stub_search.search.call_args_list[1].kwargs["time_range"] is None
+    found = next(ev for ev in events if ev["type"] == "search_result")
+    assert found["num_hits"] == 1
+    assert found["relaxed_filters"] == ["time_range"]
+    tool_msgs = [
+        m.content
+        for m in engine.calls[1]["messages"]
+        if "relaxed_filters" in str(getattr(m, "content", ""))
+    ]
+    assert len(tool_msgs) == 1
+    payload = json.loads(tool_msgs[0])
+    assert payload["relaxed_filters"] == ["time_range"]
+    assert "timestamp" in payload["note"]
+    assert result.answer == "The budget is out of date [1]."
+
+
+def test_time_filter_is_kept_when_it_matches(stub_search: MagicMock) -> None:
+    stub_search.search.return_value = [_mk_hit()]
+    engine = _MockEngine(
+        responses=[
+            _timed_search_call("standup", "2024-03-01T00:00:00", "2024-03-31T00:00:00"),
+            _text_response("Found it [1]."),
+        ]
+    )
+
+    _, events = _run_with_events(engine, stub_search)
+
+    stub_search.search.assert_called_once()
+    found = next(ev for ev in events if ev["type"] == "search_result")
+    assert found["relaxed_filters"] == []
+
+
+def test_filter_only_search_is_not_relaxed(stub_search: MagicMock) -> None:
+    """With no query text the time window *is* the request (e.g. upcoming
+    calendar events): dropping it would return unrelated items."""
+    engine = _MockEngine(
+        responses=[
+            _timed_search_call("", "2027-01-01T00:00:00", ""),
+            _text_response("Nothing scheduled."),
+        ]
+    )
+
+    _run_with_events(engine, stub_search)
+
+    stub_search.search.assert_called_once()
+
+
+def test_system_prompt_separates_topic_period_from_time_range() -> None:
+    assert "not on the period its content is about" in SYSTEM_PROMPT
