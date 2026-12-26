@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 import pytest
@@ -172,6 +172,26 @@ class TestComputeNextRun:
         )
         next_run = scheduler._compute_next_run(task)
         assert next_run == target
+
+    def test_once_with_offset_is_stored_in_utc(self, scheduler):
+        # 12:00 in New Zealand summer time (UTC+13) is 23:00 UTC the day before.
+        task = ScheduledTask(
+            id="t",
+            prompt="p",
+            schedule_type="once",
+            schedule_value="2099-06-15T12:00:00+13:00",
+        )
+        assert scheduler._compute_next_run(task) == "2099-06-14T23:00:00+00:00"
+
+    def test_once_with_negative_offset_is_not_due_early(self, scheduler, store):
+        # Issue #1363: next_run is compared to "now" as text. A time one hour
+        # ahead, written with a UTC-05:00 offset, reads as an earlier string
+        # than now in UTC, so the task was picked up 4 hours early.
+        ahead = datetime.now(timezone.utc) + timedelta(hours=1)
+        local = ahead.astimezone(timezone(timedelta(hours=-5)))
+        scheduler.create_task("p", "once", local.isoformat())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        assert store.get_due_tasks(now_iso) == []
 
     def test_once_already_run(self, scheduler):
         task = ScheduledTask(
