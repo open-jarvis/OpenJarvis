@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest import mock
 
 from click.testing import CliRunner
 
 from openjarvis.cli import cli
+from openjarvis.connectors.oauth import load_tokens
+from openjarvis.connectors.outlook import OutlookConnector
 
 
 def test_connect_list_no_connectors() -> None:
@@ -108,3 +111,73 @@ def test_connect_disconnect() -> None:
 
     assert result.exit_code == 0
     mock_instance.disconnect.assert_called_once()
+
+
+def test_connect_outlook_validates_credentials_before_reporting_success(
+    tmp_path: Path,
+) -> None:
+    """Outlook CLI setup validates and persists credentials without printing them."""
+    credentials_path = tmp_path / "outlook.json"
+    connector = OutlookConnector(credentials_path=str(credentials_path))
+    mock_imap = mock.MagicMock()
+    mock_imap.login.return_value = ("OK", [])
+    mock_imap.select.return_value = ("OK", [])
+    mock_imap.response.return_value = ("UIDVALIDITY", [b"777"])
+
+    with (
+        mock.patch(
+            "openjarvis.core.registry.ConnectorRegistry.contains",
+            return_value=True,
+        ),
+        mock.patch(
+            "openjarvis.core.registry.ConnectorRegistry.get",
+            return_value=lambda: connector,
+        ),
+        mock.patch.object(connector, "_make_imap_client", return_value=mock_imap),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["connect", "outlook"],
+            input="user@outlook.com\nsecret-app-password\n",
+        )
+
+    assert result.exit_code == 0
+    assert "connected successfully" in result.output
+    assert "secret-app-password" not in result.output
+    tokens = load_tokens(str(credentials_path))
+    assert tokens is not None
+    assert tokens["email"] == "user@outlook.com"
+    assert tokens["password"] == "secret-app-password"
+    assert tokens["validated"] is True
+
+
+def test_connect_outlook_validation_failure_does_not_persist_credentials(
+    tmp_path: Path,
+) -> None:
+    """Invalid Outlook IMAP credentials fail safely without writing credentials."""
+    credentials_path = tmp_path / "outlook.json"
+    connector = OutlookConnector(credentials_path=str(credentials_path))
+    mock_imap = mock.MagicMock()
+    mock_imap.login.return_value = ("NO", [b"Invalid credentials"])
+
+    with (
+        mock.patch(
+            "openjarvis.core.registry.ConnectorRegistry.contains",
+            return_value=True,
+        ),
+        mock.patch(
+            "openjarvis.core.registry.ConnectorRegistry.get",
+            return_value=lambda: connector,
+        ),
+        mock.patch.object(connector, "_make_imap_client", return_value=mock_imap),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["connect", "outlook"],
+            input="user@outlook.com\nsecret-app-password\n",
+        )
+
+    assert result.exit_code == 0
+    assert "connection failed" in result.output
+    assert "secret-app-password" not in result.output
+    assert not credentials_path.exists()
