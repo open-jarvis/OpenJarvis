@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "openjarvis-computer-use"
+version = "0.1.0"
+description = "Optional local Windows desktop-control MCP server for OpenJarvis"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+dependencies = [
+  "mcp>=1.9,<2",
+  "pyautogui>=0.9.54",
+  "pyperclip>=1.9",
+  "pygetwindow>=0.0.9; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+openjarvis-computer-use = "computer_use_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/computer_use_mcp"]

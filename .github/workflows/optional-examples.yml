@@ -1,0 +1,35 @@
+name: Optional desktop and low-resource examples
+
+on:
+  push:
+    branches:
+      - computer-use-windows-mcp
+    paths:
+      - "examples/computer_use_mcp/**"
+      - "examples/low_resource_ai/**"
+      - ".github/workflows/optional-examples.yml"
+  pull_request:
+    paths:
+      - "examples/computer_use_mcp/**"
+      - "examples/low_resource_ai/**"
+      - ".github/workflows/optional-examples.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-example-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install optional Computer Use package
+        run: python -m pip install -e "examples/computer_use_mcp[dev]"
+      - name: Run Computer Use policy tests
+        run: python -m pytest -q examples/computer_use_mcp/tests
+      - name: Compile low-resource assistant example
+        run: python -m compileall -q examples/low_resource_ai
+      - name: Run low-resource routing tests
+        run: python -m pytest -q examples/low_resource_ai/tests
