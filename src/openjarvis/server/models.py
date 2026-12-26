@@ -27,6 +27,8 @@ class ChatCompletionRequest(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 1024
     stream: bool = False
+    jarvis_live: bool = False
+    jarvis_live_tool_details: bool = False
     tools: Optional[List[Dict[str, Any]]] = None
 
 

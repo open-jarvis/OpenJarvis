@@ -92,6 +92,7 @@ export function InputArea() {
   const messages = useAppStore((s) => s.messages);
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
   const maxTokens = useAppStore((s) => s.settings.maxTokens);
+  const showLiveToolDetails = useAppStore((s) => s.settings.showLiveToolDetails);
   const temperature = useAppStore((s) => s.settings.temperature);
   const createConversation = useAppStore((s) => s.createConversation);
   const addMessage = useAppStore((s) => s.addMessage);
@@ -377,13 +378,23 @@ export function InputArea() {
           }
         }
       } else {
+      let preview = '';
       for await (const sseEvent of streamChat(
-        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens },
+        { model: selectedModel, messages: apiMessages, stream: true, temperature, max_tokens: maxTokens, jarvis_live_tool_details: showLiveToolDetails },
         controller.signal,
       )) {
         const eventName = sseEvent.event;
 
-        if (eventName === 'agent_turn_start') {
+        if (eventName === 'agent_preview') {
+          try {
+            preview += JSON.parse(sseEvent.data).delta || '';
+            if (!ttftMs && preview) ttftMs = Date.now() - startTime;
+            setStreamState({ content: preview, phase: 'Drafting...' });
+          } catch {}
+        } else if (eventName === 'agent_preview_reset') {
+          preview = '';
+          setStreamState({ content: accumulatedContent, phase: 'Generating...' });
+        } else if (eventName === 'agent_turn_start') {
           setStreamState({ phase: 'Agent thinking...' });
         } else if (eventName === 'inference_start') {
           setStreamState({ phase: 'Generating...' });
@@ -408,7 +419,7 @@ export function InputArea() {
             updateLastAssistant(convId, accumulatedContent, [...toolCalls]);
             useAppStore.getState().addLogEntry({
               timestamp: Date.now(), level: 'info', category: 'tool',
-              message: `Calling ${data.tool}(${serializeToolCallArguments(data.arguments)})`,
+              message: `Calling ${data.tool}`,
             });
           } catch {}
         } else if (eventName === 'tool_call_end') {
@@ -544,6 +555,7 @@ export function InputArea() {
     deepResearch,
     temperature,
     maxTokens,
+    showLiveToolDetails,
   ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {

@@ -6,6 +6,8 @@ export interface ChatRequest {
   model: string;
   messages: Array<{ role: string; content: string }>;
   stream: true;
+  jarvis_live?: boolean;
+  jarvis_live_tool_details?: boolean;
   temperature?: number;
   max_tokens?: number;
 }
@@ -18,7 +20,7 @@ export async function* streamChat(
   const response = await fetch(`${base}/v1/chat/completions`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json', ...timeZoneHeaders() }),
-    body: JSON.stringify(request),
+    body: JSON.stringify({ ...request, jarvis_live: true }),
     signal,
   });
 
@@ -29,6 +31,7 @@ export async function* streamChat(
   const reader = response.body!.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let currentEvent: string | undefined;
 
   try {
     while (true) {
@@ -39,13 +42,11 @@ export async function* streamChat(
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
 
-      let currentEvent: string | undefined;
-
       for (const line of lines) {
         if (line.startsWith('event: ')) {
           currentEvent = line.slice(7).trim();
         } else if (line.startsWith('data: ')) {
-          const data = line.slice(6);
+          const data = line.slice(6).replace(/\r$/, '');
           if (data === '[DONE]') return;
           yield { event: currentEvent, data };
           currentEvent = undefined;
