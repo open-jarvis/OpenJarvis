@@ -68,6 +68,8 @@ class VoiceSession:
         self._stt_lock = threading.RLock()
         self._tts_lock = threading.RLock()
         self._synthesis_lock = threading.Lock()
+        self._input_stream: Any = None
+        self._input_stream_lock = threading.Lock()
 
     def _synthesize(
         self,
@@ -99,7 +101,39 @@ class VoiceSession:
         """
         threading.Thread(target=self._warm_up, name="voice-warmup", daemon=True).start()
 
+    def get_input_stream(self) -> Any:
+        """Return a shared open microphone input stream, or None if unavailable."""
+        with self._input_stream_lock:
+            if self._input_stream is None:
+                try:
+                    from openjarvis.speech.voice_io import open_input_stream
+
+                    self._input_stream = open_input_stream()
+                except Exception:
+                    logger.debug("Shared microphone stream unavailable", exc_info=True)
+                    return None
+            return self._input_stream
+
+    def discard_input_stream(self) -> None:
+        """Close and clear the cached microphone stream after a read error."""
+        with self._input_stream_lock:
+            stream = self._input_stream
+            self._input_stream = None
+        if stream is not None:
+            for method_name in ("stop", "close"):
+                method = getattr(stream, method_name, None)
+                if callable(method):
+                    try:
+                        method()
+                    except Exception:
+                        pass
+
+    def close(self) -> None:
+        """Release any open voice session resources."""
+        self.discard_input_stream()
+
     def _warm_up(self) -> None:
+        self.get_input_stream()
         with self._stt_lock:
             try:
                 ensure_model = getattr(self.get_stt_backend(), "_ensure_model", None)
@@ -227,11 +261,18 @@ def record_voice(
         return VOICE_EXIT
 
     console.print("[dim cyan]Listening… (speak now, stops on silence)[/dim cyan]")
+    stream = active_session.get_input_stream()
     try:
-        audio_bytes = record_until_silence()
+        audio_bytes = (
+            record_until_silence(stream=stream)
+            if stream is not None
+            else record_until_silence()
+        )
     except KeyboardInterrupt:
         return VOICE_EXIT
     except Exception as exc:
+        if stream is not None:
+            active_session.discard_input_stream()
         # PortAudio failures are regular Exceptions (and can surface as
         # OSError), so report them without letting terminal control sequences
         # through. SystemExit deliberately continues to propagate, while
