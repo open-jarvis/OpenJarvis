@@ -183,3 +183,15 @@ jarvis doctor
 ### Behind a corporate proxy
 
 Set `HTTPS_PROXY` and `CURL_CA_BUNDLE` in your environment before running the installer.
+
+To check outbound HTTPS connectivity without downloading model data, run:
+
+```bash
+jarvis doctor --check-internet
+```
+
+This makes one HTTPS request to PyPI with a 5-second timeout. The regular
+`jarvis doctor` command does not make this external request.
+
+In the desktop app, open **Settings → Connection → Internet connectivity** and
+select **Check connection** to run the same on-demand check.

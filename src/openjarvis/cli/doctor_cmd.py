@@ -15,7 +15,7 @@ import click
 from rich.console import Console
 from rich.table import Table
 
-from openjarvis.core._network import endpoint_is_loopback
+from openjarvis.core._network import endpoint_is_loopback, internet_connectivity_check
 from openjarvis.core.config import DEFAULT_CONFIG_PATH, load_config
 
 
@@ -74,6 +74,11 @@ def _check_config_parses() -> CheckResult:
         return CheckResult("Config parsing", "ok", "Config loaded successfully")
     except Exception as exc:
         return CheckResult("Config parsing", "fail", f"Parse error: {exc}")
+
+
+def _check_internet() -> CheckResult:
+    """Check outbound HTTPS connectivity without downloading a response body."""
+    return CheckResult("Internet connectivity", **internet_connectivity_check())
 
 
 def _ensure_engines_imported() -> None:
@@ -432,12 +437,16 @@ _STATUS_ICONS = {
 }
 
 
-def _run_all_checks(*, probe_remote: bool = False) -> List[CheckResult]:
+def _run_all_checks(
+    *, probe_remote: bool = False, check_internet: bool = False
+) -> List[CheckResult]:
     """Run all diagnostic checks and return results."""
     checks: List[CheckResult] = []
     checks.append(_check_python_version())
     checks.append(_check_config_exists())
     checks.append(_check_config_parses())
+    if check_internet:
+        checks.append(_check_internet())
     engine_probes = _probe_engines(probe_remote=probe_remote)
     try:
         checks.extend(_check_engines(engine_probes))
@@ -469,9 +478,14 @@ def _results_to_dicts(checks: List[CheckResult]) -> List[Dict[str, Any]]:
     is_flag=True,
     help="Also probe engines outside this device (including LAN endpoints).",
 )
-def doctor(as_json: bool, probe_remote: bool) -> None:
+@click.option(
+    "--check-internet",
+    is_flag=True,
+    help="Check outbound HTTPS connectivity to PyPI (5-second timeout).",
+)
+def doctor(as_json: bool, probe_remote: bool, check_internet: bool) -> None:
     """Run diagnostic checks on your OpenJarvis installation."""
-    checks = _run_all_checks(probe_remote=probe_remote)
+    checks = _run_all_checks(probe_remote=probe_remote, check_internet=check_internet)
 
     if as_json:
         click.echo(json.dumps(_results_to_dicts(checks), indent=2))
