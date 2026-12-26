@@ -8,7 +8,10 @@ This folder adds an opt-in local desktop-control MCP server for native Windows. 
 |---|---|---:|
 | **computer_status** | OS, display dimensions, and control state | No |
 | **computer_screenshot** | Capture the primary display | No |
+| **computer_screenshot_region** | Capture a validated screen rectangle | No |
+| **computer_pointer_position** | Read pointer coordinates | No |
 | **computer_list_windows** | List visible window titles | No |
+| **computer_wait** | Wait 0.1–10 seconds for an interface transition | No |
 | **computer_click** | Click a coordinate | Yes |
 | **computer_move_mouse** | Move the pointer | Yes |
 | **computer_drag** | Drag between coordinates | Yes |
@@ -32,17 +35,17 @@ The server deliberately does not expose shell execution, arbitrary process launc
 
 Recommended: give the example its own environment so its MCP and desktop dependencies stay isolated.
 
-```powershell
+~~~powershell
 cd .\examples\computer_use_mcp
 uv sync
-```
+~~~
 
 Alternatively, install it into an existing OpenJarvis source-checkout environment:
 
-```powershell
+~~~powershell
 uv sync
 uv pip install --python .venv\Scripts\python.exe -e .\examples\computer_use_mcp
-```
+~~~
 
 ## Connect to OpenJarvis
 
@@ -50,19 +53,19 @@ Merge one of the following into the existing config.toml; do not create a second
 
 For a separate example environment (replace the path with the absolute path on your computer):
 
-```toml
+~~~toml
 [tools.mcp]
 enabled = true
 servers = '[{"name":"computer-use","command":"uv","args":["--directory","C:\\path\\to\\OpenJarvis\\examples\\computer_use_mcp","run","python","-m","computer_use_mcp.server"]}]'
-```
+~~~
 
 For an example installed into the main OpenJarvis environment:
 
-```toml
+~~~toml
 [tools.mcp]
 enabled = true
 servers = '[{"name":"computer-use","command":"C:\\path\\to\\OpenJarvis\\.venv\\Scripts\\python.exe","args":["-m","computer_use_mcp.server"]}]'
-```
+~~~
 
 OpenJarvis only offers MCP tools to agents that use tools. If an explicit tool allowlist is configured, include the computer_* tools that should be available.
 
@@ -70,21 +73,22 @@ OpenJarvis only offers MCP tools to agents that use tools. If an explicit tool a
 
 Read-only status and screenshot tools work with input disabled. To enable mouse and keyboard input, close OpenJarvis and relaunch it from PowerShell:
 
-```powershell
+~~~powershell
 $env:OPENJARVIS_COMPUTER_CONTROL = "1"
 jarvis
-```
+~~~
 
 The flag is inherited by the MCP subprocess. Omit the variable or set it to 0 for a read-only session. Close that OpenJarvis session when finished.
 
 ## Privacy and safety
 
-- A screenshot can expose anything visible on the desktop to the AI model. Close private chats, password managers, banking pages, and other sensitive windows before using screenshots.
+- A screenshot can expose anything visible on the desktop to the AI model. Prefer computer_screenshot_region when only one window or area is needed; close private chats, password managers, banking pages, and other sensitive windows before using screenshots.
 - Input is disabled by default and requires an explicit environment flag.
 - Application launch is restricted to four fixed Windows applications and uses shell=False.
 - Keyboard shortcuts and individual keys are allowlisted; text input is limited to 2,000 characters per call.
+- Clipboard text is restored after typing when it can be read; otherwise the clipboard is cleared so newly typed text is not left there.
 - PyAutoGUI's corner fail-safe remains enabled. Move the pointer to a screen corner to abort an in-progress PyAutoGUI action.
-- The text tool temporarily uses the Windows clipboard and restores the previous text value when it can read it.
+- computer_wait is bounded to ten seconds to avoid a tool call sleeping indefinitely.
 
 This is a local automation example, not an operating-system security boundary. Do not leave sensitive sessions focused while input control is enabled.
 
@@ -92,10 +96,10 @@ This is a local automation example, not an operating-system security boundary. D
 
 From this directory:
 
-```powershell
+~~~powershell
 uv sync --extra dev
 uv run pytest -q
 uv run python -m computer_use_mcp.server
-```
+~~~
 
 The server waits for MCP stdio messages; OpenJarvis normally starts it automatically.
