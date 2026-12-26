@@ -1,0 +1,22 @@
+{
+  "name": "OpenJarvis",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "22" },
+    "ghcr.io/devcontainers/features/rust:1": { "version": "1.89", "profile": "minimal" }
+  },
+  "hostRequirements": { "cpus": 4, "memory": "16gb" },
+  // Under /workspaces so chats, settings and models survive a container rebuild.
+  "containerEnv": {
+    "OPENJARVIS_HOME": "/workspaces/.openjarvis",
+    "OLLAMA_MODELS": "/workspaces/.ollama-models"
+  },
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+  "postStartCommand": "bash .devcontainer/start.sh",
+  // Forwarded ports are private by default. Keep this one private: the server
+  // has no API key and relies on the GitHub sign-in in front of it.
+  "forwardPorts": [8000],
+  "portsAttributes": {
+    "8000": { "label": "Jarvis", "onAutoForward": "openBrowser" }
+  }
+}
