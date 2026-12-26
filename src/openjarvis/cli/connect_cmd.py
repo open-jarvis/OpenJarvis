@@ -70,7 +70,24 @@ def _connect_source(registry: object, source: str, path: str = "") -> None:
     connector_cls = registry.get(source)  # type: ignore[attr-defined]
     auth_type = getattr(connector_cls, "auth_type", "")
 
-    if auth_type == "filesystem":
+    if source == "outlook":
+        try:
+            instance = connector_cls()
+            if instance.is_connected():
+                console.print("[green]outlook is already connected.[/green]")
+                return
+
+            email_address = click.prompt("Outlook email address")
+            app_password = click.prompt("Outlook app password", hide_input=True)
+            instance.connect_with_credentials(email_address, app_password)
+            console.print("[green]outlook connected successfully.[/green]")
+        except Exception:  # noqa: BLE001
+            console.print(
+                "[red]Outlook connection failed. Check the email address, "
+                "app password, and IMAP access, then try again.[/red]"
+            )
+
+    elif auth_type == "filesystem":
         # Filesystem connectors (e.g. Obsidian) need a path
         if not path:
             console.print(
