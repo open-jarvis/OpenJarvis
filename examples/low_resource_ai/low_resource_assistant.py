@@ -124,7 +124,8 @@ class HybridAssistant:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Run OpenJarvis on a low-resource computer with privacy-first model routing."
+            "Run OpenJarvis on a low-resource computer with privacy-first "
+            "model routing."
         )
     )
     parser.add_argument(
@@ -136,7 +137,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-cloud",
         action="store_true",
         help=(
-            "Explicitly allow complex prompts to be sent to the configured remote model."
+            "Explicitly allow complex prompts to be sent to the configured "
+            "remote model."
         ),
     )
     parser.add_argument(
@@ -157,7 +159,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--agent",
         help=(
-            "Optional OpenJarvis agent, e.g. orchestrator. Configure tools/MCP separately."
+            "Optional OpenJarvis agent, e.g. orchestrator. Configure "
+            "tools/MCP separately."
         ),
     )
     parser.add_argument(
