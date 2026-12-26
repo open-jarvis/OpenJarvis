@@ -20,3 +20,10 @@ for _mod in ("cartesia_tts", "elevenlabs_tts", "kokoro_tts", "openai_tts"):
         importlib.import_module(f".{_mod}", __name__)
     except ImportError as _exc:
         logger.debug("Optional TTS backend %s not loaded: %s", _mod, _exc)
+
+# Optional wake word backends — each registers itself via @WakeWordRegistry.register()
+for _mod in ("wake_livekit",):
+    try:
+        importlib.import_module(f".{_mod}", __name__)
+    except ImportError as _exc:
+        logger.debug("Optional wake word backend %s not loaded: %s", _mod, _exc)

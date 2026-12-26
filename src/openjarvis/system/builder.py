@@ -456,6 +456,10 @@ class SystemBuilder:
             if not key or not ChannelRegistry.contains(key):
                 return None
             kwargs = {"bus": bus, **build_channel_kwargs(config.channel, key)}
+            if key == "voice":
+                # The voice channel resolves its STT/TTS backends and wake
+                # word settings from the full configuration.
+                kwargs["config"] = config
             return ChannelRegistry.create(key, **kwargs)
         except Exception as exc:
             logger.warning("Failed to resolve channel backend %r: %s", key, exc)

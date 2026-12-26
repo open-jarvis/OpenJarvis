@@ -1392,6 +1392,30 @@ class WhatsAppBaileysChannelConfig:
     assistant_has_own_number: bool = False
 
 
+@dataclass(slots=True)
+class VoiceChannelConfig:
+    """Per-channel config for the always-on local voice assistant.
+
+    The wake word model is a streaming ONNX file trained with the
+    ``livekit-wakeword`` CLI; detection then runs fully locally.
+    """
+
+    assistant_name: str = "Hydro"
+    wake_backend: str = "livekit"
+    wake_model_path: str = ""
+    wake_threshold: float = 0.5
+    input_device: str = ""  # sounddevice input device; empty = default
+    output_device: str = ""
+    silence_threshold: int = 500  # RMS below this -> silence
+    silence_seconds: float = 1.2  # trailing silence that ends an utterance
+    startup_timeout_seconds: float = 8.0  # abort listening if speech never starts
+    max_utterance_seconds: float = 30.0
+    preroll_seconds: float = 0.5  # audio kept from just before the detection
+    follow_up_seconds: float = 15.0  # reply window without repeating the wake word
+    acknowledgement_beep: bool = True
+    strip_wake_word: bool = True  # drop a leading wake word from the transcript
+
+
 @dataclass
 class ChannelConfig:
     """Channel messaging settings."""
@@ -1421,6 +1445,7 @@ class ChannelConfig:
     whatsapp_baileys: WhatsAppBaileysChannelConfig = field(
         default_factory=WhatsAppBaileysChannelConfig,
     )
+    voice: VoiceChannelConfig = field(default_factory=VoiceChannelConfig)
 
 
 @dataclass(slots=True)
