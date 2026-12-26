@@ -251,6 +251,7 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "cancel_scheduled_task": [Capability.SCHEDULE_CREATE],
     "channel_list": [Capability.SYSTEM_ADMIN],
     "channel_send": [Capability.CHANNEL_SEND],
+    "channel_send_document": [Capability.FILE_READ, Capability.CHANNEL_SEND],
     "channel_status": [Capability.SYSTEM_ADMIN],
     "check_permission": [Capability.MEMORY_READ],
     "code_interpreter": [Capability.CODE_EXECUTE],
