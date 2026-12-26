@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from routing import choose_route
+from examples.low_resource_ai.routing import choose_route
 
 
 def ctx(score=0.1, code=False, math=False, reasoning=False, length=20):
