@@ -18,7 +18,10 @@ except ImportError:  # respx is an optional test-only dep; MockTransport tests
 from openjarvis.core.registry import EngineRegistry
 from openjarvis.core.types import Message, Role
 from openjarvis.engine._base import EngineConnectionError
-from openjarvis.engine._openai_compat import EngineContextLengthError
+from openjarvis.engine._openai_compat import (
+    EngineContextLengthError,
+    _openai_messages_to_dicts,
+)
 from openjarvis.engine.openai_compat_engines import MLXEngine, VLLMEngine
 
 # respx-backed tests exercise the SYNC client paths (generate/list_models/health)
@@ -38,6 +41,31 @@ def _sse_transport(sse_lines: list[str]) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
+
+
+def test_openai_compatible_messages_encode_screenshot_as_image_url() -> None:
+    message = Message(
+        role=Role.USER,
+        content="What is on my screen?",
+        images=["cG5nLWJ5dGVz"],
+        metadata={"image_mime_types": ["image/jpeg"]},
+    )
+
+    payload = _openai_messages_to_dicts([message])[0]
+
+    assert payload["content"] == [
+        {"type": "text", "text": "What is on my screen?"},
+        {
+            "type": "image_url",
+            "image_url": {"url": "data:image/jpeg;base64,cG5nLWJ5dGVz"},
+        },
+    ]
+    assert "images" not in payload
+
+
+def test_openai_compatible_text_only_messages_keep_string_content() -> None:
+    payload = _openai_messages_to_dicts([Message(role=Role.USER, content="hello")])[0]
+    assert payload["content"] == "hello"
 @pytest.fixture()
 def engine() -> VLLMEngine:
     EngineRegistry.register_value("vllm", VLLMEngine)
