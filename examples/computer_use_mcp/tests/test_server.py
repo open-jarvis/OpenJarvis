@@ -26,6 +26,18 @@ def test_truthy_control_values(monkeypatch, value):
     server._require_control()
 
 
+
+def test_main_enable_control_flag_is_process_local(monkeypatch):
+    monkeypatch.delenv(server._CONTROL_ENV, raising=False)
+    monkeypatch.setattr(server.sys, "argv", ["computer-use", "--enable-control"])
+    run = MagicMock()
+    monkeypatch.setattr(server.mcp, "run", run)
+
+    server.main()
+
+    assert server.os.environ[server._CONTROL_ENV] == "1"
+    run.assert_called_once_with(transport="stdio")
+
 def test_unknown_hotkey_rejected(monkeypatch):
     monkeypatch.setenv(server._CONTROL_ENV, "1")
     with pytest.raises(ValueError, match="Shortcut is not allowed"):
