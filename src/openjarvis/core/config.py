@@ -291,6 +291,10 @@ def _available_memory_gb(hw: HardwareInfo) -> float:
     if gpu and gpu.vram_gb > 0:
         return gpu.vram_gb * max(gpu.count, 1) * 0.9
     if hw.ram_gb > 0:
+        if hw.ram_gb < 4:
+            return hw.ram_gb * 0.8
+        if hw.ram_gb == 4:
+            return 0.0
         return (hw.ram_gb - 4) * 0.8
     return 0.0
 
