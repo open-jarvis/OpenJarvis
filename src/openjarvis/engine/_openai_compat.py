@@ -27,6 +27,34 @@ from openjarvis.intelligence.model_catalog import resolve_model_id_for_engine
 logger = logging.getLogger(__name__)
 
 
+def _openai_messages_to_dicts(messages: Sequence[Message]) -> List[Dict[str, Any]]:
+    """Serialize messages with OpenAI-compatible image_url content parts."""
+    payloads = messages_to_dicts(messages)
+    for message, payload in zip(messages, payloads):
+        images = payload.pop("images", None)
+        if not images:
+            continue
+        parts: list[dict[str, Any]] = []
+        text_content = payload.get("content") or ""
+        if text_content:
+            parts.append({"type": "text", "text": text_content})
+        mime_types = message.metadata.get("image_mime_types", [])
+        for index, image_data in enumerate(images):
+            mime_type = (
+                mime_types[index]
+                if isinstance(mime_types, list)
+                and index < len(mime_types)
+                and mime_types[index] in {"image/png", "image/jpeg", "image/webp"}
+                else "image/png"
+            )
+            parts.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime_type};base64,{image_data}"},
+            })
+        payload["content"] = parts
+    return payloads
+
+
 class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
     """Base for engines that serve the OpenAI ``/v1/chat/completions`` API."""
 
