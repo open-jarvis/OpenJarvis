@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Run OpenJarvis on weak hardware with explicit local/cloud model routing.
 
-See the example README for local, cloud, and LAN inference commands.
+The default remote gateway is FreeLLMAPI (OpenAI-compatible). See the example
+README for local, FreeLLMAPI, and LAN inference setup.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -17,11 +19,12 @@ except ImportError:  # direct execution as a script from this folder
     from routing import choose_route
 
 DEFAULT_LOCAL_MODEL = "qwen3.5:2b"
-DEFAULT_CLOUD_MODEL = "gpt-5-mini"
+DEFAULT_CLOUD_MODEL = "auto"
+DEFAULT_CLOUD_ENGINE = "freellmapi"
 
 
 class HybridAssistant:
-    """Lazy local/cloud Jarvis clients; only the selected engine is initialized."""
+    """Lazy local/remote Jarvis clients; only the selected engine is initialized."""
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -30,6 +33,14 @@ class HybridAssistant:
     def _client(self, route: str) -> Any:
         if route in self._clients:
             return self._clients[route]
+
+        engine = self.args.local_engine if route == "local" else self.args.cloud_engine
+        if route == "cloud" and engine == "freellmapi":
+            if not os.environ.get("FREELLMAPI_API_KEY"):
+                raise RuntimeError(
+                    "FREELLMAPI_API_KEY is missing. Copy the unified API key "
+                    "from your FreeLLMAPI dashboard into the environment."
+                )
 
         try:
             from openjarvis import Jarvis
@@ -40,7 +51,6 @@ class HybridAssistant:
                 "after syncing dependencies."
             ) from exc
 
-        engine = self.args.local_engine if route == "local" else self.args.cloud_engine
         model = self.args.local_model if route == "local" else self.args.cloud_model
         kwargs: dict[str, Any] = {"engine_key": engine, "model": model}
         if self.args.config:
@@ -66,6 +76,7 @@ class HybridAssistant:
                         "reason": decision.reason,
                         "complexity_score": round(decision.complexity_score, 3),
                         "local_model": self.args.local_model,
+                        "cloud_engine": self.args.cloud_engine,
                         "cloud_model": (
                             self.args.cloud_model if self.args.allow_cloud else None
                         ),
@@ -79,7 +90,7 @@ class HybridAssistant:
         try:
             return self._ask_on_route(query, decision.route)
         except Exception:
-            # Fallback can only move an already-authorized cloud request down
+            # Fallback can only move an already-authorized remote request down
             # to the local engine. A local-only request is never escalated.
             if decision.route != "cloud" or not self.args.fallback_local:
                 raise
@@ -125,7 +136,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Run OpenJarvis on a low-resource computer with privacy-first "
-            "model routing."
+            "local/remote model routing."
         )
     )
     parser.add_argument(
@@ -145,13 +156,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--fallback-local",
         action="store_true",
         help=(
-            "If an authorized cloud request fails, retry locally. "
-            "Never escalates local to cloud."
+            "If an authorized remote request fails, retry locally. "
+            "Never escalates local to remote."
         ),
     )
     parser.add_argument("--local-engine", default="ollama")
     parser.add_argument("--local-model", default=DEFAULT_LOCAL_MODEL)
-    parser.add_argument("--cloud-engine", default="cloud")
+    parser.add_argument("--cloud-engine", default=DEFAULT_CLOUD_ENGINE)
     parser.add_argument("--cloud-model", default=DEFAULT_CLOUD_MODEL)
     parser.add_argument("--local-max-tokens", type=int, default=384)
     parser.add_argument("--cloud-max-tokens", type=int, default=1024)
