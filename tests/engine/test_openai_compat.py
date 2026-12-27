@@ -42,7 +42,6 @@ def _sse_transport(sse_lines: list[str]) -> httpx.MockTransport:
 
 
 
-
 def test_openai_compatible_messages_encode_screenshot_as_image_url() -> None:
     message = Message(
         role=Role.USER,
@@ -66,6 +65,8 @@ def test_openai_compatible_messages_encode_screenshot_as_image_url() -> None:
 def test_openai_compatible_text_only_messages_keep_string_content() -> None:
     payload = _openai_messages_to_dicts([Message(role=Role.USER, content="hello")])[0]
     assert payload["content"] == "hello"
+
+
 @pytest.fixture()
 def engine() -> VLLMEngine:
     EngineRegistry.register_value("vllm", VLLMEngine)
