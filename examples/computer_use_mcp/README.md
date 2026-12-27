@@ -1,6 +1,6 @@
 # OpenJarvis Computer Use (optional MCP example)
 
-This folder adds an opt-in local desktop-control MCP server for native Windows. It is launched by OpenJarvis through the existing external MCP integration; it does not patch the OpenJarvis agent runtime.
+This folder adds an opt-in local desktop-control MCP server for native Windows. The OpenJarvis chat command can attach it automatically using the existing MCP integration.
 
 ## Tools
 
@@ -39,6 +39,30 @@ Recommended: give the example its own environment so its MCP and desktop depende
 cd .\examples\computer_use_mcp
 uv sync
 ~~~
+
+## Use directly from OpenJarvis chat
+
+From the OpenJarvis repository root, install the optional computer-use environment:
+
+~~~powershell
+uv sync --project .\examples\computer_use_mcp
+~~~
+
+Start chat with screen inspection enabled (screenshots and window-title reads ask for approval):
+
+~~~powershell
+uv run jarvis chat --engine freellmapi --model auto --computer-use
+~~~
+
+To also enable mouse and keyboard tools, which ask for approval before every action:
+
+~~~powershell
+uv run jarvis chat --engine freellmapi --model auto --computer-control
+~~~
+
+The --computer-control option automatically enables --computer-use. The server receives its input opt-in only in its own process; other MCP servers are not given this flag.
+
+The selected FreeLLMAPI model must support image input for screenshot analysis. A model that only accepts text can still use the other tools but will not understand screenshots.
 
 Alternatively, install it into an existing OpenJarvis source-checkout environment:
 
