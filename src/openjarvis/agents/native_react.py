@@ -255,6 +255,17 @@ class NativeReActAgent(ToolUsingAgent):
 
         # Build system prompt with rich tool descriptions
         tool_desc = build_tool_descriptions(self._tools)
+        if any(tool.spec.name.startswith("computer_") for tool in self._tools):
+            tool_desc += (
+                "\n\n## Desktop interaction rules\n"
+                "When the user asks about the current desktop or a GUI task, "
+                "use computer_screenshot before deciding what is on screen. "
+                "Use the returned image to identify the relevant window and controls; "
+                "never guess screen coordinates from memory. After each navigation "
+                "or click that may change the view, capture a fresh screenshot before "
+                "choosing the next action. Only use the exposed computer_* tools. "
+                "Do not claim an action succeeded unless the tool reports success."
+            )
         # Plan 2B I3: render optimized few-shot skill examples as a section
         # before the tool descriptions. Empty string when not present.
         if self._skill_few_shot_examples:
