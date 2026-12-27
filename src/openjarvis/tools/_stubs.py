@@ -578,6 +578,10 @@ class ToolExecutor:
         for key, value in metadata.items():
             if not isinstance(key, str):
                 continue
+            # Screenshot bytes are forwarded directly to the vision model from
+            # ToolResult, but must not be copied into audit/event payloads.
+            if key in {"images", "image_mime_types"}:
+                continue
             try:
                 json.dumps(value)
             except (TypeError, ValueError):
