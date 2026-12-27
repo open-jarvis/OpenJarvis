@@ -136,6 +136,7 @@ class TestCloudEngineEmptyChoices:
             ("gpt-4o", "_openai_client", "OpenAI"),
             ("openrouter/test-model", "_openrouter_client", "OpenRouter"),
             ("atlascloud/openai/gpt-4.1-mini", "_atlascloud_client", "Atlas Cloud"),
+            ("martllm/deepseek/deepseek-v4.1-flash", "_martllm_client", "MartLLM"),
             ("MiniMax-M3", "_minimax_client", "MiniMax"),
             ("deepseek-v4-flash", "_deepseek_client", "DeepSeek"),
         ],
@@ -746,6 +747,7 @@ class TestOpenAICompatGatewayToolCallShape:
         [
             ("openrouter/nvidia/nemotron-3-ultra-550b-a55b:free", "_openrouter_client"),
             ("atlascloud/openai/gpt-4.1-mini", "_atlascloud_client"),
+            ("martllm/deepseek/deepseek-v4.1-flash", "_martllm_client"),
         ],
     )
     @pytest.mark.parametrize("n_calls", [0, 1, 2])
@@ -806,6 +808,7 @@ class TestOpenAICompatGatewayToolCallShape:
         [
             ("openrouter/test-model", "_openrouter_client"),
             ("atlascloud/test-model", "_atlascloud_client"),
+            ("martllm/test-model", "_martllm_client"),
         ],
     )
     def test_agent_executes_gateway_tool_call(self, monkeypatch, model, client_attr):

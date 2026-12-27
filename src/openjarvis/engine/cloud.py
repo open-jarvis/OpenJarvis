@@ -1,6 +1,7 @@
 """Cloud inference engine.
 
-OpenAI, Anthropic, Google, MiniMax, DeepSeek, and Atlas Cloud API backends.
+OpenAI, Anthropic, Google, MiniMax, DeepSeek, Atlas Cloud, and MartLLM API
+backends.
 """
 
 from __future__ import annotations
@@ -68,6 +69,17 @@ PRICING: Dict[str, tuple[float, float]] = {
     "atlascloud/zai-org/GLM-4.6": (0.60, 2.20),
     "atlascloud/moonshotai/kimi-k2.5": (0.49, 2.50),
     "atlascloud/minimaxai/minimax-m2.5": (0.295, 1.20),
+    # MartLLM — an aggregator like Atlas Cloud, so keys carry the "martllm/"
+    # routing prefix. Rates are USD per 1M tokens, read from the gateway's own
+    # catalog on 2026-12-27: GET https://api.martllm.com/v1/models returns
+    # pricing.input_usd / pricing.output_usd (the cheapest live offer at that
+    # moment, which moves with sellers; the catalog lists 380+ more models).
+    "martllm/deepseek/deepseek-v4.1-flash": (0.003623, 0.013455),
+    "martllm/deepseek/deepseek-v4-flash": (0.004875, 0.010125),
+    "martllm/google/gemini-3.1-flash-lite": (0.00525, 0.0315),
+    "martllm/moonshotai/kimi-k2.5": (0.00675, 0.03375),
+    "martllm/z-ai/glm-5.3": (0.079625, 0.30625),
+    "martllm/openai/gpt-5.4-mini": (0.084375, 0.50625),
 }
 
 _MINIMAX_M3_LONG_CONTEXT_THRESHOLD = 512_000
@@ -149,6 +161,20 @@ _ATLASCLOUD_POPULAR = [
     "atlascloud/minimaxai/minimax-m2.5",
 ]
 
+# MartLLM models — prefixed with "martllm/" so they can be identified.
+# MartLLM is an OpenAI-compatible marketplace whose own model IDs are already
+# "vendor/model"; the prefix keeps "martllm/anthropic/claude-*" from being
+# routed to the Anthropic SDK. Any ID from GET /v1/models works as
+# "martllm/<id>".
+_MARTLLM_POPULAR = [
+    "martllm/deepseek/deepseek-v4.1-flash",
+    "martllm/deepseek/deepseek-v4-flash",
+    "martllm/google/gemini-3.1-flash-lite",
+    "martllm/moonshotai/kimi-k2.5",
+    "martllm/z-ai/glm-5.3",
+    "martllm/openai/gpt-5.4-mini",
+]
+
 # Codex models — prefixed with "codex/" for ChatGPT Plus/Pro subscribers.
 # Uses the Responses API at chatgpt.com, not the standard OpenAI API.
 _CODEX_MODELS = [
@@ -176,6 +202,10 @@ def _is_atlascloud_model(model: str) -> bool:
     return model.startswith("atlascloud/")
 
 
+def _is_martllm_model(model: str) -> bool:
+    return model.startswith("martllm/")
+
+
 def _is_codex_model(model: str) -> bool:
     return model.startswith("codex/")
 
@@ -187,6 +217,7 @@ def _is_anthropic_model(model: str) -> bool:
         "claude" in model.lower()
         and not _is_openrouter_model(model)
         and not _is_atlascloud_model(model)
+        and not _is_martllm_model(model)
     )
 
 
@@ -195,6 +226,7 @@ def _is_google_model(model: str) -> bool:
         "gemini" in model.lower()
         and not _is_openrouter_model(model)
         and not _is_atlascloud_model(model)
+        and not _is_martllm_model(model)
     )
 
 
@@ -410,8 +442,8 @@ def _convert_tools_to_google(
 
 @EngineRegistry.register("cloud")
 class CloudEngine(InferenceEngine):
-    """Cloud inference via OpenAI, Anthropic, Google, MiniMax, DeepSeek, and
-    Atlas Cloud SDKs."""
+    """Cloud inference via OpenAI, Anthropic, Google, MiniMax, DeepSeek, Atlas
+    Cloud, and MartLLM SDKs."""
 
     engine_id = "cloud"
     is_cloud = True
@@ -422,6 +454,7 @@ class CloudEngine(InferenceEngine):
         self._google_client: Any = None
         self._openrouter_client: Any = None
         self._atlascloud_client: Any = None
+        self._martllm_client: Any = None
         self._minimax_client: Any = None
         self._deepseek_client: Any = None
         self._codex_client: Any = None
@@ -473,6 +506,17 @@ class CloudEngine(InferenceEngine):
                 self._atlascloud_client = openai.OpenAI(
                     base_url="https://api.atlascloud.ai/v1",
                     api_key=atlascloud_key,
+                )
+            except ImportError:
+                pass
+        martllm_key = os.environ.get("MARTLLM_API_KEY")
+        if martllm_key:
+            try:
+                import openai
+
+                self._martllm_client = openai.OpenAI(
+                    base_url="https://api.martllm.com/v1",
+                    api_key=martllm_key,
                 )
             except ImportError:
                 pass
@@ -1159,6 +1203,73 @@ class CloudEngine(InferenceEngine):
             ]
         return result
 
+    def _generate_martllm(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        if self._martllm_client is None:
+            raise EngineConnectionError(
+                "MartLLM client not available — set MARTLLM_API_KEY"
+            )
+        # Strip the "martllm/" prefix to get the gateway's own model ID.
+        actual_model = model.removeprefix("martllm/")
+        create_kwargs: Dict[str, Any] = {
+            "model": actual_model,
+            "messages": messages_to_dicts(messages),
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        # MartLLM is OpenAI-compatible: response_format, tools and
+        # tool_choice all pass straight through.
+        response_format = kwargs.pop("response_format", None)
+        if response_format is not None:
+            create_kwargs["response_format"] = response_format
+        tools = kwargs.pop("tools", None)
+        if tools:
+            create_kwargs["tools"] = tools
+        tool_choice = kwargs.pop("tool_choice", None)
+        if tool_choice is not None:
+            create_kwargs["tool_choice"] = tool_choice
+        t0 = time.monotonic()
+        resp = _chat_completion_with_temperature_retry(
+            self._martllm_client, create_kwargs
+        )
+        elapsed = time.monotonic() - t0
+        choice = _first_choice_or_raise(resp, provider="MartLLM", model=actual_model)
+        usage = resp.usage
+        prompt_tokens = usage.prompt_tokens if usage else 0
+        completion_tokens = usage.completion_tokens if usage else 0
+        result: Dict[str, Any] = {
+            "content": choice.message.content or "",
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": (usage.total_tokens if usage else 0),
+            },
+            "model": resp.model,
+            "finish_reason": choice.finish_reason or "stop",
+            # Cost is keyed on the prefixed ID so PRICING stays unambiguous
+            # between "martllm/minimaxai/minimax-m2.5" and MiniMax direct.
+            "cost_usd": estimate_cost(model, prompt_tokens, completion_tokens),
+            "ttft": elapsed,
+        }
+        if getattr(choice.message, "tool_calls", None):
+            # Flat shape, like the other engines: agents read tc["name"].
+            result["tool_calls"] = [
+                {
+                    "id": tc.id,
+                    "name": tc.function.name,
+                    "arguments": tc.function.arguments,
+                }
+                for tc in choice.message.tool_calls
+            ]
+        return result
+
     def _generate_minimax(
         self,
         messages: Sequence[Message],
@@ -1287,6 +1398,8 @@ class CloudEngine(InferenceEngine):
             return self._generate_openrouter(messages, **kw)
         if _is_atlascloud_model(model):
             return self._generate_atlascloud(messages, **kw)
+        if _is_martllm_model(model):
+            return self._generate_martllm(messages, **kw)
         if _is_minimax_model(model):
             return self._generate_minimax(messages, **kw)
         if _is_deepseek_model(model):
@@ -1320,6 +1433,9 @@ class CloudEngine(InferenceEngine):
                 yield token
         elif _is_atlascloud_model(model):
             async for token in self._stream_atlascloud(messages, **kw):
+                yield token
+        elif _is_martllm_model(model):
+            async for token in self._stream_martllm(messages, **kw):
                 yield token
         elif _is_minimax_model(model):
             async for token in self._stream_minimax(messages, **kw):
@@ -1713,6 +1829,40 @@ class CloudEngine(InferenceEngine):
             if delta and delta.content:
                 yield delta.content
 
+    async def _stream_martllm(
+        self,
+        messages: Sequence[Message],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+        **kwargs: Any,
+    ) -> AsyncIterator[str]:
+        if self._martllm_client is None:
+            raise EngineConnectionError("MartLLM client not available")
+        actual_model = model.removeprefix("martllm/")
+        create_kwargs: Dict[str, Any] = {
+            "model": actual_model,
+            "messages": messages_to_dicts(messages),
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "stream": True,
+        }
+        # Forward tools / tool_choice (MartLLM is OpenAI-compatible).
+        tools = kwargs.pop("tools", None)
+        if tools:
+            create_kwargs["tools"] = tools
+        tool_choice = kwargs.pop("tool_choice", None)
+        if tool_choice is not None:
+            create_kwargs["tool_choice"] = tool_choice
+        resp = _chat_completion_with_temperature_retry(
+            self._martllm_client, create_kwargs
+        )
+        for chunk in resp:
+            delta = chunk.choices[0].delta if chunk.choices else None
+            if delta and delta.content:
+                yield delta.content
+
     async def _stream_minimax(
         self,
         messages: Sequence[Message],
@@ -1780,7 +1930,8 @@ class CloudEngine(InferenceEngine):
     ) -> AsyncIterator[StreamChunk]:
         """Yield StreamChunks from an OpenAI-compatible streaming response.
 
-        Works for OpenAI, OpenRouter, Atlas Cloud, MiniMax, DeepSeek, and Codex.
+        Works for OpenAI, OpenRouter, Atlas Cloud, MartLLM, MiniMax, DeepSeek, and
+        Codex.
         """
         if _is_codex_model(model):
             # Codex uses Responses API — fall back to base stream_full wrapper
@@ -1812,6 +1963,18 @@ class CloudEngine(InferenceEngine):
                 raise EngineConnectionError("Atlas Cloud client not available")
             create_kwargs = {
                 "model": model.removeprefix("atlascloud/"),
+                "messages": messages_to_dicts(messages),
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "stream": True,
+                **kwargs,
+            }
+        elif _is_martllm_model(model):
+            client = self._martllm_client
+            if client is None:
+                raise EngineConnectionError("MartLLM client not available")
+            create_kwargs = {
+                "model": model.removeprefix("martllm/"),
                 "messages": messages_to_dicts(messages),
                 "max_tokens": max_tokens,
                 "temperature": temperature,
@@ -2012,6 +2175,8 @@ class CloudEngine(InferenceEngine):
             models.extend(_OPENROUTER_POPULAR)
         if self._atlascloud_client is not None:
             models.extend(_ATLASCLOUD_POPULAR)
+        if self._martllm_client is not None:
+            models.extend(_MARTLLM_POPULAR)
         if self._minimax_client is not None:
             models.extend(_MINIMAX_MODELS)
         if self._deepseek_client is not None:
@@ -2039,6 +2204,8 @@ class CloudEngine(InferenceEngine):
             return self._openrouter_client
         if _is_atlascloud_model(model):
             return self._atlascloud_client
+        if _is_martllm_model(model):
+            return self._martllm_client
         if _is_minimax_model(model):
             return self._minimax_client
         if _is_deepseek_model(model):
@@ -2071,6 +2238,7 @@ class CloudEngine(InferenceEngine):
             or self._google_client is not None
             or self._openrouter_client is not None
             or self._atlascloud_client is not None
+            or self._martllm_client is not None
             or self._minimax_client is not None
             or self._deepseek_client is not None
             or self._codex_client is not None
@@ -2095,6 +2263,10 @@ class CloudEngine(InferenceEngine):
             if hasattr(self._atlascloud_client, "close"):
                 self._atlascloud_client.close()
             self._atlascloud_client = None
+        if self._martllm_client is not None:
+            if hasattr(self._martllm_client, "close"):
+                self._martllm_client.close()
+            self._martllm_client = None
         if self._minimax_client is not None:
             if hasattr(self._minimax_client, "close"):
                 self._minimax_client.close()

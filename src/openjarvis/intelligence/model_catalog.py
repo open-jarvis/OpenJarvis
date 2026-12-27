@@ -1076,6 +1076,105 @@ BUILTIN_MODELS: List[ModelSpec] = [
         },
     ),
     # -----------------------------------------------------------------------
+    # Cloud models — MartLLM (OpenAI-compatible marketplace)
+    #
+    # IDs carry the "martllm/" routing prefix the cloud engine dispatches on.
+    # Context lengths and prices are MartLLM's own, read from
+    # GET https://api.martllm.com/v1/models on 2026-12-27 (context_length, and
+    # pricing.input_usd / pricing.output_usd per 1M tokens; those are the
+    # cheapest live offer and move with sellers).
+    # -----------------------------------------------------------------------
+    ModelSpec(
+        model_id="martllm/deepseek/deepseek-v4.1-flash",
+        name="DeepSeek V4.1 Flash (MartLLM)",
+        parameter_count_b=0.0,
+        context_length=1048576,
+        supported_engines=("cloud",),
+        provider="martllm",
+        requires_api_key=True,
+        metadata={
+            "architecture": "proprietary",
+            "pricing_input": 0.003623,
+            "pricing_output": 0.013455,
+            "url": "https://martllm.com/models/deepseek/deepseek-v4.1-flash",
+        },
+    ),
+    ModelSpec(
+        model_id="martllm/deepseek/deepseek-v4-flash",
+        name="DeepSeek V4 Flash (MartLLM)",
+        parameter_count_b=0.0,
+        context_length=1000000,
+        supported_engines=("cloud",),
+        provider="martllm",
+        requires_api_key=True,
+        metadata={
+            "architecture": "proprietary",
+            "pricing_input": 0.004875,
+            "pricing_output": 0.010125,
+            "url": "https://martllm.com/models/deepseek/deepseek-v4-flash",
+        },
+    ),
+    ModelSpec(
+        model_id="martllm/google/gemini-3.1-flash-lite",
+        name="Gemini 3.1 Flash Lite (MartLLM)",
+        parameter_count_b=0.0,
+        context_length=1048576,
+        supported_engines=("cloud",),
+        provider="martllm",
+        requires_api_key=True,
+        metadata={
+            "architecture": "proprietary",
+            "pricing_input": 0.00525,
+            "pricing_output": 0.0315,
+            "url": "https://martllm.com/models/google/gemini-3.1-flash-lite",
+        },
+    ),
+    ModelSpec(
+        model_id="martllm/moonshotai/kimi-k2.5",
+        name="Kimi K2.5 (MartLLM)",
+        parameter_count_b=0.0,
+        context_length=256000,
+        supported_engines=("cloud",),
+        provider="martllm",
+        requires_api_key=True,
+        metadata={
+            "architecture": "proprietary",
+            "pricing_input": 0.00675,
+            "pricing_output": 0.03375,
+            "url": "https://martllm.com/models/moonshotai/kimi-k2.5",
+        },
+    ),
+    ModelSpec(
+        model_id="martllm/z-ai/glm-5.3",
+        name="GLM 5.3 (MartLLM)",
+        parameter_count_b=0.0,
+        context_length=1000000,
+        supported_engines=("cloud",),
+        provider="martllm",
+        requires_api_key=True,
+        metadata={
+            "architecture": "proprietary",
+            "pricing_input": 0.079625,
+            "pricing_output": 0.30625,
+            "url": "https://martllm.com/models/z-ai/glm-5.3",
+        },
+    ),
+    ModelSpec(
+        model_id="martllm/openai/gpt-5.4-mini",
+        name="GPT-5.4 Mini (MartLLM)",
+        parameter_count_b=0.0,
+        context_length=400000,
+        supported_engines=("cloud",),
+        provider="martllm",
+        requires_api_key=True,
+        metadata={
+            "architecture": "proprietary",
+            "pricing_input": 0.084375,
+            "pricing_output": 0.50625,
+            "url": "https://martllm.com/models/openai/gpt-5.4-mini",
+        },
+    ),
+    # -----------------------------------------------------------------------
     # Cloud models — Google
     # -----------------------------------------------------------------------
     ModelSpec(
