@@ -63,7 +63,6 @@ def _load_mcp_tools(
     return new_tools, mcp_clients
 
 
-
 def _configure_computer_use(config, *, include_control: bool) -> list[str]:
     """Register the bundled Windows computer-use MCP server for this chat."""
     repo_root = Path(__file__).resolve().parents[3]
@@ -90,7 +89,9 @@ def _configure_computer_use(config, *, include_control: bool) -> list[str]:
     from openjarvis.core.config import resolve_mcp_servers
 
     existing = resolve_mcp_servers(config.tools.mcp.servers or "", config._config_dir)
-    existing = [item for item in existing if item.get("name") != "openjarvis-computer-use"]
+    existing = [
+        item for item in existing if item.get("name") != "openjarvis-computer-use"
+    ]
     existing.append(server)
     config.tools.mcp.enabled = True
     config.tools.mcp.servers = json.dumps(existing)
@@ -115,6 +116,7 @@ def _configure_computer_use(config, *, include_control: bool) -> list[str]:
         "computer_open_application",
     ]
     return read_tools + (control_tools if include_control else [])
+
 
 def _close_mcp_clients(clients: list) -> None:
     for client in clients:
@@ -346,7 +348,9 @@ def chat(
                         getattr(config.agent, "tools", None),
                     )
                     if computer_use:
-                        tool_names_list = list(dict.fromkeys([*tool_names_list, *computer_tools]))
+                        tool_names_list = list(
+                            dict.fromkeys([*tool_names_list, *computer_tools])
+                        )
                     tool_instances = []
                     if tool_names_list:
                         import openjarvis.tools  # noqa: F401 — trigger registration
