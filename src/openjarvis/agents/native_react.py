@@ -21,6 +21,29 @@ from openjarvis.core.types import Message, Role, ToolCall, ToolResult, _message_
 from openjarvis.engine._stubs import InferenceEngine
 from openjarvis.tools._stubs import BaseTool, build_tool_descriptions
 
+def _tool_observation_message(tool_result: ToolResult) -> Message:
+    """Build a ReAct observation and preserve any image content returned by a tool."""
+    metadata = getattr(tool_result, "metadata", {}) or {}
+    images = metadata.get("images")
+    mime_types = metadata.get("image_mime_types")
+    if not isinstance(images, list):
+        images = []
+    safe_images = [value for value in images if isinstance(value, str) and value]
+    safe_mimes = (
+        [value if isinstance(value, str) else "image/png" for value in mime_types]
+        if isinstance(mime_types, list)
+        else []
+    )
+    if len(safe_mimes) < len(safe_images):
+        safe_mimes.extend(["image/png"] * (len(safe_images) - len(safe_mimes)))
+    return Message(
+        role=Role.USER,
+        content=f"Observation: {tool_result.content}",
+        images=safe_images or None,
+        metadata={"image_mime_types": safe_mimes[:len(safe_images)]} if safe_images else {},
+    )
+
+
 REACT_SYSTEM_PROMPT = """\
 You are a ReAct agent. For each step, respond with exactly one of:
 
@@ -345,15 +368,13 @@ class NativeReActAgent(ToolUsingAgent):
                         success=False,
                     )
                     all_tool_results.append(tool_result)
-                    observation = f"Observation: {tool_result.content}"
-                    messages.append(Message(role=Role.USER, content=observation))
+                    messages.append(_tool_observation_message(tool_result))
                     continue
 
             tool_result = self._executor.execute(tool_call)
             all_tool_results.append(tool_result)
 
-            observation = f"Observation: {tool_result.content}"
-            messages.append(Message(role=Role.USER, content=observation))
+            messages.append(_tool_observation_message(tool_result))
 
         # Max turns exceeded
         msg_dicts = [_message_to_dict(m) for m in messages]
