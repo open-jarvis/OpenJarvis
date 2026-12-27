@@ -73,6 +73,41 @@ def engine() -> VLLMEngine:
     return VLLMEngine(host="http://testhost:8000")
 
 
+
+def test_generate_sends_screenshot_as_openai_image_url() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "I can see the screen."}}]},
+        )
+
+    engine = VLLMEngine(host="http://testhost:8000")
+    engine._client.close()
+    engine._client = httpx.Client(
+        base_url="http://testhost:8000", transport=httpx.MockTransport(handler)
+    )
+    message = Message(
+        role=Role.USER,
+        content="Describe this screen.",
+        images=["cG5nLWJ5dGVz"],
+        metadata={"image_mime_types": ["image/png"]},
+    )
+    try:
+        result = engine.generate([message], model="vision-model")
+    finally:
+        engine.close()
+
+    assert result["content"] == "I can see the screen."
+    assert seen["messages"][0]["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,cG5nLWJ5dGVz"},
+    }
+    assert "images" not in seen["messages"][0]
+
+
 class TestEngineModelIdResolution:
     def test_generate_resolves_mlx_model_id(self) -> None:
         seen: dict = {}
