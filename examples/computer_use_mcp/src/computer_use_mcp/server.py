@@ -334,7 +334,9 @@ def main() -> None:
     """Run the MCP server over stdio for OpenJarvis discovery."""
     import argparse
 
-    parser = argparse.ArgumentParser(description="OpenJarvis Windows Computer Use MCP server")
+    parser = argparse.ArgumentParser(
+        description="OpenJarvis Windows Computer Use MCP server"
+    )
     parser.add_argument(
         "--enable-control",
         action="store_true",
