@@ -69,7 +69,8 @@ def _configure_computer_use(config, *, include_control: bool) -> list[str]:
     example_dir = repo_root / "examples" / "computer_use_mcp"
     if not (example_dir / "pyproject.toml").is_file():
         raise click.ClickException(
-            "Computer Use example not found. Run this from the OpenJarvis source checkout."
+            "Computer Use example not found. Run this from the "
+            "OpenJarvis source checkout."
         )
 
     uv = shutil.which("uv") or "uv"
@@ -180,7 +181,10 @@ def _read_input(prompt: str = "You> ") -> Optional[str]:
     "computer_use",
     is_flag=True,
     default=False,
-    help="Connect screen-inspection tools to this chat (screenshots require confirmation).",
+    help=(
+        "Connect screen-inspection tools to this chat "
+        "(screenshots require confirmation)."
+    ),
 )
 @click.option(
     "--computer-control",
@@ -330,7 +334,8 @@ def chat(
             _AgentRegistry.get(agent_key), "accepts_tools", False
         ):
             raise click.UsageError(
-                "--computer-use requires a tool-capable agent, such as native_react or orchestrator."
+                "--computer-use requires a tool-capable agent, such as "
+                "native_react or orchestrator."
             )
     if agent_key and agent_key != "none":
         try:
