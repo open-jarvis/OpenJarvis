@@ -80,12 +80,21 @@ class MCPToolAdapter(BaseTool):
                     continue
 
                 data = part.get("data")
-                mime_type = str(part.get("mimeType") or part.get("mime_type") or "").lower()
+                mime_type = str(
+                    part.get("mimeType") or part.get("mime_type") or ""
+                ).lower()
                 if mime_type not in _ALLOWED_IMAGE_MIME_TYPES:
-                    text_parts.append(f"[Skipped MCP image with unsupported MIME type: {mime_type or 'unknown'}]")
+                    text_parts.append(
+                        "[Skipped MCP image with unsupported MIME type: "
+                        f"{mime_type or 'unknown'}]"
+                    )
                     continue
-                if not isinstance(data, str) or len(data) > ((_MAX_IMAGE_BYTES * 4 // 3) + 8):
-                    text_parts.append("[Skipped MCP image: invalid or oversized image data]")
+                if not isinstance(data, str) or len(data) > (
+                    (_MAX_IMAGE_BYTES * 4 // 3) + 8
+                ):
+                    text_parts.append(
+                        "[Skipped MCP image: invalid or oversized image data]"
+                    )
                     continue
                 try:
                     decoded = base64.b64decode(data, validate=True)
@@ -93,7 +102,9 @@ class MCPToolAdapter(BaseTool):
                     text_parts.append("[Skipped MCP image: invalid base64 data]")
                     continue
                 if not decoded or len(decoded) > _MAX_IMAGE_BYTES:
-                    text_parts.append("[Skipped MCP image: image exceeds the 12 MiB limit]")
+                    text_parts.append(
+                        "[Skipped MCP image: image exceeds the 12 MiB limit]"
+                    )
                     continue
                 images.append(data)
                 image_mime_types.append(mime_type)
@@ -104,7 +115,9 @@ class MCPToolAdapter(BaseTool):
                     "images": images,
                     "image_mime_types": image_mime_types,
                 }
-                text_parts.append(f"[Attached {len(images)} screenshot image(s) for visual analysis.]")
+                text_parts.append(
+                    f"[Attached {len(images)} screenshot image(s) for visual analysis.]"
+                )
             return ToolResult(
                 tool_name=self._spec.name,
                 content="\n".join(text_parts),
