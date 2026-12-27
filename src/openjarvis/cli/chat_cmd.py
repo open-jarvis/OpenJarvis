@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import shutil
 import sys
+from pathlib import Path
 from typing import List, Optional
 
 import click
@@ -30,7 +34,12 @@ def _safe_rich_label(value: object) -> str:
 
 
 def _load_mcp_tools(
-    config, tool_names: List[str], existing: list, console: Console
+    config,
+    tool_names: List[str],
+    existing: list,
+    console: Console,
+    *,
+    computer_control: bool = False,
 ) -> tuple[list, list]:
     """Load external MCP tools for chat the same way ``ask``/``serve`` do.
 
@@ -38,7 +47,11 @@ def _load_mcp_tools(
     the session and close them on exit.  Never fatal: chat keeps working with
     its built-in tools when an MCP server is unreachable.
     """
+    previous_control_flag = os.environ.get("OPENJARVIS_COMPUTER_CONTROL")
     try:
+        if computer_control:
+            # The stdio server inherits this environment when it is spawned.
+            os.environ["OPENJARVIS_COMPUTER_CONTROL"] = "1"
         from openjarvis.mcp.loader import load_mcp_tools_from_config
 
         mcp_tools, mcp_clients = load_mcp_tools_from_config(
@@ -49,6 +62,11 @@ def _load_mcp_tools(
     except Exception as exc:
         console.print(f"[yellow]MCP tools unavailable: {escape(str(exc))}[/yellow]")
         return [], []
+    finally:
+        if previous_control_flag is None:
+            os.environ.pop("OPENJARVIS_COMPUTER_CONTROL", None)
+        else:
+            os.environ["OPENJARVIS_COMPUTER_CONTROL"] = previous_control_flag
 
     # A built-in tool always wins over an MCP tool with the same name.
     names = {tool.spec.name for tool in existing}
@@ -59,6 +77,59 @@ def _load_mcp_tools(
             new_tools.append(tool)
     return new_tools, mcp_clients
 
+
+
+def _configure_computer_use(config, *, include_control: bool) -> list[str]:
+    """Register the bundled Windows computer-use MCP server for this chat."""
+    repo_root = Path(__file__).resolve().parents[3]
+    example_dir = repo_root / "examples" / "computer_use_mcp"
+    if not (example_dir / "pyproject.toml").is_file():
+        raise click.ClickException(
+            "Computer Use example not found. Run this from the OpenJarvis source checkout."
+        )
+
+    uv = shutil.which("uv") or "uv"
+    server = {
+        "name": "openjarvis-computer-use",
+        "command": uv,
+        "args": [
+            "--directory",
+            str(example_dir),
+            "run",
+            "python",
+            "-m",
+            "computer_use_mcp.server",
+        ],
+    }
+
+    from openjarvis.core.config import resolve_mcp_servers
+
+    existing = resolve_mcp_servers(config.tools.mcp.servers or "", config._config_dir)
+    existing = [item for item in existing if item.get("name") != "openjarvis-computer-use"]
+    existing.append(server)
+    config.tools.mcp.enabled = True
+    config.tools.mcp.servers = json.dumps(existing)
+
+    read_tools = [
+        "computer_status",
+        "computer_screenshot",
+        "computer_screenshot_region",
+        "computer_pointer_position",
+        "computer_wait",
+        "computer_list_windows",
+    ]
+    control_tools = [
+        "computer_click",
+        "computer_move_mouse",
+        "computer_drag",
+        "computer_focus_window",
+        "computer_type_text",
+        "computer_press_key",
+        "computer_hotkey",
+        "computer_scroll",
+        "computer_open_application",
+    ]
+    return read_tools + (control_tools if include_control else [])
 
 def _close_mcp_clients(clients: list) -> None:
     for client in clients:
@@ -117,6 +188,20 @@ def _read_input(prompt: str = "You> ") -> Optional[str]:
     default=False,
     help="Enable voice I/O: mic input with silence detection + TTS response playback.",
 )
+@click.option(
+    "--computer-use",
+    "computer_use",
+    is_flag=True,
+    default=False,
+    help="Connect screen-inspection tools to this chat (screenshots require confirmation).",
+)
+@click.option(
+    "--computer-control",
+    "computer_control",
+    is_flag=True,
+    default=False,
+    help="Also allow confirmed mouse and keyboard actions (implies --computer-use).",
+)
 @runtime_cli_options
 def chat(
     engine_key: str | None,
@@ -127,6 +212,8 @@ def chat(
     system_prompt: str | None,
     persona_name: str | None,
     voice_mode: bool,
+    computer_use: bool,
+    computer_control: bool,
     num_ctx: int | None,
     num_gpu: int | None,
     skip_runtime_panel: bool,
@@ -152,6 +239,12 @@ def chat(
     console = Console(stderr=True)
 
     config = load_config()
+    computer_use = computer_use or computer_control
+    computer_tools = (
+        _configure_computer_use(config, include_control=computer_control)
+        if computer_use
+        else []
+    )
     bus = EventBus(record_history=False)
 
     import dataclasses as _dc
@@ -239,6 +332,19 @@ def chat(
     context = click.get_current_context()
     context.call_on_close(lambda: _close_mcp_clients(mcp_clients))
     agent_key = agent_name or config.agent.default_agent
+    if computer_use and not agent_name:
+        # The default simple agent cannot call tools; use the native ReAct loop.
+        agent_key = "native_react"
+    if computer_use and agent_name:
+        import openjarvis.agents  # noqa: F401
+        from openjarvis.core.registry import AgentRegistry as _AgentRegistry
+
+        if not _AgentRegistry.contains(agent_key) or not getattr(
+            _AgentRegistry.get(agent_key), "accepts_tools", False
+        ):
+            raise click.UsageError(
+                "--computer-use requires a tool-capable agent, such as native_react or orchestrator."
+            )
     if agent_key and agent_key != "none":
         try:
             import openjarvis.agents  # noqa: F401 — trigger registration
@@ -254,6 +360,8 @@ def chat(
                         getattr(config.tools, "enabled", None),
                         getattr(config.agent, "tools", None),
                     )
+                    if computer_use:
+                        tool_names_list = list(dict.fromkeys([*tool_names_list, *computer_tools]))
                     tool_instances = []
                     if tool_names_list:
                         import openjarvis.tools  # noqa: F401 — trigger registration
@@ -274,7 +382,11 @@ def chat(
                                 elif isinstance(tcls, BaseTool):
                                     tool_instances.append(tcls)
                     mcp_tools, mcp_clients = _load_mcp_tools(
-                        config, tool_names_list, tool_instances, console
+                        config,
+                        tool_names_list,
+                        tool_instances,
+                        console,
+                        computer_control=computer_control,
                     )
                     tool_instances.extend(mcp_tools)
                     if tool_instances:
