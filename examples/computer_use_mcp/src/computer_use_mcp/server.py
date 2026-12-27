@@ -332,6 +332,17 @@ def computer_list_windows() -> list[str]:
 
 def main() -> None:
     """Run the MCP server over stdio for OpenJarvis discovery."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="OpenJarvis Windows Computer Use MCP server")
+    parser.add_argument(
+        "--enable-control",
+        action="store_true",
+        help="Enable mouse and keyboard tools for this server process.",
+    )
+    args = parser.parse_args()
+    if args.enable_control:
+        os.environ[_CONTROL_ENV] = "1"
     mcp.run(transport="stdio")
 
 
