@@ -21,6 +21,7 @@ from openjarvis.core.types import Message, Role, ToolCall, ToolResult, _message_
 from openjarvis.engine._stubs import InferenceEngine
 from openjarvis.tools._stubs import BaseTool, build_tool_descriptions
 
+
 def _tool_observation_message(tool_result: ToolResult) -> Message:
     """Build a ReAct observation and preserve any image content returned by a tool."""
     metadata = getattr(tool_result, "metadata", {}) or {}
