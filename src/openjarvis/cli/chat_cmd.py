@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shutil
 import sys
 from pathlib import Path
@@ -34,12 +33,7 @@ def _safe_rich_label(value: object) -> str:
 
 
 def _load_mcp_tools(
-    config,
-    tool_names: List[str],
-    existing: list,
-    console: Console,
-    *,
-    computer_control: bool = False,
+    config, tool_names: List[str], existing: list, console: Console
 ) -> tuple[list, list]:
     """Load external MCP tools for chat the same way ``ask``/``serve`` do.
 
@@ -47,11 +41,7 @@ def _load_mcp_tools(
     the session and close them on exit.  Never fatal: chat keeps working with
     its built-in tools when an MCP server is unreachable.
     """
-    previous_control_flag = os.environ.get("OPENJARVIS_COMPUTER_CONTROL")
     try:
-        if computer_control:
-            # The stdio server inherits this environment when it is spawned.
-            os.environ["OPENJARVIS_COMPUTER_CONTROL"] = "1"
         from openjarvis.mcp.loader import load_mcp_tools_from_config
 
         mcp_tools, mcp_clients = load_mcp_tools_from_config(
@@ -62,11 +52,6 @@ def _load_mcp_tools(
     except Exception as exc:
         console.print(f"[yellow]MCP tools unavailable: {escape(str(exc))}[/yellow]")
         return [], []
-    finally:
-        if previous_control_flag is None:
-            os.environ.pop("OPENJARVIS_COMPUTER_CONTROL", None)
-        else:
-            os.environ["OPENJARVIS_COMPUTER_CONTROL"] = previous_control_flag
 
     # A built-in tool always wins over an MCP tool with the same name.
     names = {tool.spec.name for tool in existing}
@@ -99,7 +84,7 @@ def _configure_computer_use(config, *, include_control: bool) -> list[str]:
             "python",
             "-m",
             "computer_use_mcp.server",
-        ],
+        ] + (["--enable-control"] if include_control else []),
     }
 
     from openjarvis.core.config import resolve_mcp_servers
@@ -382,11 +367,7 @@ def chat(
                                 elif isinstance(tcls, BaseTool):
                                     tool_instances.append(tcls)
                     mcp_tools, mcp_clients = _load_mcp_tools(
-                        config,
-                        tool_names_list,
-                        tool_instances,
-                        console,
-                        computer_control=computer_control,
+                        config, tool_names_list, tool_instances, console
                     )
                     tool_instances.extend(mcp_tools)
                     if tool_instances:
