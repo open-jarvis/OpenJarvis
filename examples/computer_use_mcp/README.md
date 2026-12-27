@@ -64,6 +64,8 @@ The --computer-control option automatically enables --computer-use. The server r
 
 The selected FreeLLMAPI model must support image input for screenshot analysis. A model that only accepts text can still use the other tools but will not understand screenshots.
 
+When using FreeLLMAPI or another cloud engine, screenshots are sent to the selected model provider for analysis. Close private chats, password managers, banking pages, and other sensitive windows before approving a screenshot.
+
 Alternatively, install it into an existing OpenJarvis source-checkout environment:
 
 ~~~powershell
