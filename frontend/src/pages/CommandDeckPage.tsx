@@ -558,7 +558,7 @@ export function CommandDeckPage({ surface = 'org' }: { surface?: Surface }) {
 
   const linkRows = useMemo(
     () => [
-      { label: 'Chat', path: '/', kind: 'route', status: 'open', detail: 'Conversation surface' },
+      { label: 'Chat', path: '/chat', kind: 'route', status: 'open', detail: 'Conversation surface' },
       { label: 'Dashboard', path: '/dashboard', kind: 'route', status: 'open', detail: 'Synapse console' },
       { label: 'Telemetry', path: '/telemetry', kind: 'route', status: 'open', detail: 'Energy, savings + traces' },
       { label: 'Data Sources', path: '/data-sources', kind: 'route', status: `${ops.connectors.filter((c) => c.connected).length}/${ops.connectors.length}`, detail: 'Connectors' },
@@ -1033,7 +1033,7 @@ export function CommandDeckPage({ surface = 'org' }: { surface?: Surface }) {
                       </div>
                       <div className="cfg-actions">
                         <button className="btn btn-ghost btn-sm" onClick={() => navigate('/agents')}><Bot size={11} />Open studio</button>
-                        <button className="btn btn-ghost btn-sm" onClick={() => navigate('/')}><Square size={11} />Chat</button>
+                        <button className="btn btn-ghost btn-sm" onClick={() => navigate('/chat')}><Square size={11} />Chat</button>
                       </div>
                       <div className="cfg-hex">id · {selectedAgent.id.slice(0, 12)} · {selectedAgent.status} · linked to /v1/managed-agents</div>
                     </div>
