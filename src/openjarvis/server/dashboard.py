@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import pathlib
+
 from fastapi import APIRouter
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 
 dashboard_router = APIRouter()
 
@@ -428,7 +430,10 @@ setInterval(refresh, 5000);
 
 @dashboard_router.get("/dashboard", response_class=HTMLResponse)
 async def dashboard():
-    """Serve the savings dashboard page."""
+    """Serve the web app's dashboard, or the savings page if it isn't built."""
+    index = pathlib.Path(__file__).parent / "static" / "index.html"
+    if index.is_file():
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
     return HTMLResponse(content=DASHBOARD_HTML)
 
 

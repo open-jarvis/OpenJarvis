@@ -559,7 +559,8 @@ export function CommandDeckPage({ surface = 'org' }: { surface?: Surface }) {
   const linkRows = useMemo(
     () => [
       { label: 'Chat', path: '/', kind: 'route', status: 'open', detail: 'Conversation surface' },
-      { label: 'Dashboard', path: '/dashboard', kind: 'route', status: 'open', detail: 'Savings + telemetry' },
+      { label: 'Dashboard', path: '/dashboard', kind: 'route', status: 'open', detail: 'Synapse console' },
+      { label: 'Telemetry', path: '/telemetry', kind: 'route', status: 'open', detail: 'Energy, savings + traces' },
       { label: 'Data Sources', path: '/data-sources', kind: 'route', status: `${ops.connectors.filter((c) => c.connected).length}/${ops.connectors.length}`, detail: 'Connectors' },
       { label: 'Agents', path: '/agents', kind: 'route', status: `${ops.agents.length}`, detail: 'Agent studio' },
       { label: 'Logs', path: '/logs', kind: 'route', status: 'open', detail: 'Server logs' },

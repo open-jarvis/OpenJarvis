@@ -4,6 +4,7 @@ import {
   MessageSquare,
   Plus,
   BarChart3,
+  LayoutDashboard,
   Settings,
   Search,
   PanelLeftClose,
@@ -57,7 +58,8 @@ export function Sidebar() {
 
   const navItems = [
     { path: '/', icon: MessageSquare, label: 'Chat' },
-    { path: '/dashboard', icon: BarChart3, label: 'Dashboard' },
+    { path: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
+    { path: '/telemetry', icon: BarChart3, label: 'Telemetry' },
     { path: '/data-sources', icon: Database, label: 'Data Sources' },
     { path: '/agents', icon: Bot, label: 'Agents' },
     { path: '/command-deck', icon: Orbit, label: 'Command Deck' },
