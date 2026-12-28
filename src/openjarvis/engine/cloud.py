@@ -273,13 +273,12 @@ def _chat_completion_with_temperature_retry(
 
 def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
     """Estimate USD cost based on the hardcoded pricing table."""
-    # Try exact match first, then prefix match
+    # Try exact match first, then the longest matching prefix: a dated
+    # "gpt-4o-mini-2024-07-18" also starts with "gpt-4o", another model.
     prices = PRICING.get(model)
     if prices is None:
-        for key, val in PRICING.items():
-            if model.startswith(key):
-                prices = val
-                break
+        prefix = max(filter(model.startswith, PRICING), key=len, default=None)
+        prices = PRICING.get(prefix)
     if prices is None:
         return 0.0
     if (

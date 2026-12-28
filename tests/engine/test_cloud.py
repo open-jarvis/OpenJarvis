@@ -33,6 +33,22 @@ class TestEstimateCost:
         cost = estimate_cost("gpt-4o-2024-01-01", 1_000_000, 0)
         assert cost == pytest.approx(2.50)
 
+    @pytest.mark.parametrize(
+        ("dated", "base"),
+        [
+            ("gpt-4o-mini-2024-07-18", "gpt-4o-mini"),
+            ("gpt-5-mini-2025-08-07", "gpt-5-mini"),
+            ("gpt-5.4-2026-03-05", "gpt-5.4"),
+        ],
+    )
+    def test_dated_model_uses_the_price_of_its_own_model(
+        self, dated: str, base: str
+    ) -> None:
+        """A shorter prefix that names another model must not win."""
+        assert estimate_cost(dated, 1_000_000, 1_000_000) == pytest.approx(
+            estimate_cost(base, 1_000_000, 1_000_000)
+        )
+
 
 class TestCloudEngineHealth:
     def test_health_no_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
