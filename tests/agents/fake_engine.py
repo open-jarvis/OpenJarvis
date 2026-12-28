@@ -58,6 +58,8 @@ class FakeEngine(InferenceEngine):
         }
         if resp.get("tool_calls"):
             result["tool_calls"] = resp["tool_calls"]
+        if "cost_usd" in resp:
+            result["cost_usd"] = resp["cost_usd"]
         return result
 
     async def stream(

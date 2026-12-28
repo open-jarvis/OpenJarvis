@@ -753,7 +753,7 @@ export function LaunchWizard({
         max_turns: wizard.maxTurns,
         temperature: wizard.temperature,
       };
-      if (wizard.budget) config.budget = parseFloat(wizard.budget);
+      if (wizard.budget) config.max_cost = parseFloat(wizard.budget);
       if (wizard.instruction.trim()) config.instruction = wizard.instruction.trim();
       if (wizard.model) config.model = wizard.model;
       if (wizard.routerPolicy) config.router_policy = wizard.routerPolicy;
@@ -1257,7 +1257,7 @@ function AgentCard({
           <div className="flex justify-between text-xs mb-1" style={{ color: 'var(--color-text-tertiary)' }}>
             <span>Budget</span>
             <span>
-              {formatCost(agent.total_cost)} / ${(agent.config?.max_cost as number).toFixed(0)}
+              {formatCost(agent.total_cost)} / {formatCost(agent.config.max_cost)}
             </span>
           </div>
           <div className="w-full rounded-full h-1.5" style={{ background: 'var(--color-bg)' }}>
@@ -1531,7 +1531,7 @@ function AgentConfigGrid({ agent, onAgentUpdated }: { agent: ManagedAgent; onAge
     ['Agent Type', <span key="at">{agent.agent_type}</span>],
     ['Schedule', <span key="sc">{formatAgentSchedule(agent)}</span>],
     ['Last Run', <span key="lr">{formatRelativeTime(agent.last_run_at)}</span>],
-    ['Budget', <span key="bg">{agent.budget ? formatCost(agent.budget) : 'Unlimited'}</span>],
+    ['Budget', <span key="bg">{agent.config?.max_cost ? formatCost(agent.config.max_cost) : 'Unlimited'}</span>],
     ['Learning', <span key="le">{agent.learning_enabled ? 'Enabled' : 'Disabled'}</span>],
   ];
 
