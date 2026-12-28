@@ -413,6 +413,20 @@ def test_generator_close_logs_out() -> None:
     client.logout.assert_called_once()
 
 
+def test_outlook_generator_close_logs_out() -> None:
+    from openjarvis.connectors.outlook import OutlookConnector
+
+    conn = OutlookConnector("user@outlook.com", "secret", max_messages=1)
+    client = _sync_client()
+
+    with patch.object(conn, "_make_imap_client", return_value=client):
+        generator = conn.sync()
+        next(generator)
+        generator.close()
+
+    client.logout.assert_called_once()
+
+
 def test_sync_failed_login_closes_socket_and_marks_disconnected() -> None:
     conn = IMAPConnector(email_address="user@example.org", app_password="bad")
     client = _authenticated_client()

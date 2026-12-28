@@ -560,23 +560,23 @@ def test_connect_granola_invalid_key_returns_400_keeps_existing(
     import json
     from unittest.mock import patch
 
-    from openjarvis.connectors.granola import GranolaConnector, GranolaKeyError
+    import httpx
+
+    from openjarvis.connectors.granola import GranolaConnector
     from openjarvis.server.connectors_router import _instances
 
     creds = tmp_path / "granola.json"
     creds.write_text(json.dumps({"token": "grl_real_existing_key"}))
     _instances["granola"] = GranolaConnector(credentials_path=str(creds))
     try:
-        with patch(
-            "openjarvis.connectors.granola._granola_api_validate_key",
-            side_effect=GranolaKeyError(
-                "Invalid API key. Check your key in Granola Settings → API."
-            ),
-        ):
+        # Patch httpx rather than a granola function: the router may reload the
+        # connector modules mid-request, which would discard a patch on them.
+        with patch("httpx.get", return_value=httpx.Response(401)) as probe:
             resp = app.post(
                 "/v1/connectors/granola/connect",
                 json={"code": "fake-key-12345"},
             )
+        probe.assert_called_once()
         assert resp.status_code == 400
         assert "Invalid API key" in resp.json()["detail"]
         # The previously-working credential must be untouched.
@@ -709,11 +709,23 @@ def test_connect_weather_requires_location(app, tmp_path: Path) -> None:
         _instances.pop("weather", None)
 
 
-def test_connect_news_rss_requires_and_persists_feeds(app, tmp_path: Path) -> None:
+def test_connect_news_rss_requires_and_persists_feeds(
+    app, tmp_path: Path, monkeypatch
+) -> None:
     """A local connector with required setup cannot claim success for ``{}``."""
+    import socket
+
     from openjarvis.connectors.news_rss import NewsRSSConnector
     from openjarvis.server.connectors_router import _instances
 
+    # Resolve to a fixed public address so the test never needs real DNS.
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
     path = tmp_path / "news_rss.json"
     instance = NewsRSSConnector(config_path=str(path))
     instance.sync = lambda **_kwargs: iter(())
