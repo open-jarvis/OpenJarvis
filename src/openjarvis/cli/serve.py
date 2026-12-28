@@ -348,6 +348,11 @@ def serve(
         engine_name = "multi"
         all_models[engine_name] = engine.list_models()
         merge_discovered_models(engine_name, all_models[engine_name])
+    elif not all_models.get(engine_name):
+        primary_models = engine.list_models()
+        if primary_models:
+            all_models[engine_name] = primary_models
+            merge_discovered_models(engine_name, primary_models)
 
     # Resolve model
     configured_model = (

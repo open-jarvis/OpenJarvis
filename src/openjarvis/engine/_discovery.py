@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from typing import Any, Dict, List, Tuple
 
 from openjarvis.core.config import JarvisConfig
@@ -11,6 +12,42 @@ from openjarvis.core.registry import EngineRegistry
 from openjarvis.engine._base import InferenceEngine
 
 logger = logging.getLogger(__name__)
+
+# Propagate explicit LiteLLM selection from get_engine() without changing the
+# 2-argument _make_engine(key, config) signature used across callers and tests.
+_EXPLICIT_LITELLM_SELECTED: ContextVar[bool] = ContextVar(
+    "_explicit_litellm_selected",
+    default=False,
+)
+_EXPLICIT_LITELLM_MODEL: ContextVar[str | None] = ContextVar(
+    "_explicit_litellm_model",
+    default=None,
+)
+
+
+def _is_litellm_configured(config: JarvisConfig) -> bool:
+    """Return True when configuration explicitly targets LiteLLM."""
+    return (
+        config.engine.default == "litellm"
+        or config.intelligence.preferred_engine == "litellm"
+    )
+
+
+def _resolve_litellm_default_model(config: JarvisConfig) -> str | None:
+    """Return the model LiteLLM should advertise, or ``None``.
+
+    LiteLLM cannot enumerate every model supported by every provider, so it
+    advertises a configured or explicitly selected model only when LiteLLM is
+    explicitly configured or explicitly selected. Automatic discovery must not
+    copy another engine's default model (including local Hugging Face
+    ``org/model`` IDs) onto LiteLLM.
+    """
+    if _EXPLICIT_LITELLM_SELECTED.get() or _is_litellm_configured(config):
+        return (
+            _EXPLICIT_LITELLM_MODEL.get() or config.intelligence.default_model or None
+        )
+    return None
+
 
 # Map registry keys to config host attribute (None = no host arg)
 _HOST_MAP: Dict[str, str | None] = {
@@ -38,10 +75,10 @@ def _make_engine(key: str, config: JarvisConfig) -> InferenceEngine:
     cls = EngineRegistry.get(key)
 
     # LiteLLM cannot enumerate every model supported by every provider.  Its
-    # list_models() contract therefore advertises the configured default
-    # model, which must be supplied when discovery constructs the engine.
+    # list_models() contract therefore advertises a configured/selected model
+    # only when LiteLLM is explicitly configured or explicitly selected.
     if key == "litellm":
-        return cls(default_model=config.intelligence.default_model or None)
+        return cls(default_model=_resolve_litellm_default_model(config))
 
     # gemma_cpp: pass config fields instead of host
     if key == "gemma_cpp":
@@ -202,12 +239,19 @@ def get_engine(
         if not EngineRegistry.contains(engine_key):
             logger.warning("Requested engine %r is not registered", engine_key)
             return None
+        tok_selected = _EXPLICIT_LITELLM_SELECTED.set(engine_key == "litellm")
+        tok_model = _EXPLICIT_LITELLM_MODEL.set(
+            model if engine_key == "litellm" else None
+        )
         try:
             engine = _make_engine(engine_key, config)
             if _usable(engine):
                 return (engine_key, engine)
         except Exception as exc:
             logger.debug("Engine %r health check failed: %s", engine_key, exc)
+        finally:
+            _EXPLICIT_LITELLM_SELECTED.reset(tok_selected)
+            _EXPLICIT_LITELLM_MODEL.reset(tok_model)
         logger.warning(
             "Requested engine %r is unavailable%s; no substitute was selected",
             engine_key,
@@ -220,6 +264,9 @@ def get_engine(
     if default_key and EngineRegistry.contains(default_key):
         default_cls = EngineRegistry.get(default_key)
         default_is_cloud = bool(getattr(default_cls, "is_cloud", False))
+        tok_model = _EXPLICIT_LITELLM_MODEL.set(
+            model if default_key == "litellm" else None
+        )
         try:
             engine = _make_engine(default_key, config)
             default_is_cloud = bool(getattr(engine, "is_cloud", default_is_cloud))
@@ -227,6 +274,8 @@ def get_engine(
                 return (default_key, engine)
         except Exception as exc:
             logger.debug("Engine %r health check failed: %s", default_key, exc)
+        finally:
+            _EXPLICIT_LITELLM_MODEL.reset(tok_model)
 
     candidates = [
         (key, engine)

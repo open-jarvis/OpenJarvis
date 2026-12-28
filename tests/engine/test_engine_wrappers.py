@@ -167,3 +167,44 @@ async def test_multi_routes_stream_full_by_model():
         result_b.append(chunk)
 
     assert result_b[0].content == "from B"
+
+
+@pytest.mark.asyncio
+async def test_multi_engine_preserves_first_engine_ownership_on_duplicate_model():
+    """First engine in MultiEngine keeps ownership on duplicate model IDs."""
+    ollama = _FakeStreamFullEngine(
+        [StreamChunk(content="from ollama"), StreamChunk(finish_reason="stop")]
+    )
+    ollama.list_models = lambda: ["qwen3.5:0.8b"]
+    ollama.generate = lambda messages, *, model, **kwargs: {
+        "content": "from ollama",
+        "usage": {},
+    }
+
+    litellm = _FakeStreamFullEngine(
+        [StreamChunk(content="from litellm"), StreamChunk(finish_reason="stop")]
+    )
+    litellm.list_models = lambda: ["qwen3.5:0.8b", "groq/llama-3.3-70b-versatile"]
+    litellm.generate = lambda messages, *, model, **kwargs: {
+        "content": "from litellm",
+        "usage": {},
+    }
+
+    multi = MultiEngine([("ollama", ollama), ("litellm", litellm)])
+
+    assert multi.engine_key_for("qwen3.5:0.8b") == "ollama"
+    assert multi.engine_key_for("groq/llama-3.3-70b-versatile") == "litellm"
+    assert (
+        multi.generate([Message(role=Role.USER, content="hi")], model="qwen3.5:0.8b")[
+            "content"
+        ]
+        == "from ollama"
+    )
+
+    chunks = [
+        chunk
+        async for chunk in multi.stream_full(
+            [Message(role=Role.USER, content="hi")], model="qwen3.5:0.8b"
+        )
+    ]
+    assert chunks[0].content == "from ollama"
