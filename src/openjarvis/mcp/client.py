@@ -7,7 +7,7 @@ import threading
 from typing import Any, Dict, List
 
 from openjarvis.mcp.protocol import MCPError, MCPRequest, MCPResponse
-from openjarvis.mcp.transport import MCPTransport
+from openjarvis.mcp.transport import MCPSessionExpiredError, MCPTransport
 from openjarvis.tools._stubs import ToolSpec
 
 
@@ -49,7 +49,18 @@ class MCPClient:
                 params=params or {},
                 id=self._next_id(),
             )
-            response = self._transport.send(request)
+            try:
+                response = self._transport.send(request)
+            except MCPSessionExpiredError:
+                if not self._initialized or method == "initialize":
+                    raise
+                self.initialize()
+                retry_request = MCPRequest(
+                    method=method,
+                    params=params or {},
+                    id=self._next_id(),
+                )
+                response = self._transport.send(retry_request)
         if response.error is not None:
             raise MCPError(
                 code=response.error.get("code", -1),
@@ -95,7 +106,13 @@ class MCPClient:
         )
         with self._request_lock:
             self._raise_if_closed()
-            self._transport.send_notification(request)
+            try:
+                self._transport.send_notification(request)
+            except MCPSessionExpiredError:
+                if not self._initialized or method == "notifications/initialized":
+                    raise
+                self.initialize()
+                self._transport.send_notification(request)
 
     def list_tools(self) -> List[ToolSpec]:
         """Discover available tools from the server.
