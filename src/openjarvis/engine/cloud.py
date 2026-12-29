@@ -349,6 +349,31 @@ def _serialize_anthropic_block(block: Any) -> Dict[str, Any]:
     return out
 
 
+def _anthropic_thinking_turn(content: Any) -> List[Dict[str, Any]] | None:
+    """Return a reply's content blocks for replay when it has thinking.
+
+    Claude 5 models think by default. When the reply calls a tool, the
+    tool-result request has to carry that assistant turn whole, with every
+    ``thinking`` / ``redacted_thinking`` block in its original place;
+    otherwise Claude loses the reasoning. ``Message`` only keeps text and
+    tool calls, so the blocks are kept here instead. Returns ``None`` when
+    the reply has no thinking or no ``tool_use`` block.
+    """
+    blocks = list(content or [])
+    types = [getattr(b, "type", None) for b in blocks]
+    if "tool_use" not in types or not (
+        "thinking" in types or "redacted_thinking" in types
+    ):
+        return None
+    out: List[Dict[str, Any]] = []
+    for block in blocks:
+        if hasattr(block, "model_dump"):
+            out.append(block.model_dump(mode="json", exclude_none=True))
+        else:
+            out.append(_serialize_anthropic_block(block))
+    return out
+
+
 def _annotate_anthropic_cache(messages: list[dict]) -> list[dict]:
     """Add cache_control to system message for Anthropic prompt caching."""
     result = []
@@ -427,6 +452,9 @@ class CloudEngine(InferenceEngine):
         self._codex_client: Any = None
         # Gemini thought_signatures: tool_call_id -> signature bytes
         self._thought_sigs: Dict[str, bytes] = {}
+        # Claude replies with thinking that called tools:
+        # first tool_use id -> the reply's content blocks
+        self._anthropic_turns: Dict[str, List[Dict[str, Any]]] = {}
         self._init_clients()
 
     def _init_clients(self) -> None:
@@ -514,6 +542,29 @@ class CloudEngine(InferenceEngine):
                 "url": codex_url,
             }
 
+    def _remember_anthropic_turn(self, content: Any) -> None:
+        """Keep a Claude reply with thinking and tool calls for replay."""
+        blocks = _anthropic_thinking_turn(content)
+        if blocks is None:
+            return
+        first_id = next(b["id"] for b in blocks if b.get("type") == "tool_use")
+        if getattr(self, "_anthropic_turns", None) is None:
+            self._anthropic_turns = {}
+        self._anthropic_turns[first_id] = blocks
+
+    def _stored_anthropic_turn(
+        self, tool_calls: Sequence[Any]
+    ) -> List[Dict[str, Any]] | None:
+        """Return the stored reply for these tool calls, if it is the same turn."""
+        turns = getattr(self, "_anthropic_turns", None) or {}
+        stored = turns.get(tool_calls[0].id)
+        if stored is None:
+            return None
+        stored_ids = [b.get("id") for b in stored if b.get("type") == "tool_use"]
+        if stored_ids != [tc.id for tc in tool_calls]:
+            return None
+        return [dict(b) for b in stored]
+
     def _prepare_anthropic_messages(
         self,
         messages: Sequence[Message],
@@ -546,6 +597,12 @@ class CloudEngine(InferenceEngine):
                         }
                     )
             elif m.role.value == "assistant" and m.tool_calls:
+                stored = self._stored_anthropic_turn(m.tool_calls)
+                if stored is not None:
+                    # Send the turn back whole so its thinking blocks stay
+                    # in place (see _anthropic_thinking_turn).
+                    chat_msgs.append({"role": "assistant", "content": stored})
+                    continue
                 content_blocks: List[Dict[str, Any]] = []
                 if m.content:
                     content_blocks.append({"type": "text", "text": m.content})
@@ -801,6 +858,7 @@ class CloudEngine(InferenceEngine):
         t0 = time.monotonic()
         resp = self._anthropic_client.messages.create(**create_kwargs)
         elapsed = time.monotonic() - t0
+        self._remember_anthropic_turn(resp.content)
 
         # Walk every block in resp.content. Anthropic returns several kinds:
         #   - text                       (plain assistant text)
@@ -1960,6 +2018,7 @@ class CloudEngine(InferenceEngine):
                 logger.debug("Anthropic stream.get_final_message() failed: %s", exc)
                 final_msg = None
             if final_msg is not None and getattr(final_msg, "content", None):
+                self._remember_anthropic_turn(final_msg.content)
                 content_blocks: list[Dict[str, Any]] = []
                 tool_results: list[Dict[str, Any]] = []
                 for block in final_msg.content:
