@@ -254,6 +254,14 @@ def test_message_accumulates_into_max_tokens() -> None:
         assert len(r.content.split()) <= 20 * 2  # some flexibility for joining
 
 
+def test_force_split_skips_whitespace_between_dense_runs() -> None:
+    """Repeated hard cuts preserve the final fragment and skip boundary whitespace."""
+    chunker = SemanticChunker(max_chars=8, overlap_tokens=0)
+    text = "abcdefgh\t\u2003  " + "界" * 19
+    results = chunker.chunk(text)
+    assert [r.content for r in results] == ["abcdefgh", "界" * 8, "界" * 8, "界" * 3]
+
+
 def test_document_no_headings_uses_paragraphs() -> None:
     """Documents without ## headings fall back to paragraph splitting."""
     chunker = SemanticChunker(max_tokens=15)

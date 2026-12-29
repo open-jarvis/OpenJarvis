@@ -126,28 +126,31 @@ def _force_split(text: str, *, max_chars: int, max_tokens: int) -> List[str]:
     until the token count fits, then snaps the cut to the last sentence
     boundary, falling back to a word boundary, then a hard cut.
     """
-    rest = text.strip()
+    # Advance an offset instead of copying the entire remaining suffix per cut.
+    text = text.strip()
+    start = 0
     out: List[str] = []
-    while rest:
-        if len(rest) <= max_chars and _count_tokens(rest) <= max_tokens:
-            out.append(rest)
+    while start < len(text):
+        window = text[start : start + max_chars]
+        if start + len(window) == len(text) and _count_tokens(window) <= max_tokens:
+            out.append(window)
             break
 
-        end = min(max_chars, len(rest))
-        while end > 1 and _count_tokens(rest[:end]) > max_tokens:
-            end = max(1, int(end * 0.9))
+        while len(window) > 1 and _count_tokens(window) > max_tokens:
+            window = window[: max(1, int(len(window) * 0.9))]
 
-        window = rest[:end]
         cut = _best_cut_index(window)
-        piece = rest[:cut].strip()
+        piece = window[:cut].strip()
         if not piece:
             # Window contained only whitespace before any cuttable boundary.
             # Force advance to avoid an infinite loop.
-            cut = max(cut + 1, end)
-            piece = rest[:cut].strip()
+            cut = max(cut + 1, len(window))
+            piece = text[start : start + cut].strip()
         if piece:
             out.append(piece)
-        rest = rest[cut:].strip()
+        start += cut
+        while start < len(text) and text[start].isspace():
+            start += 1
     return out
 
 
