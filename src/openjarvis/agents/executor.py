@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from openjarvis.agents._stubs import AgentResult
 from openjarvis.agents.errors import (
@@ -108,6 +108,32 @@ def _tool_calls_for_storage(result: AgentResult) -> list[dict[str, Any]] | None:
     return calls or None
 
 
+def _blocked_confirmation_results(result: AgentResult | None) -> list[Any]:
+    """Return tool results blocked due to missing confirmation or user denial."""
+
+    if result is None or not result.tool_results:
+        return []
+    blocked: list[Any] = []
+    for tool_result in result.tool_results:
+        if getattr(tool_result, "success", True):
+            continue
+        content = (getattr(tool_result, "content", "") or "").lower()
+        if "requires confirmation" in content or "execution denied by user" in content:
+            blocked.append(tool_result)
+    return blocked
+
+
+def _all_tools_blocked_by_confirmation(result: AgentResult | None) -> bool:
+    """Report whether a tick attempted tools and every tool call was blocked."""
+
+    if result is None or not result.tool_results:
+        return False
+    blocked = _blocked_confirmation_results(result)
+    return bool(blocked) and all(
+        not getattr(tr, "success", False) for tr in result.tool_results
+    )
+
+
 class AgentExecutor:
     """Executes a single tick for a managed agent.
 
@@ -121,11 +147,16 @@ class AgentExecutor:
         event_bus: EventBus,
         system: Any = None,
         trace_store: Any = None,
+        *,
+        confirm_callback: Callable[[str], bool] | None = None,
+        confirm_callback_factory: Callable[[str], Callable[[str], bool]] | None = None,
     ) -> None:
         self._system = system
         self._manager = manager
         self._bus = event_bus
         self._trace_store = trace_store
+        self._confirm_callback = confirm_callback
+        self._confirm_callback_factory = confirm_callback_factory
         self._toolkit_local = threading.local()
 
     def set_system(self, system: Any) -> None:
@@ -522,11 +553,30 @@ class AgentExecutor:
                 agent_kwargs["rate_limiter"] = rate_limiter
         agent_kwargs["agent_id"] = agent["id"]
         # Propagate confirmation policy from the AgentExecutor down to the
-        # agent's own ToolExecutor. Set by CLI paths like `jarvis agents ask`
-        # so non-interactive runs can auto-approve tool execution.
-        if getattr(self, "_confirm_callback", None) is not None:
+        # agent's own ToolExecutor. Managed routes and the scheduler provide
+        # an ApprovalStore-backed callback so sensitive tools like shell_exec
+        # ask the user instead of failing silently or auto-approving.
+        effective_confirm = getattr(self, "_confirm_callback", None)
+        if effective_confirm is None:
+            factory = getattr(self, "_confirm_callback_factory", None)
+            if factory is not None:
+                effective_confirm = factory(agent["id"])
+        if effective_confirm is not None:
+            agent_id_for_cb = agent["id"]
+
+            def _tracked_confirm(
+                prompt: str,
+                _cb: Callable[[str], bool] = effective_confirm,
+                _aid: str = agent_id_for_cb,
+            ) -> bool:
+                self._set_activity(_aid, "Waiting for tool approval...")
+                try:
+                    return _cb(prompt)
+                finally:
+                    self._set_activity(_aid, "Generating response...")
+
             agent_kwargs["interactive"] = True
-            agent_kwargs["confirm_callback"] = self._confirm_callback
+            agent_kwargs["confirm_callback"] = _tracked_confirm
 
         # Wire cross-tick state plumbing into agent classes that accept it.
         # Without this, MonitorOperative/Operative agents have no working
@@ -886,12 +936,15 @@ class AgentExecutor:
                             "max_tokens": max_tokens,
                         },
                     )
+            tick_status = (
+                "blocked" if _all_tools_blocked_by_confirmation(result) else "ok"
+            )
             self._bus.publish(
                 EventType.AGENT_TICK_END,
                 {
                     "agent_id": agent_id,
                     "duration": duration,
-                    "status": "ok",
+                    "status": tick_status,
                 },
             )
         elif isinstance(error, EscalateError):
@@ -968,11 +1021,39 @@ class AgentExecutor:
                 )
             )
 
+        blocked_results = _blocked_confirmation_results(result)
+        if blocked_results:
+            for tr in blocked_results:
+                steps.append(
+                    TraceStep(
+                        step_type=StepType.TOOL_CALL,
+                        input={"tool": getattr(tr, "tool_name", "")},
+                        output={
+                            "result": str(getattr(tr, "content", ""))[:4096],
+                            "success": False,
+                            "blocked": True,
+                        },
+                        duration_seconds=float(
+                            getattr(tr, "latency_seconds", 0.0) or 0.0
+                        ),
+                        timestamp=tick_start,
+                    )
+                )
+
         metadata: dict[str, Any] = {}
         if error is not None:
             metadata["error_detail"] = self._build_error_detail(error)
+        if blocked_results:
+            metadata["blocked_tools"] = [
+                getattr(tr, "tool_name", "") for tr in blocked_results
+            ]
 
-        outcome = "success" if error is None else "error"
+        if error is not None:
+            outcome = "error"
+        elif _all_tools_blocked_by_confirmation(result):
+            outcome = "blocked"
+        else:
+            outcome = "success"
         trace = Trace(
             agent=agent_id,
             query=agent.get("summary_memory", "")[:200],

@@ -620,6 +620,10 @@ def serve(
         try:
             from openjarvis.agents.executor import AgentExecutor
             from openjarvis.agents.scheduler import AgentScheduler
+            from openjarvis.server.approval_routes import _get_store
+            from openjarvis.server.tool_approval import (
+                make_approval_confirm_callback,
+            )
 
             _trace_store = None
             try:
@@ -634,6 +638,10 @@ def serve(
                 manager=agent_manager,
                 event_bus=bus,
                 trace_store=_trace_store,
+                confirm_callback_factory=lambda aid: make_approval_confirm_callback(
+                    agent_id=aid,
+                    store_factory=_get_store,
+                ),
             )
             # Reuse the components already built inline above instead of a
             # second full SystemBuilder.build() — the original double-build
@@ -666,6 +674,11 @@ def serve(
                 ToolExecutor(
                     resolved_tools,
                     bus,
+                    interactive=True,
+                    confirm_callback=make_approval_confirm_callback(
+                        agent_id=agent_key or "scheduler",
+                        store_factory=_get_store,
+                    ),
                     capability_policy=sec.capability_policy,
                     agent_id=agent_key or "scheduler",
                     rate_limiter=sec.rate_limiter,
