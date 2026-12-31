@@ -48,11 +48,7 @@ from openjarvis.core.paths import get_config_dir
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Message, Role, ToolCall
 from openjarvis.tools.approval_store import (
-    DECISION_ALWAYS_APPROVE,
-    DECISION_ALWAYS_DENY,
-    STATUS_APPROVED,
     TIER_MEDIUM,
-    TIER_TRIVIAL,
     ApprovalStore,
 )
 from openjarvis.tools.proactive_tools import get_store
@@ -331,21 +327,17 @@ class ProactiveAgent(ToolUsingAgent):
         from openjarvis.tools.channel_tools import ChannelSendTool
         from openjarvis.tools.digest_collect import DigestCollectTool
         from openjarvis.tools.proactive_tools import (
-            CheckPermissionTool,
             ExecutePendingActionsTool,
             GetPendingActionsTool,
             QueueActionTool,
-            RecordDecisionTool,
         )
 
         proactive_tools = [
             DigestCollectTool(),
             ExecutePendingActionsTool(store=store),
             ChannelSendTool(channel=notification_channel),
-            CheckPermissionTool(store=store),
             QueueActionTool(store=store),
             GetPendingActionsTool(store=store),
-            RecordDecisionTool(store=store),
         ]
 
         # Merge with any tools passed by the caller
@@ -459,7 +451,6 @@ class ProactiveAgent(ToolUsingAgent):
             pass
 
         # --- Step 3: Route each proposed action ---
-        auto_approve_ids: List[str] = []
         pending_actions = []
 
         for item in proposed:
@@ -472,12 +463,6 @@ class ProactiveAgent(ToolUsingAgent):
             if not action_type or action_type == "no_action":
                 continue
 
-            # Check remembered permission first
-            rule = store.get_permission(permission_key)
-            if rule and rule.decision == DECISION_ALWAYS_DENY:
-                continue
-
-            # Queue the action
             action = store.queue_action(
                 action_type=action_type,
                 description=description,
@@ -486,29 +471,10 @@ class ProactiveAgent(ToolUsingAgent):
                 tier=tier,
             )
 
-            if tier == TIER_TRIVIAL or (
-                rule and rule.decision == DECISION_ALWAYS_APPROVE
-            ):
-                store.update_status(action.id, STATUS_APPROVED)
-                auto_approve_ids.append(action.id)
-            else:
-                pending_actions.append(action)
+            # Model-generated permission keys cannot authorize execution.
+            pending_actions.append(action)
 
-        # --- Step 4: Execute all auto-approved actions ---
         executed_results: List[Dict[str, Any]] = []
-        if auto_approve_ids:
-            exec_call = ToolCall(
-                id="proactive-exec-1",
-                name="execute_pending_actions",
-                arguments=json.dumps({"action_ids": auto_approve_ids}),
-            )
-            exec_result = self._executor.execute(exec_call)
-            if exec_result.success and exec_result.content:
-                try:
-                    executed_results = json.loads(exec_result.content)
-                except json.JSONDecodeError:
-                    pass
-
         # --- Step 5: Build and send notification ---
         notification = self._build_notification(executed_results, pending_actions)
 
