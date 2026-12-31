@@ -17,6 +17,7 @@ class _BrowserSession:
         self._playwright = None
         self._browser = None
         self._page = None
+        self._cdp = None
 
     def _ensure_browser(self) -> None:
         if self._page is not None:
@@ -30,6 +31,12 @@ class _BrowserSession:
         self._playwright = sync_playwright().start()
         self._browser = self._playwright.chromium.launch(headless=True)
         self._page = self._browser.new_page()
+        self._cdp = self._page.context.new_cdp_session(self._page)
+        self._cdp.on(
+            "Fetch.requestPaused",
+            lambda event: _guard_browser_cdp_request(self._cdp, event),
+        )
+        self._cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
 
     @property
     def page(self):
@@ -37,11 +44,45 @@ class _BrowserSession:
         return self._page
 
     def close(self) -> None:
+        if self._cdp:
+            try:
+                self._cdp.send("Fetch.disable")
+                self._cdp.detach()
+            except Exception:
+                pass
         if self._browser:
             self._browser.close()
         if self._playwright:
             self._playwright.stop()
-        self._playwright = self._browser = self._page = None
+        self._playwright = self._browser = self._page = self._cdp = None
+
+def _guard_browser_cdp_request(cdp: Any, event: dict) -> None:
+    """Validate Chromium requests, including redirect destinations."""
+    request_id = event["requestId"]
+    try:
+        from urllib.parse import urlsplit
+
+        url = event["request"]["url"]
+        scheme = urlsplit(url).scheme.lower()
+        if scheme in ("about", "data", "blob"):
+            cdp.send("Fetch.continueRequest", {"requestId": request_id})
+            return
+        if scheme not in ("http", "https"):
+            raise ValueError("Unsupported browser request scheme")
+
+        from openjarvis.security.ssrf import check_ssrf
+        if check_ssrf(url):
+            raise ValueError("SSRF blocked")
+
+        cdp.send("Fetch.continueRequest", {"requestId": request_id})
+    except Exception:
+        try:
+            cdp.send(
+                "Fetch.failRequest",
+                {"requestId": request_id, "errorReason": "BlockedByClient"},
+            )
+        except Exception:
+            pass
 
 
 _session = _BrowserSession()

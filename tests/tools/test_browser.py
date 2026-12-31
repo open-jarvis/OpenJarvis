@@ -1045,6 +1045,98 @@ class TestBrowserSession:
             with pytest.raises(ImportError, match="playwright not installed"):
                 session._ensure_browser()
 
+    def test_session_registers_cdp_request_guard(self):
+        from openjarvis.tools.browser import _BrowserSession
+        import sys
+        from types import ModuleType
+
+        session = _BrowserSession()
+        page = MagicMock()
+        sync_api = ModuleType("playwright.sync_api")
+        sync_api.sync_playwright = MagicMock()
+        sync_api.sync_playwright.return_value.start.return_value.chromium.launch.return_value.new_page.return_value = page
+        playwright = ModuleType("playwright")
+        playwright.sync_api = sync_api
+
+        with patch.dict(sys.modules, {
+            "playwright": playwright,
+            "playwright.sync_api": sync_api,
+        }):
+            session._ensure_browser()
+
+        cdp = page.context.new_cdp_session.return_value
+        cdp.on.assert_called_once()
+        assert cdp.on.call_args.args[0] == "Fetch.requestPaused"
+        cdp.send.assert_called_once_with(
+            "Fetch.enable", {"patterns": [{"urlPattern": "*"}]}
+        )
+
+    def test_cdp_guard_allows_public_url(self):
+        from openjarvis.tools.browser import _guard_browser_cdp_request
+
+        cdp = MagicMock()
+        event = {
+            "requestId": "request-1",
+            "request": {"url": "https://example.com/"},
+        }
+        with patch("openjarvis.security.ssrf.check_ssrf", return_value=None):
+            _guard_browser_cdp_request(cdp, event)
+
+        cdp.send.assert_called_once_with(
+            "Fetch.continueRequest", {"requestId": "request-1"}
+        )
+
+    def test_cdp_guard_blocks_private_url(self):
+        from openjarvis.tools.browser import _guard_browser_cdp_request
+
+        cdp = MagicMock()
+        event = {
+            "requestId": "request-2",
+            "request": {"url": "http://127.0.0.1/admin"},
+        }
+        with patch(
+            "openjarvis.security.ssrf.check_ssrf",
+            return_value="URL resolves to private IP",
+        ):
+            _guard_browser_cdp_request(cdp, event)
+
+        cdp.send.assert_called_once_with(
+            "Fetch.failRequest",
+            {"requestId": "request-2", "errorReason": "BlockedByClient"},
+        )
+
+    def test_cdp_guard_fails_closed_on_validator_error(self):
+        from openjarvis.tools.browser import _guard_browser_cdp_request
+
+        cdp = MagicMock()
+        event = {
+            "requestId": "request-3",
+            "request": {"url": "https://example.com/"},
+        }
+        with patch(
+            "openjarvis.security.ssrf.check_ssrf",
+            side_effect=RuntimeError("validator unavailable"),
+        ):
+            _guard_browser_cdp_request(cdp, event)
+
+        cdp.send.assert_called_once_with(
+            "Fetch.failRequest",
+            {"requestId": "request-3", "errorReason": "BlockedByClient"},
+        )
+
+    def test_session_page_reuses_existing(self):
+        from openjarvis.tools.browser import _BrowserSession
+
+        session = _BrowserSession()
+        mock_page = MagicMock()
+        session._page = mock_page
+
+        # _ensure_browser should not re-create if page exists
+        session._ensure_browser()
+        assert session._page is mock_page
+
+
+
     def test_session_page_reuses_existing(self):
         from openjarvis.tools.browser import _BrowserSession
 
