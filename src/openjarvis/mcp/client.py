@@ -7,7 +7,7 @@ import threading
 from typing import Any, Dict, List
 
 from openjarvis.mcp.protocol import MCPError, MCPRequest, MCPResponse
-from openjarvis.mcp.transport import MCPTransport
+from openjarvis.mcp.transport import MCPSessionExpiredError, MCPTransport
 from openjarvis.tools._stubs import ToolSpec
 
 
@@ -49,7 +49,11 @@ class MCPClient:
                 params=params or {},
                 id=self._next_id(),
             )
-            response = self._transport.send(request)
+            try:
+                response = self._transport.send(request)
+            except MCPSessionExpiredError:
+                self._recover_session()
+                response = self._transport.send(request)
         if response.error is not None:
             raise MCPError(
                 code=response.error.get("code", -1),
@@ -57,6 +61,32 @@ class MCPClient:
                 data=response.error.get("data"),
             )
         return response
+
+    def _recover_session(self) -> None:
+        """Re-establish an expired Streamable HTTP session."""
+        params = {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "openjarvis", "version": "0.1.0"},
+        }
+        response = self._transport.send(
+            MCPRequest(
+                method="initialize",
+                params=params,
+                id=self._next_id(),
+            )
+        )
+        if response.error is not None:
+            raise MCPError(
+                code=response.error.get("code", -1),
+                message=response.error.get("message", "Initialize failed"),
+                data=response.error.get("data"),
+            )
+        self._initialized = True
+        self._capabilities = response.result.get("capabilities", {})
+        self._transport.send_notification(
+            MCPRequest(method="notifications/initialized", id=None)
+        )
 
     def _raise_if_closed(self) -> None:
         if self._closed.is_set():
@@ -95,7 +125,11 @@ class MCPClient:
         )
         with self._request_lock:
             self._raise_if_closed()
-            self._transport.send_notification(request)
+            try:
+                self._transport.send_notification(request)
+            except MCPSessionExpiredError:
+                self._recover_session()
+                self._transport.send_notification(request)
 
     def list_tools(self) -> List[ToolSpec]:
         """Discover available tools from the server.

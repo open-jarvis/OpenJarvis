@@ -202,3 +202,31 @@ class TestStreamableHTTPTransport:
         from openjarvis.mcp.transport import SSETransport, StreamableHTTPTransport
 
         assert SSETransport is StreamableHTTPTransport
+
+    def test_session_404_clears_session_and_raises_expired_error(
+        self, _mock_httpx_client
+    ):
+        """A stale session is cleared and reported to the MCP client."""
+        import httpx
+
+        from openjarvis.mcp.transport import (
+            MCPSessionExpiredError,
+            StreamableHTTPTransport,
+        )
+
+        transport = StreamableHTTPTransport("http://localhost:9583/mcp")
+        transport._session_id = "stale-session"
+
+        stale_response = MagicMock()
+        stale_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "Not Found",
+            request=httpx.Request("POST", "http://localhost:9583/mcp"),
+            response=httpx.Response(404),
+        )
+        _mock_httpx_client.post.return_value = stale_response
+
+        with pytest.raises(MCPSessionExpiredError):
+            transport.send(MCPRequest(method="tools/list", id=1))
+
+        assert transport._session_id is None
+        assert _mock_httpx_client.post.call_count == 1

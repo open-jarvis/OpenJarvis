@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class MCPSessionExpiredError(RuntimeError):
+    """Raised when an MCP server no longer recognizes the active session."""
+
+
 class MCPTransport(ABC):
     """Abstract transport layer for MCP communication."""
 
@@ -316,7 +320,7 @@ class StreamableHTTPTransport(MCPTransport):
         return headers
 
     def _post(self, request: MCPRequest) -> Any:
-        """Post a request and return the raw httpx response."""
+        """Post a request and report when the server has lost its session."""
         import httpx
 
         headers = self._build_headers()
@@ -336,17 +340,23 @@ class StreamableHTTPTransport(MCPTransport):
                 f"Timeout communicating with MCP server at {self._safe_url()}: {exc}"
             ) from exc
         except httpx.HTTPStatusError as exc:
+            if (
+                exc.response.status_code == 404
+                and headers.get("Mcp-Session-Id") is not None
+            ):
+                self._session_id = None
+                raise MCPSessionExpiredError(
+                    "MCP server no longer recognizes the active session"
+                ) from exc
             raise RuntimeError(
                 f"MCP server at {self._safe_url()} returned HTTP "
                 f"{exc.response.status_code}"
             ) from exc
 
-        # Track session id from the first response
         new_session_id = response.headers.get("mcp-session-id")
         if new_session_id is not None:
             self._session_id = new_session_id
         return response
-
     @staticmethod
     def _extract_json_from_sse(text: str) -> str:
         """Extract JSON payload from an SSE response body.
