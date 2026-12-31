@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -13,7 +14,7 @@ from rich.table import Table
 from openjarvis.core.config import load_config
 from openjarvis.core.registry import MemoryRegistry
 from openjarvis.tools.storage.chunking import ChunkConfig
-from openjarvis.tools.storage.ingest import ingest_path
+from openjarvis.tools.storage.ingest import absolute_source, ingest_path
 
 
 def _get_backend(backend_key: str | None = None):
@@ -91,6 +92,7 @@ def index(
     try:
         replace_source = getattr(mem, "replace_source", None)
         if callable(replace_source):
+            source_root = str(absolute_source(target))
             documents_by_source = {}
             for chunk in chunks:
                 documents_by_source.setdefault(chunk.source, []).append(
@@ -108,6 +110,14 @@ def index(
                 console=console,
             ):
                 replace_source(source, documents)
+                # Earlier versions filed this file under the path as typed.
+                # Left there, the outdated copy would keep matching searches.
+                if source == source_root:
+                    typed = str(target)
+                else:
+                    typed = str(target / os.path.relpath(source, source_root))
+                if typed != source:
+                    replace_source(typed, [])
         else:
             for chunk in track(
                 chunks,
@@ -173,7 +183,7 @@ def search(
     table = Table(title=f"Search: {query_text}")
     table.add_column("#", style="dim", width=3)
     table.add_column("Score", width=8)
-    table.add_column("Source", style="cyan")
+    table.add_column("Source", style="cyan", overflow="fold")
     table.add_column("Content")
 
     for i, r in enumerate(results, 1):

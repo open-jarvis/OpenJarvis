@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
@@ -312,3 +313,62 @@ def test_docx_size_limit_skips_document_and_keeps_other_files(tmp_path, monkeypa
     with pytest.raises(OSError, match="too large"):
         read_document(path)
     assert {Path(c.source).name for c in ingest_path(tmp_path)} == {"ok.txt"}
+
+
+def test_ingest_source_is_absolute(tmp_path: Path, monkeypatch):
+    doc = tmp_path / "sub" / "notes.md"
+    doc.parent.mkdir()
+    doc.write_text("heron", encoding="utf-8")
+
+    # A path already typed in full keeps the source it always had.
+    assert [c.source for c in ingest_path(tmp_path)] == [str(doc)]
+    assert [c.source for c in ingest_path(doc)] == [str(doc)]
+    monkeypatch.chdir(tmp_path)
+    assert [c.source for c in ingest_path(Path("."))] == [str(doc)]
+    assert [c.source for c in ingest_path(Path("sub/notes.md"))] == [str(doc)]
+
+
+def test_ingest_symlinked_docx_is_read_and_filed_under_the_link(tmp_path: Path):
+    """The target of a link may have no extension (blob stores)."""
+    blob = tmp_path / "0a1b2c"
+    _make_docx(blob, _p("Service agreement"))
+    link = tmp_path / "report.docx"
+    try:
+        link.symlink_to(blob)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+
+    chunks = ingest_path(link)
+
+    assert [c.source for c in chunks] == [str(link)]
+    assert "Service agreement" in chunks[0].content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason='Windows folds ".." as text')
+def test_ingest_dotdot_after_a_link_is_filed_under_the_file_read(tmp_path: Path):
+    (tmp_path / "here").mkdir()
+    (tmp_path / "other" / "deep").mkdir(parents=True)
+    (tmp_path / "here" / "t.md").write_text("textual", encoding="utf-8")
+    (tmp_path / "other" / "t.md").write_text("physical", encoding="utf-8")
+    (tmp_path / "here" / "lnk").symlink_to(tmp_path / "other" / "deep")
+
+    chunks = ingest_path(tmp_path / "here" / "lnk" / ".." / "t.md")
+
+    assert [c.content for c in chunks] == ["physical"]
+    assert [c.source for c in chunks] == [str((tmp_path / "other" / "t.md").resolve())]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows junctions")
+def test_ingest_junction_keeps_its_name(tmp_path: Path):
+    (tmp_path / "Real").mkdir()
+    (tmp_path / "Real" / "n.md").write_text("heron", encoding="utf-8")
+    link = tmp_path / "Link"
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(tmp_path / "Real")],
+        check=True,
+        capture_output=True,
+    )
+
+    chunks = ingest_path(link / "n.md")
+
+    assert [c.source for c in chunks] == [str(link / "n.md")]

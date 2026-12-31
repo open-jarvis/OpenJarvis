@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from openjarvis.cli import cli
@@ -67,6 +69,118 @@ def test_memory_index_replaces_existing_source(tmp_path: Path, monkeypatch):
     updated = backend.retrieve("updated")
     assert len(updated) == 1
     assert updated[0].source == str(doc)
+
+
+def test_memory_index_relative_paths_do_not_collide(tmp_path: Path, monkeypatch):
+    """``memory index .`` in two folders must keep both folders' files."""
+    _register_sqlite()
+    db_path = str(tmp_path / "mem.db")
+    mod = importlib.import_module("openjarvis.cli.memory_cmd")
+    monkeypatch.setattr(
+        mod,
+        "_get_backend",
+        lambda b=None: SQLiteMemory(db_path=db_path),
+    )
+
+    for folder, word in (("alpha", "heron"), ("beta", "falcon")):
+        project = tmp_path / folder
+        project.mkdir()
+        (project / "README.md").write_text(f"codename {word}", encoding="utf-8")
+        monkeypatch.chdir(project)
+        assert CliRunner().invoke(cli, ["memory", "index", "."]).exit_code == 0
+
+    backend = SQLiteMemory(db_path=db_path)
+    assert backend.count() == 2
+    assert [r.source for r in backend.retrieve("heron")] == [
+        str(tmp_path / "alpha" / "README.md")
+    ]
+
+    # ".." is folded away, so this is the same entry, not a second copy.
+    monkeypatch.chdir(tmp_path)
+    again = CliRunner().invoke(cli, ["memory", "index", "beta/../alpha/README.md"])
+    assert again.exit_code == 0
+    assert backend.count() == 2
+
+
+@pytest.mark.parametrize(
+    ("typed", "name"),
+    [(".", "README.md"), ("doc.md", "doc.md"), (".", "sub/b.md")],
+    ids=["directory", "single-file", "subfolder"],
+)
+def test_memory_index_drops_the_entry_filed_as_typed(
+    tmp_path: Path, monkeypatch, typed: str, name: str
+):
+    """Re-indexing after an upgrade must not keep the outdated copy."""
+    _register_sqlite()
+    db_path = str(tmp_path / "mem.db")
+    mod = importlib.import_module("openjarvis.cli.memory_cmd")
+    monkeypatch.setattr(
+        mod,
+        "_get_backend",
+        lambda b=None: SQLiteMemory(db_path=db_path),
+    )
+    doc = tmp_path / name
+    doc.parent.mkdir(exist_ok=True)
+    doc.write_text("updated", encoding="utf-8")
+    # What earlier versions stored: the source exactly as typed.
+    before = SQLiteMemory(db_path=db_path)
+    before.replace_source(str(Path(name)), [("legacy", None)])
+    before.replace_source("other.md", [("legacy elsewhere", None)])
+
+    monkeypatch.chdir(tmp_path)
+    assert CliRunner().invoke(cli, ["memory", "index", typed]).exit_code == 0
+
+    backend = SQLiteMemory(db_path=db_path)
+    assert [r.source for r in backend.retrieve("updated")] == [str(doc)]
+    assert [r.source for r in backend.retrieve("legacy")] == ["other.md"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ignores letter case")
+def test_memory_index_keeps_one_copy_whatever_the_cwd_case(tmp_path: Path, monkeypatch):
+    _register_sqlite()
+    db_path = str(tmp_path / "mem.db")
+    mod = importlib.import_module("openjarvis.cli.memory_cmd")
+    monkeypatch.setattr(
+        mod,
+        "_get_backend",
+        lambda b=None: SQLiteMemory(db_path=db_path),
+    )
+    (tmp_path / "Notes").mkdir()
+    (tmp_path / "Notes" / "A.md").write_text("heron", encoding="utf-8")
+
+    # What an earlier version stored for a full path typed in another case.
+    typed_before = str(tmp_path / "NOTES" / "a.md")
+    SQLiteMemory(db_path=db_path).replace_source(typed_before, [("heron old", None)])
+    assert CliRunner().invoke(cli, ["memory", "index", typed_before]).exit_code == 0
+
+    for typed in ("Notes", "notes"):
+        monkeypatch.chdir(tmp_path / typed)
+        assert CliRunner().invoke(cli, ["memory", "index", "."]).exit_code == 0
+
+    backend = SQLiteMemory(db_path=db_path)
+    assert [r.source for r in backend.retrieve("heron")] == [
+        str(tmp_path / "Notes" / "A.md")
+    ]
+
+
+def test_memory_search_shows_the_whole_source(tmp_path: Path, monkeypatch):
+    """A long path must wrap, not be cut before the file name."""
+    _register_sqlite()
+    db_path = str(tmp_path / "mem.db")
+    SQLiteMemory(db_path=db_path).store("heron", source="/a" * 60 + "/notes.md")
+    mod = importlib.import_module("openjarvis.cli.memory_cmd")
+    monkeypatch.setattr(
+        mod,
+        "_get_backend",
+        lambda b=None: SQLiteMemory(db_path=db_path),
+    )
+
+    result = CliRunner().invoke(
+        cli, ["memory", "search", "heron"], env={"COLUMNS": "80"}
+    )
+
+    assert result.exit_code == 0
+    assert "\u2026" not in result.output
 
 
 def test_memory_index_nonexistent(tmp_path: Path):
