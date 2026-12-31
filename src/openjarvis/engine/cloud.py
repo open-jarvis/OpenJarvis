@@ -163,8 +163,8 @@ _ATLASCLOUD_POPULAR = [
 
 # MartLLM models — prefixed with "martllm/" so they can be identified.
 # MartLLM is an OpenAI-compatible marketplace whose own model IDs are already
-# "vendor/model"; the prefix keeps "martllm/anthropic/claude-*" from being
-# routed to the Anthropic SDK. Any ID from GET /v1/models works as
+# "vendor/model"; the prefix keeps "martllm/google/gemini-*" from being
+# routed to the Google SDK. Any ID from GET /v1/models works as
 # "martllm/<id>".
 _MARTLLM_POPULAR = [
     "martllm/deepseek/deepseek-v4.1-flash",
