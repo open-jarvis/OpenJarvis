@@ -19,6 +19,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class MCPSessionExpiredError(RuntimeError):
+    """Raised when an MCP server rejects a stale ``Mcp-Session-Id`` with HTTP 404."""
+
+
 class MCPTransport(ABC):
     """Abstract transport layer for MCP communication."""
 
@@ -336,6 +340,12 @@ class StreamableHTTPTransport(MCPTransport):
                 f"Timeout communicating with MCP server at {self._safe_url()}: {exc}"
             ) from exc
         except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404 and "Mcp-Session-Id" in headers:
+                self._session_id = None
+                raise MCPSessionExpiredError(
+                    f"MCP server at {self._safe_url()} returned HTTP 404 "
+                    f"(session expired)"
+                ) from exc
             raise RuntimeError(
                 f"MCP server at {self._safe_url()} returned HTTP "
                 f"{exc.response.status_code}"
@@ -401,6 +411,7 @@ SSETransport = StreamableHTTPTransport
 
 __all__ = [
     "InProcessTransport",
+    "MCPSessionExpiredError",
     "MCPTransport",
     "SSETransport",
     "StdioTransport",
