@@ -6,7 +6,7 @@ from openjarvis.jarvis_x.engine_bridge import EngineBridge
 from openjarvis.jarvis_x.vision import LocalVisionAnalyzer, VisionUnavailable
 
 
-_PNG = b"\\x89PNG\\r\\n\\x1a\\n" + b"test-image-data"
+_PNG = b"\x89PNG\r\n\x1a\n" + b"test-image-data"
 
 
 class FakeEngine:
