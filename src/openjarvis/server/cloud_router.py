@@ -165,6 +165,28 @@ def _to_google_contents(messages: Sequence[Message]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+_ERROR_BODY_LIMIT = 500
+
+
+async def _raise_for_status(resp: httpx.Response) -> None:
+    """Like ``raise_for_status()``, but keep the upstream error body.
+
+    Providers explain failures (unknown model, no credits, bad key) in the
+    response body; the bare status line hides that from the user.
+    """
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        body = (await resp.aread()).decode("utf-8", "replace").strip()
+        if not body:
+            raise
+        if len(body) > _ERROR_BODY_LIMIT:
+            body = body[:_ERROR_BODY_LIMIT] + "..."
+        raise httpx.HTTPStatusError(
+            f"{exc}: {body}", request=exc.request, response=exc.response
+        ) from exc
+
+
 async def _stream_openai(
     model: str,
     messages: Sequence[Message],
@@ -196,7 +218,7 @@ async def _stream_openai(
                 "Content-Type": "application/json",
             },
         ) as resp:
-            resp.raise_for_status()
+            await _raise_for_status(resp)
             async for line in resp.aiter_lines():
                 if not line.startswith("data: "):
                     continue
@@ -245,7 +267,7 @@ async def _stream_anthropic(
                 "Content-Type": "application/json",
             },
         ) as resp:
-            resp.raise_for_status()
+            await _raise_for_status(resp)
             async for line in resp.aiter_lines():
                 if not line.startswith("data: "):
                     continue
@@ -287,7 +309,7 @@ async def _stream_google(
 
     async with httpx.AsyncClient(timeout=180) as client:
         async with client.stream("POST", url, json=payload) as resp:
-            resp.raise_for_status()
+            await _raise_for_status(resp)
             async for line in resp.aiter_lines():
                 if not line.startswith("data: "):
                     continue
@@ -338,7 +360,7 @@ async def stream_local(
     host = _ollama_host()
     async with httpx.AsyncClient(timeout=300) as client:
         async with client.stream("POST", f"{host}/api/chat", json=payload) as resp:
-            resp.raise_for_status()
+            await _raise_for_status(resp)
             async for line in resp.aiter_lines():
                 if not line:
                     continue
@@ -359,7 +381,7 @@ async def list_local_models() -> list[str]:
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(f"{host}/api/tags")
-            resp.raise_for_status()
+            await _raise_for_status(resp)
             data = resp.json()
             return [m["name"] for m in data.get("models", [])]
     except Exception:
