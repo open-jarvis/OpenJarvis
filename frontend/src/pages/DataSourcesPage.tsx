@@ -1471,17 +1471,17 @@ function SendBlueSection({
           </div>
           <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
             <a
-              href="https://sendblue.co"
+              href="https://sendblue.com"
               target="_blank"
               rel="noopener noreferrer"
               style={{ color: 'var(--color-accent)', fontSize: 12, textDecoration: 'underline' }}
             >
-              1. Sign up at sendblue.co &rarr;
+              1. Sign up at sendblue.com &rarr;
             </a>
           </div>
           <div style={{ marginBottom: 8 }}>
             <a
-              href="https://dashboard.sendblue.co/api-credentials"
+              href="https://dashboard.sendblue.com/"
               target="_blank"
               rel="noopener noreferrer"
               style={{ color: 'var(--color-accent)', fontSize: 12, textDecoration: 'underline' }}

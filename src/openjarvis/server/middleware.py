@@ -54,7 +54,10 @@ def create_security_middleware() -> Any:
             # as a blob URL; default-src alone refused it.
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self' 'unsafe-inline' 'unsafe-eval'; "
-                "media-src 'self' blob:"
+                "media-src 'self' blob:; "
+                # The dashboard page embeds the local Synapse console.
+                "connect-src 'self' http://127.0.0.1:8787; "
+                "frame-src 'self' http://127.0.0.1:8787"
             )
             return response
 
@@ -70,6 +73,8 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "strict-origin-when-cross-origin",
     "Permissions-Policy": "camera=(), microphone=(self), geolocation=()",
     "Content-Security-Policy": (
-        "default-src 'self' 'unsafe-inline' 'unsafe-eval'; media-src 'self' blob:"
+        "default-src 'self' 'unsafe-inline' 'unsafe-eval'; media-src 'self' blob:; "
+        "connect-src 'self' http://127.0.0.1:8787; "
+        "frame-src 'self' http://127.0.0.1:8787"
     ),
 }

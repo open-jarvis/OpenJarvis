@@ -4,6 +4,7 @@ import {
   MessageSquare,
   Plus,
   BarChart3,
+  LayoutDashboard,
   Settings,
   Search,
   PanelLeftClose,
@@ -17,6 +18,9 @@ import {
   Loader2,
   ScrollText,
   Database,
+  Orbit,
+  Boxes,
+  Link2,
 } from 'lucide-react';
 import { ConversationList } from './ConversationList';
 import { useAppStore } from '../../lib/store';
@@ -45,18 +49,22 @@ export function Sidebar() {
   const handleNewChat = () => {
     // Don't create a new chat if the current one is empty
     if (messages.length === 0) {
-      navigate('/');
+      navigate('/chat');
       return;
     }
     createConversation(selectedModel);
-    navigate('/');
+    navigate('/chat');
   };
 
   const navItems = [
-    { path: '/', icon: MessageSquare, label: 'Chat' },
-    { path: '/dashboard', icon: BarChart3, label: 'Dashboard' },
+    { path: '/dashboard', icon: LayoutDashboard, label: 'Dashboard' },
+    { path: '/chat', icon: MessageSquare, label: 'Chat' },
+    { path: '/telemetry', icon: BarChart3, label: 'Telemetry' },
     { path: '/data-sources', icon: Database, label: 'Data Sources' },
     { path: '/agents', icon: Bot, label: 'Agents' },
+    { path: '/command-deck', icon: Orbit, label: 'Command Deck' },
+    { path: '/ai-fabric', icon: Boxes, label: 'AI Fabric' },
+    { path: '/link-matrix', icon: Link2, label: 'Link Matrix' },
     { path: '/logs', icon: ScrollText, label: 'Logs' },
     { path: '/settings', icon: Settings, label: 'Settings' },
     { path: '/get-started', icon: Rocket, label: 'Get Started' },
