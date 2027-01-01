@@ -55,3 +55,23 @@ def test_bridge_handles_health_probe_errors():
         TaskKind.CHAT, online=False
     )
     assert result.engine is None
+
+
+
+def test_bridge_accepts_native_ollama_engine_key():
+    local = FakeEngine()
+    result = EngineBridge({"ollama": local}).select(TaskKind.CHAT, online=False)
+    assert result.engine_key == "ollama"
+    assert result.engine is local
+
+
+def test_bridge_recognises_cloud_engine_by_attribute():
+    class CloudEngine(FakeEngine):
+        is_cloud = True
+
+    cloud = CloudEngine()
+    result = EngineBridge({"anthropic": cloud}).select(
+        TaskKind.CHAT, online=True
+    )
+    assert result.engine_key == "anthropic"
+    assert result.engine is cloud
