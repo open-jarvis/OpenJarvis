@@ -10,6 +10,7 @@ import pytest
 fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
+from openjarvis.engine._base import EngineConnectionError  # noqa: E402
 from openjarvis.server.app import create_app  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -514,6 +515,18 @@ class TestModelsEndpointExtended:
         assert resp.status_code == 200
         # The endpoint returns whatever list_models() gives
         assert resp.json()["object"] == "list"
+
+    def test_models_list_engine_connection_error_returns_502(self):
+        engine = _make_engine()
+        engine.list_models.side_effect = EngineConnectionError(
+            "lmstudio engine not reachable at http://localhost:1234"
+        )
+        client = TestClient(create_app(engine, "test-model"))
+
+        response = client.get("/v1/models")
+
+        assert response.status_code == 502
+        assert "not reachable" in response.json()["detail"]
 
     def test_models_list_offloads_engine_list_models(self):
         engine = _make_engine(models=["qwen3.5:4b"])

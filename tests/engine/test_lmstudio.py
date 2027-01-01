@@ -95,3 +95,36 @@ class TestLMStudioListModels:
                 )
             )
             assert engine.list_models() == ["llama-3.1-8b", "phi-3-mini"]
+
+    def test_list_models_normalizes_v1_host(self) -> None:
+        engine = LMStudioEngine(host="http://testhost:1234/v1")
+        with respx.mock:
+            route = respx.get("http://testhost:1234/v1/models").mock(
+                return_value=httpx.Response(200, json={"data": [{"id": "gemma"}]})
+            )
+            assert engine.list_models() == ["gemma"]
+            assert route.called
+
+    def test_list_models_connection_error(self, engine: LMStudioEngine) -> None:
+        with respx.mock:
+            respx.get("http://testhost:1234/v1/models").mock(
+                side_effect=httpx.ConnectError("refused")
+            )
+            with pytest.raises(EngineConnectionError, match="not reachable"):
+                engine.list_models()
+
+    def test_list_models_timeout_error(self, engine: LMStudioEngine) -> None:
+        with respx.mock:
+            respx.get("http://testhost:1234/v1/models").mock(
+                side_effect=httpx.TimeoutException("timed out")
+            )
+            with pytest.raises(EngineConnectionError, match="not reachable"):
+                engine.list_models()
+
+    def test_list_models_http_error(self, engine: LMStudioEngine) -> None:
+        with respx.mock:
+            respx.get("http://testhost:1234/v1/models").mock(
+                return_value=httpx.Response(404, text="Not found")
+            )
+            with pytest.raises(EngineConnectionError, match="HTTP 404"):
+                engine.list_models()

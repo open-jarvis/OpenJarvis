@@ -16,6 +16,7 @@ from fastapi.responses import StreamingResponse
 
 from openjarvis.core.paths import get_config_dir
 from openjarvis.core.types import Message, Role, ToolCall
+from openjarvis.engine._base import EngineConnectionError
 from openjarvis.server.model_capabilities import is_embed_only_model
 from openjarvis.server.models import (
     ChatCompletionChunk,
@@ -1226,7 +1227,10 @@ async def list_models(request: Request) -> ModelListResponse:
     # retain provider-qualified IDs owned by configured engines like LiteLLM or NIM.
     # Fall back to direct Ollama query only when the engine returns nothing.
     engine = request.app.state.engine
-    all_ids = await asyncio.to_thread(engine.list_models)
+    try:
+        all_ids = await asyncio.to_thread(engine.list_models)
+    except EngineConnectionError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     known_models = set(all_ids)
     model_ids = [
         m
