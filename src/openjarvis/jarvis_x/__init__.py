@@ -12,6 +12,7 @@ from openjarvis.jarvis_x.connectivity import Connectivity, ConnectivityState, cl
 from openjarvis.jarvis_x.permissions import ActionRisk, ActionReview, review_action
 from openjarvis.jarvis_x.routing import ModelRouter, RouteDecision, TaskKind
 from openjarvis.jarvis_x.task_queue import OfflineTaskQueue, QueuedTask
+from openjarvis.jarvis_x.vision import LocalVisionAnalyzer, VisionObservation, VisionUnavailable
 
 __all__ = [
     "ActionReview",
@@ -21,10 +22,13 @@ __all__ = [
     "DesktopControlUnavailable",
     "DesktopStatus",
     "WindowInfo",
+    "VisionObservation",
+    "VisionUnavailable",
     "EngineBridge",
     "EngineSelection",
     "ConnectivityState",
     "LocalDesktopController",
+    "LocalVisionAnalyzer",
     "ModelRouter",
     "OfflineTaskQueue",
     "QueuedTask",
