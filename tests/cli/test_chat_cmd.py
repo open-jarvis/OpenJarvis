@@ -19,8 +19,8 @@ from openjarvis.agents._stubs import (
     ToolUsingAgent,
 )
 from openjarvis.cli._voice_chat import VOICE_EXIT, VoiceSession, record_voice, speak
-from openjarvis.cli.chat_cmd import _read_input, chat
-from openjarvis.core.config import JarvisConfig
+from openjarvis.cli.chat_cmd import _configure_computer_use, _read_input, chat
+from openjarvis.core.config import JarvisConfig, resolve_mcp_servers
 from openjarvis.core.events import Event, EventBus, EventType
 from openjarvis.core.registry import AgentRegistry, ToolRegistry
 from openjarvis.core.types import Role, ToolCall, ToolResult
@@ -84,7 +84,30 @@ class TestChatCommand:
         assert "--agent" in result.output
         assert "--tools" in result.output
         assert "--system" in result.output
+        assert "--computer-use" in result.output
+        assert "--computer-control" in result.output
 
+    def test_computer_use_configures_read_tools_and_native_server(self) -> None:
+        config = JarvisConfig()
+
+        tools = _configure_computer_use(config, include_control=False)
+        servers = resolve_mcp_servers(config.tools.mcp.servers, config._config_dir)
+
+        assert config.tools.mcp.enabled is True
+        assert "computer_screenshot" in tools
+        assert "computer_click" not in tools
+        assert servers[-1]["name"] == "openjarvis-computer-use"
+        assert "--enable-control" not in servers[-1]["args"]
+
+    def test_computer_control_registers_mouse_and_keyboard_tools(self) -> None:
+        config = JarvisConfig()
+
+        tools = _configure_computer_use(config, include_control=True)
+        servers = resolve_mcp_servers(config.tools.mcp.servers, config._config_dir)
+
+        assert "computer_click" in tools
+        assert "computer_type_text" in tools
+        assert "--enable-control" in servers[-1]["args"]
     def test_slash_commands_listed(self) -> None:
         result = CliRunner().invoke(chat, ["--help"])
         assert result.exit_code == 0

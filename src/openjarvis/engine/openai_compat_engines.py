@@ -16,6 +16,9 @@ _ENGINES = {
     "uzu": ("UzuEngine", "http://localhost:8000", ""),
     "apple_fm": ("AppleFmEngine", "http://localhost:8079", "/v1"),
     "lemonade": ("LemonadeEngine", "http://localhost:13305", "/v1"),
+    # FreeLLMAPI is a separate OpenAI-compatible gateway. Keep its provider
+    # keys in FreeLLMAPI; OpenJarvis only receives its unified API key.
+    "freellmapi": ("FreeLLMAPIEngine", "http://127.0.0.1:3001", "/v1"),
 }
 
 for _key, (_cls_name, _default_host, _api_prefix) in _ENGINES.items():

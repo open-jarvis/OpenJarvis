@@ -105,6 +105,20 @@ class _FalseyDenyAllPolicy(_RecordingPolicy):
         return False
 
 
+def test_json_safe_metadata_excludes_screenshot_payloads():
+    metadata = ToolExecutor._json_safe_metadata(
+        {
+            "images": ["large-base64-screen-data"],
+            "image_mime_types": ["image/png"],
+            "arguments": {"region": "main-display"},
+        }
+    )
+
+    assert "images" not in metadata
+    assert "image_mime_types" not in metadata
+    assert metadata["arguments"] == {"region": "main-display"}
+
+
 # ---------------------------------------------------------------------------
 # ToolSpec tests
 # ---------------------------------------------------------------------------

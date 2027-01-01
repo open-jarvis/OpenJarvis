@@ -68,9 +68,9 @@ class Message:
     tool_calls: Optional[List[ToolCall]] = None
     tool_call_id: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
-    # Base64-encoded image data for vision-capable models (e.g. gemma3,
-    # qwen2.5-vl). Forwarded to Ollama's /api/chat "images" field; None or
-    # empty for text-only messages (the common case).
+    # Base64-encoded image data for vision-capable engines. Provider-specific
+    # serializers translate this to the image format their API expects; None
+    # or empty for text-only messages.
     images: Optional[List[str]] = None
 
     @property

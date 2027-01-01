@@ -8,7 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from openjarvis.agents._stubs import AgentContext
-from openjarvis.agents.native_react import NativeReActAgent
+from openjarvis.agents.native_react import NativeReActAgent, _tool_observation_message
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.registry import AgentRegistry
 from openjarvis.core.types import Conversation, Message, Role, ToolResult
@@ -17,6 +17,23 @@ from openjarvis.tools._stubs import BaseTool, ToolSpec
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def test_tool_observation_message_preserves_screenshot_image():
+    result = ToolResult(
+        tool_name="computer_screenshot",
+        content="Screenshot captured",
+        metadata={
+            "images": ["cG5nLWJ5dGVz"],
+            "image_mime_types": ["image/png"],
+        },
+    )
+
+    message = _tool_observation_message(result)
+
+    assert message.content == "Observation: Screenshot captured"
+    assert message.images == ["cG5nLWJ5dGVz"]
+    assert message.metadata["image_mime_types"] == ["image/png"]
 
 
 class _CalculatorStub(BaseTool):

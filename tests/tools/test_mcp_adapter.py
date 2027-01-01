@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import pytest
 
 from openjarvis.mcp.client import MCPClient
@@ -91,6 +93,77 @@ class TestMCPToolAdapter:
         spec = ToolSpec(name="calculator", description="Calc", parameters={})
         adapter = MCPToolAdapter(client, spec)
         assert adapter.tool_id == "mcp_adapter"
+
+
+class TestMCPComputerUseAdapter:
+    def test_screenshot_image_is_preserved_for_vision(self):
+        class FakeClient:
+            def call_tool(self, name, arguments):
+                return {
+                    "content": [
+                        {"type": "text", "text": "Captured desktop."},
+                        {
+                            "type": "image",
+                            "mimeType": "image/png",
+                            "data": base64.b64encode(b"test-png").decode("ascii"),
+                        },
+                    ],
+                    "isError": False,
+                }
+
+        adapter = MCPToolAdapter(
+            FakeClient(),
+            ToolSpec(name="computer_screenshot", description="Capture screen"),
+        )
+        result = adapter.execute()
+
+        assert result.success is True
+        assert "Captured desktop." in result.content
+        assert result.metadata["images"] == [
+            base64.b64encode(b"test-png").decode("ascii")
+        ]
+        assert result.metadata["image_mime_types"] == ["image/png"]
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        [
+            "computer_screenshot",
+            "computer_screenshot_region",
+            "computer_click",
+            "computer_type_text",
+        ],
+    )
+    def test_private_screen_and_input_tools_require_confirmation(self, tool_name):
+        adapter = MCPToolAdapter(
+            MCPClient(InProcessTransport(MCPServer([]))),
+            ToolSpec(name=tool_name, description=""),
+        )
+        assert adapter.spec.requires_confirmation is True
+
+    def test_status_tool_does_not_require_confirmation(self):
+        adapter = MCPToolAdapter(
+            MCPClient(InProcessTransport(MCPServer([]))),
+            ToolSpec(name="computer_status", description=""),
+        )
+        assert adapter.spec.requires_confirmation is False
+
+    def test_unsupported_image_mime_is_not_forwarded(self):
+        class FakeClient:
+            def call_tool(self, name, arguments):
+                return {
+                    "content": [{
+                        "type": "image",
+                        "mimeType": "image/svg+xml",
+                        "data": base64.b64encode(b"svg").decode("ascii"),
+                    }],
+                    "isError": False,
+                }
+
+        result = MCPToolAdapter(
+            FakeClient(), ToolSpec(name="computer_screenshot", description="")
+        ).execute()
+        assert not result.metadata.get("images")
+        assert "unsupported MIME type" in result.content
 
 
 class TestMCPToolProvider:
