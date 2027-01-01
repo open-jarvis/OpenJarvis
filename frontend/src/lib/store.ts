@@ -151,6 +151,8 @@ const INITIAL_STREAM: StreamState = {
   content: '',
 };
 
+const initialViewportWidth = typeof window === 'undefined' ? 1280 : window.innerWidth;
+
 interface AppState {
   // Conversations
   conversations: Conversation[];
@@ -292,8 +294,8 @@ export const useAppStore = create<AppState>((set, get) => {
     settings: loadSettings(),
 
     commandPaletteOpen: false,
-    sidebarOpen: true,
-    systemPanelOpen: true,
+    sidebarOpen: initialViewportWidth >= 768,
+    systemPanelOpen: initialViewportWidth >= 1280,
 
     optInEnabled: localStorage.getItem(OPTIN_KEY) === 'true',
     optInDisplayName: localStorage.getItem(OPTIN_NAME_KEY) || '',

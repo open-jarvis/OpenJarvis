@@ -1,4 +1,5 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
+import { useRef, useCallback, useEffect, useState } from 'react';
+import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { Send, Square, Paperclip, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAppStore, generateId } from '../../lib/store';
@@ -21,6 +22,12 @@ import type {
   TokenUsage,
   ToolCallInfo,
 } from '../../types';
+
+interface InputAreaProps {
+  input: string;
+  onInputChange: Dispatch<SetStateAction<string>>;
+  inputRef: RefObject<HTMLTextAreaElement | null>;
+}
 
 // While Deep Research is toggled on, poll connected sources for sync
 // progress so we can surface "Searching over N items — sync in progress"
@@ -80,9 +87,7 @@ function useResearchCorpusSync(enabled: boolean): {
   return state;
 }
 
-export function InputArea() {
-  const [input, setInput] = useState('');
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+export function InputArea({ input, onInputChange, inputRef }: InputAreaProps) {
   const abortRef = useRef<AbortController | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -146,7 +151,7 @@ export function InputArea() {
       try {
         const text = await stopRecording();
         if (text) {
-          setInput((prev) => (prev ? prev + ' ' + text : text));
+          onInputChange((prev) => (prev ? prev + ' ' + text : text));
         }
       } catch {
         // Error is captured in useSpeech
@@ -154,14 +159,14 @@ export function InputArea() {
     } else {
       await startRecording();
     }
-  }, [speechState, startRecording, stopRecording]);
+  }, [speechState, startRecording, stopRecording, onInputChange]);
 
   useEffect(() => {
-    const el = textareaRef.current;
+    const el = inputRef.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 200) + 'px';
-  }, [input]);
+  }, [input, inputRef]);
 
   const stopStreaming = useCallback(() => {
     abortRef.current?.abort();
@@ -180,7 +185,7 @@ export function InputArea() {
       return;
     }
 
-    setInput('');
+    onInputChange('');
 
     let convId = activeId;
     if (!convId) {
@@ -544,6 +549,7 @@ export function InputArea() {
     deepResearch,
     temperature,
     maxTokens,
+    onInputChange,
   ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -596,11 +602,12 @@ export function InputArea() {
         }}
       >
         <textarea
-          ref={textareaRef}
+          ref={inputRef}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => onInputChange(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={selectedModel ? 'Message OpenJarvis...' : 'Pick a model first (⌘K)...'}
+          aria-label="Message OpenJarvis"
           rows={1}
           className="flex-1 bg-transparent outline-none resize-none text-sm leading-relaxed"
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
