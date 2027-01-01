@@ -888,6 +888,20 @@ BUILTIN_MODELS: List[ModelSpec] = [
         },
     ),
     ModelSpec(
+        model_id="MiniMax-M4",
+        name="MiniMax M4",
+        parameter_count_b=2740.0,
+        context_length=1_000_000,
+        supported_engines=("cloud",),
+        provider="minimax",
+        requires_api_key=True,
+        metadata={
+            "pricing_input": 0.80,
+            "pricing_output": 3.10,
+            "url": "https://platform.minimax.io/docs/guides/models-intro",
+        },
+    ),
+    ModelSpec(
         model_id="MiniMax-M2.7",
         name="MiniMax M2.7",
         parameter_count_b=0.0,
