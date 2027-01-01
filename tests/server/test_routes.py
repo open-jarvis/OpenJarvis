@@ -565,6 +565,20 @@ class TestChatCompletions:
         )
         assert resp.status_code == 200
 
+    def test_internet_diagnostic(self, client):
+        expected = {
+            "status": "ok",
+            "message": "Reachable (HTTP 200)",
+            "details": "HTTPS check to https://pypi.org/",
+        }
+        with patch(
+            "openjarvis.server.routes.internet_connectivity_check",
+            return_value=expected,
+        ):
+            response = client.get("/v1/diagnostics/internet")
+        assert response.status_code == 200
+        assert response.json() == expected
+
     def test_streaming(self, client):
         resp = client.post(
             "/v1/chat/completions",

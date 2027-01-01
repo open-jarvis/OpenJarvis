@@ -5,6 +5,8 @@ from __future__ import annotations
 import ipaddress
 from urllib.parse import urlsplit
 
+import httpx
+
 _PRIVATE_NETWORKS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -85,3 +87,34 @@ def endpoint_is_local_network(endpoint: object) -> bool:
         address.version == network.version and address in network
         for network in _PRIVATE_NETWORKS
     )
+
+
+def internet_connectivity_check(timeout: float = 5.0) -> dict[str, str]:
+    """Check outbound HTTPS access using response headers only."""
+    url = "https://pypi.org/"
+    try:
+        with httpx.stream(
+            "GET", url, timeout=timeout, follow_redirects=True
+        ) as response:
+            return {
+                "status": "ok",
+                "message": f"Reachable (HTTP {response.status_code})",
+                "details": f"HTTPS check to {url}",
+            }
+    except httpx.TimeoutException:
+        return {
+            "status": "warn",
+            "message": f"HTTPS check timed out after {timeout:g} seconds",
+            "details": (
+                f"Could not reach {url}. Check your connection, DNS, or proxy."
+            ),
+        }
+    except httpx.RequestError as exc:
+        return {
+            "status": "warn",
+            "message": f"HTTPS check failed ({type(exc).__name__})",
+            "details": (
+                f"Could not reach {url}. Check your connection, DNS, firewall, "
+                "or proxy."
+            ),
+        }
