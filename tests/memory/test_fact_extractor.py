@@ -103,3 +103,31 @@ def test_filters_non_fact_tokens():
     engine = FakeEngine('["none", "N/A", "Real fact"]')
     extractor = FactExtractor(engine, "m")
     assert extractor.extract("x", "y") == ["Real fact"]
+
+
+def test_unquoted_bracketed_lines_lose_their_brackets():
+    # Real qwen3.5:4b output for a French exchange: one unquoted "list" per line.
+    engine = FakeEngine(
+        "[Utilisateur est allergique aux noisettes]\n"
+        "[Utilisateur préfère des réponses courtes]"
+    )
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("x", "y") == [
+        "Utilisateur est allergique aux noisettes",
+        "Utilisateur préfère des réponses courtes",
+    ]
+
+
+def test_unquoted_bracketed_list_is_not_split_on_commas():
+    # Not valid JSON; a fact may itself contain a comma, so the content is
+    # kept whole rather than guessed apart.
+    engine = FakeEngine("[User lives in Lyon, France]")
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("x", "y") == ["User lives in Lyon, France"]
+
+
+def test_prompt_asks_for_double_quoted_strings():
+    engine = FakeEngine("[]")
+    FactExtractor(engine, "m").extract("x", "y")
+    system_message = engine.calls[0][0][0]
+    assert "double quotes" in system_message.content
