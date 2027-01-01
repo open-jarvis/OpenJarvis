@@ -1,30 +1,51 @@
 # JARVIS X local desktop control
 
-The `LocalDesktopController` adapter provides a small local interface for
-screen capture, pointer movement, clicks, text entry, and single-key presses.
+JARVIS X now exposes three tools through the OpenJarvis tool registry:
+
+- `jarvis_x_desktop_status` — reports activation and screen dimensions.
+- `jarvis_x_desktop_screenshot` — captures a PNG and returns base64 image data in tool metadata.
+- `jarvis_x_desktop_action` — supports bounded click, pointer move, text entry, and key press actions.
 
 ## Safety and activation
 
 - Desktop control is **disabled by default**.
-- The adapter is not registered as an AI tool in this stage.
-- Applications must explicitly construct it with `enabled=True`.
-- Before agent integration, each consequential operation must pass through
-  JARVIS X action review and the application's approval mechanism.
+- On Windows, explicitly opt in for the process by setting
+  `JARVIS_X_DESKTOP_ENABLED=1`.
+- Install the optional PyAutoGUI dependency before enabling the real backend.
+- The action tool has `requires_confirmation=True` and requires the
+  `computer:control` capability. The screenshot tool requires
+  `computer:observe`.
+- The application must use OpenJarvis's interactive confirmation callback and
+  capability policy. If confirmation is unavailable, the action is not run.
 - Coordinates are checked against the current screen dimensions.
-- Click counts, movement duration, typing length, and key-name length are bounded.
-- Screen images remain local unless a separate, explicit sharing feature is added.
+- Click count, movement duration, typing length, and key-name length are bounded.
+- Do not send screenshots to a cloud model unless the user has explicitly
+  enabled that data-sharing route. This tool itself only returns local image data.
 
-## Optional Windows dependency
+## Windows setup
 
-Install PyAutoGUI in the project environment when you are ready to test the
-real Windows backend:
+From the repository root:
 
 ```powershell
-uv pip install "pyautogui>=0.9.54"
+uv sync --extra dev --extra computer
 ```
 
-The package is imported lazily, so the core project does not require it.
-The first real desktop test should be performed locally with the controller
-disabled until the user explicitly opts in. A future stage will add a UI
-permission toggle, live preview, action logging, and approval-aware tool
-registration.
+For the current PowerShell session only, opt in after the dependency is installed:
+
+```powershell
+$env:JARVIS_X_DESKTOP_ENABLED = "1"
+```
+
+Restart the JARVIS process after changing the environment variable. To turn it
+off again:
+
+```powershell
+Remove-Item Env:JARVIS_X_DESKTOP_ENABLED
+```
+
+## Current limitations
+
+The tools provide desktop input and screenshot capture, not visual reasoning.
+A vision-capable model bridge, application/window discovery, action verification,
+live preview, and a user-facing permission toggle are still future work.
+Do not describe this stage as a complete autonomous computer operator.
