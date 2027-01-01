@@ -27,6 +27,17 @@ from openjarvis.intelligence.model_catalog import resolve_model_id_for_engine
 logger = logging.getLogger(__name__)
 
 
+def normalize_openai_base_url(url: str) -> str:
+    """Strip a single trailing ``/v1`` segment from an OpenAI-compatible base URL.
+
+    Users often supply the full API prefix, while the engine appends ``/v1``
+    to request paths. Only a literal trailing ``/v1`` is stripped; proxy and
+    gateway path prefixes are preserved.
+    """
+    base = url.rstrip("/")
+    return base[: -len("/v1")] if base.endswith("/v1") else base
+
+
 class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
     """Base for engines that serve the OpenAI ``/v1/chat/completions`` API."""
 
@@ -50,9 +61,9 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         # Sanitize the engine id for env-var lookup ("openai-compat" ->
         # "OPENAI_COMPAT_..."); shells cannot set hyphenated variable names.
         env_prefix = self.engine_id.upper().replace("-", "_")
-        self._host = (
+        self._host = normalize_openai_base_url(
             host or os.environ.get(f"{env_prefix}_HOST") or self._default_host
-        ).rstrip("/")
+        )
         # Bearer auth for endpoints started with e.g. ``vllm serve --api-key``.
         # Setting it on the client covers generate/stream/stream_full/
         # list_models/health alike; ``None`` keeps requests header-free.
@@ -308,18 +319,17 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         try:
             resp = self._client.get(f"{self._api_prefix}/models")
             resp.raise_for_status()
-        except (
-            httpx.ConnectError,
-            httpx.TimeoutException,
-            httpx.HTTPStatusError,
-        ) as exc:
-            logger.warning(
-                "Failed to list models from %s at %s: %s",
-                self.engine_id,
-                self._host,
-                exc,
-            )
-            return []
+        except (httpx.ConnectError, httpx.TimeoutException) as exc:
+            raise EngineConnectionError(
+                f"{self.engine_id} engine not reachable at {self._host}"
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text.strip()
+            suffix = f": {detail}" if detail else ""
+            raise EngineConnectionError(
+                f"{self.engine_id} engine at {self._host} returned HTTP "
+                f"{exc.response.status_code}{suffix}"
+            ) from exc
         data = resp.json()
         return [m["id"] for m in data.get("data", [])]
 
@@ -343,4 +353,8 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
 
 # ``EngineContextLengthError`` moved to ``openjarvis.engine._base``; re-exported
 # here for callers/tests that import it from this module.
-__all__ = ["_OpenAICompatibleEngine", "EngineContextLengthError"]
+__all__ = [
+    "_OpenAICompatibleEngine",
+    "EngineContextLengthError",
+    "normalize_openai_base_url",
+]

@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from openjarvis.core.registry import EngineRegistry
-from openjarvis.engine._openai_compat import _OpenAICompatibleEngine
+from openjarvis.engine._openai_compat import (
+    _OpenAICompatibleEngine,
+    normalize_openai_base_url,
+)
 
 _ENGINES = {
     "vllm": ("VLLMEngine", "http://localhost:8000", "/v1"),
@@ -26,20 +29,6 @@ for _key, (_cls_name, _default_host, _api_prefix) in _ENGINES.items():
     )
     EngineRegistry.register(_key)(_cls)
     globals()[_cls_name] = _cls
-
-
-def normalize_openai_base_url(url: str) -> str:
-    """Strip a single trailing ``/v1`` segment from a user-supplied base URL.
-
-    Users habitually pass ``http://host:8000/v1`` (the full OpenAI-compatible
-    prefix); the engine's ``_api_prefix`` re-appends ``/v1`` to every request
-    path, so a trailing copy would double up as ``/v1/v1``. Only a literal
-    trailing ``/v1`` is stripped — proxy/gateway path prefixes are preserved.
-    """
-    base = url.rstrip("/")
-    if base.endswith("/v1"):
-        base = base[: -len("/v1")]
-    return base
 
 
 class OpenAICompatEngine(_OpenAICompatibleEngine):
