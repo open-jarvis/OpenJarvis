@@ -385,6 +385,10 @@ impl PyLoopGuard {
         self.inner.check(tool_name, arguments)
     }
 
+    fn check_with_key(&mut self, tool_name: &str, arguments: &str) -> Option<(String, String)> {
+        self.inner.check_with_key(tool_name, arguments)
+    }
+
     fn reset(&mut self) {
         self.inner.reset()
     }

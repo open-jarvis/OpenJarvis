@@ -72,16 +72,31 @@ class LoopGuard:
     def check_call(self, tool_name: str, arguments: str) -> LoopVerdict:
         """Check whether a tool call should proceed or be blocked."""
         if self._rust_impl is not None:
-            rust_result = self._rust_impl.check(tool_name, arguments)
-            # Support both raw Rust return (str | None) and LoopVerdict
-            if isinstance(rust_result, LoopVerdict):
-                verdict = rust_result
-            elif rust_result is not None:
-                self._emit_triggered("rust_guard", tool_name)
-                verdict = LoopVerdict(blocked=True, reason=rust_result)
-                verdict._warn_key = f"tool:{tool_name}"
+            if hasattr(self._rust_impl, "check_with_key"):
+                rust_result = self._rust_impl.check_with_key(tool_name, arguments)
+                if rust_result is not None:
+                    reason, warn_key = rust_result
+                    reason_type = {
+                        "identical": "identical_call",
+                        "poll": "poll_budget",
+                        "ping_pong": "ping_pong",
+                    }.get(warn_key.split(":", 1)[0], "rust_guard")
+                    self._emit_triggered(reason_type, tool_name)
+                    verdict = LoopVerdict(blocked=True, reason=reason)
+                    verdict._warn_key = warn_key
+                else:
+                    verdict = LoopVerdict()
             else:
-                verdict = LoopVerdict()
+                # Backward compatibility with older Rust extensions.
+                rust_result = self._rust_impl.check(tool_name, arguments)
+                if isinstance(rust_result, LoopVerdict):
+                    verdict = rust_result
+                elif rust_result is not None:
+                    self._emit_triggered("rust_guard", tool_name)
+                    verdict = LoopVerdict(blocked=True, reason=rust_result)
+                    verdict._warn_key = f"tool:{tool_name}"
+                else:
+                    verdict = LoopVerdict()
         else:
             verdict = self._python_check(tool_name, arguments)
 

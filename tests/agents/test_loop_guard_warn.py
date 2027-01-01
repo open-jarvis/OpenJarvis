@@ -15,9 +15,9 @@ def test_warn_before_block_first_cycle_warns():
     # Simulate the Rust backend blocking on the second identical call
     mock_rust = MagicMock()
     # The native boundary returns None or a reason string, not a Python verdict.
-    mock_rust.check.side_effect = [
+    mock_rust.check_with_key.side_effect = [
         None,
-        "identical_calls:search",
+        ("identical_calls:search", "identical:search"),
     ]
     guard._rust_impl = mock_rust
     guard.check_call("search", '{"q": "test"}')
@@ -34,11 +34,11 @@ def test_warn_before_block_second_cycle_blocks():
     )
     guard = LoopGuard(config)
     mock_rust = MagicMock()
-    mock_rust.check.side_effect = [
+    mock_rust.check_with_key.side_effect = [
         None,
-        "identical_calls:search",
+        ("identical_calls:search", "identical:search"),
         None,
-        "identical_calls:search",
+        ("identical_calls:search", "identical:search"),
     ]
     guard._rust_impl = mock_rust
     guard.check_call("search", '{"q": "test"}')
@@ -58,9 +58,9 @@ def test_default_behavior_unchanged():
     )
     guard = LoopGuard(config)
     mock_rust = MagicMock()
-    mock_rust.check.side_effect = [
+    mock_rust.check_with_key.side_effect = [
         None,
-        "identical_calls:search",
+        ("identical_calls:search", "identical:search"),
     ]
     guard._rust_impl = mock_rust
     guard.check_call("search", '{"q": "test"}')
