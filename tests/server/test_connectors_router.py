@@ -558,25 +558,27 @@ def test_connect_granola_invalid_key_returns_400_keeps_existing(
 ) -> None:
     """A bad Granola key is rejected 400 and the existing credential survives."""
     import json
-    from unittest.mock import patch
 
-    from openjarvis.connectors.granola import GranolaConnector, GranolaKeyError
+    import respx
+
+    from openjarvis.connectors.granola import GranolaConnector
     from openjarvis.server.connectors_router import _instances
 
     creds = tmp_path / "granola.json"
     creds.write_text(json.dumps({"token": "grl_real_existing_key"}))
     _instances["granola"] = GranolaConnector(credentials_path=str(creds))
     try:
-        with patch(
-            "openjarvis.connectors.granola._granola_api_validate_key",
-            side_effect=GranolaKeyError(
-                "Invalid API key. Check your key in Granola Settings → API."
-            ),
-        ):
+        # Mock at the HTTP layer: the connect route reloads connector modules
+        # (_ensure_connectors_registered), which replaces any module-level
+        # function patched with unittest.mock and let this test reach the
+        # real Granola API.
+        with respx.mock(assert_all_called=True) as router:
+            probe = router.get("https://public-api.granola.ai/v1/notes").respond(401)
             resp = app.post(
                 "/v1/connectors/granola/connect",
                 json={"code": "fake-key-12345"},
             )
+        assert probe.called
         assert resp.status_code == 400
         assert "Invalid API key" in resp.json()["detail"]
         # The previously-working credential must be untouched.
@@ -709,10 +711,22 @@ def test_connect_weather_requires_location(app, tmp_path: Path) -> None:
         _instances.pop("weather", None)
 
 
-def test_connect_news_rss_requires_and_persists_feeds(app, tmp_path: Path) -> None:
+def test_connect_news_rss_requires_and_persists_feeds(
+    app, tmp_path: Path, monkeypatch
+) -> None:
     """A local connector with required setup cannot claim success for ``{}``."""
+    import socket
+
     from openjarvis.connectors.news_rss import NewsRSSConnector
     from openjarvis.server.connectors_router import _instances
+
+    # Feed URLs are resolved (and checked against the SSRF policy) at connect
+    # time. Answer that lookup with a public address so the test needs no DNS.
+    def _fake_getaddrinfo(host, port, *args, **kwargs):
+        assert host == "example.com"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.215.14", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
 
     path = tmp_path / "news_rss.json"
     instance = NewsRSSConnector(config_path=str(path))
