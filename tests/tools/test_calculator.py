@@ -70,6 +70,42 @@ class TestSafeEval:
         with pytest.raises(ValueError, match="unknown variable"):
             safe_eval("x + 1")
 
+    def test_calling_constant_raises_value_error(self, monkeypatch):
+        import openjarvis._rust_bridge as bridge
+
+        def _no_rust():
+            raise ImportError("no rust")
+
+        monkeypatch.setattr(bridge, "get_rust_module", _no_rust)
+        with pytest.raises(ValueError, match="Unknown function"):
+            safe_eval("pi()")
+        with pytest.raises(ValueError, match="Unknown function"):
+            safe_eval("e(1)")
+
+    def test_bool_and_complex_constants_rejected(self, monkeypatch):
+        import openjarvis._rust_bridge as bridge
+
+        def _no_rust():
+            raise ImportError("no rust")
+
+        monkeypatch.setattr(bridge, "get_rust_module", _no_rust)
+        with pytest.raises(ValueError, match="Unsupported constant type"):
+            safe_eval("True + 1")
+        with pytest.raises(ValueError, match="Unsupported constant type"):
+            safe_eval("1j")
+
+    def test_excessive_exponent_rejected(self, monkeypatch):
+        import openjarvis._rust_bridge as bridge
+
+        def _no_rust():
+            raise ImportError("no rust")
+
+        monkeypatch.setattr(bridge, "get_rust_module", _no_rust)
+        with pytest.raises(ValueError, match="Exponent"):
+            safe_eval("2 ** 100000")
+        with pytest.raises(ValueError, match="Exponent"):
+            safe_eval("9 ^ 9 ^ 9")
+
 
 class TestCalculatorTool:
     def test_spec(self):
