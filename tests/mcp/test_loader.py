@@ -282,6 +282,58 @@ class TestLoaderFailureIsolation:
         )
 
 
+class TestLoaderEnvExpansion:
+    """``url``/``token`` may reference env vars so secrets stay out of config."""
+
+    def test_token_from_env_var(self, _mock_mcp_stack, monkeypatch):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        monkeypatch.setenv("HOMEASSISTANT_TOKEN", "ha-llat-secret")
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {
+                    "name": "home-assistant",
+                    "url": "http://homeassistant.local:8123/api/mcp",
+                    "token": "${HOMEASSISTANT_TOKEN}",
+                }
+            ],
+        )
+        load_mcp_tools_from_config(cfg)
+        _mock_mcp_stack["http"].assert_called_once_with(
+            url="http://homeassistant.local:8123/api/mcp",
+            token="ha-llat-secret",
+        )
+
+    def test_url_from_env_var(self, _mock_mcp_stack, monkeypatch):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        monkeypatch.setenv("HA_URL", "http://ha.local:8123/api/mcp")
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[{"name": "ha", "url": "${HA_URL}"}],
+        )
+        load_mcp_tools_from_config(cfg)
+        _mock_mcp_stack["http"].assert_called_once_with(
+            url="http://ha.local:8123/api/mcp", token=None
+        )
+
+    def test_unset_env_var_is_left_verbatim(self, _mock_mcp_stack, monkeypatch):
+        from openjarvis.mcp.loader import load_mcp_tools_from_config
+
+        monkeypatch.delenv("MISSING_HA_TOKEN", raising=False)
+        cfg = _make_mcp_cfg(
+            enabled=True,
+            servers=[
+                {"name": "ha", "url": "http://x", "token": "${MISSING_HA_TOKEN}"}
+            ],
+        )
+        load_mcp_tools_from_config(cfg)
+        _mock_mcp_stack["http"].assert_called_once_with(
+            url="http://x", token="${MISSING_HA_TOKEN}"
+        )
+
+
 class TestLoaderServersFile:
     """``servers`` may name a JSON file, as documented and as SystemBuilder does."""
 
