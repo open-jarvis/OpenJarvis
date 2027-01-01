@@ -134,6 +134,44 @@ def test_load_keys_edge_cases_and_empty_quotes(tmp_path, monkeypatch):
     assert keys["MISMATCHED"] == "\"test'"
 
 
+@pytest.mark.parametrize(
+    "model,accepts",
+    [
+        ("claude-sonnet-4-6", True),
+        ("claude-opus-4-6", True),
+        ("claude-haiku-4-5", True),
+        ("claude-opus-4-7", False),
+        ("claude-opus-5-5", False),
+        ("claude-sonnet-5-5", False),
+        ("claude-haiku-5-5", False),
+        ("claude-fable-5-2", False),
+    ],
+)
+def test_anthropic_temperature_only_sent_where_accepted(model, accepts):
+    assert cloud_router._anthropic_accepts_temperature(model) is accepts
+
+
+def test_cloud_key_status_reports_booleans_only(tmp_path, monkeypatch):
+    env_file = tmp_path / "cloud-keys.env"
+    env_file.write_text(
+        'ANTHROPIC_API_KEY="fake-anthropic-key"\nOPENAI_API_KEY=""\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(cloud_router, "_CLOUD_ENV_FILE", env_file)
+    for name in cloud_router.CLOUD_KEY_NAMES:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "fake-gemini-key")
+
+    status = cloud_router.cloud_key_status()
+
+    assert set(status) == set(cloud_router.CLOUD_KEY_NAMES)
+    assert all(isinstance(v, bool) for v in status.values())
+    assert status["ANTHROPIC_API_KEY"] is True
+    assert status["GEMINI_API_KEY"] is True
+    assert status["OPENAI_API_KEY"] is False
+    assert status["OPENROUTER_API_KEY"] is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("loader", ["router", "reload"])
 async def test_cloud_key_file_is_utf8_with_windows_default_encoding(

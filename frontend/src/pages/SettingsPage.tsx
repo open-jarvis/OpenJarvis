@@ -19,6 +19,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useAppStore, type ThemeMode } from '../lib/store';
+import { CLOUD_PROVIDERS } from '../lib/cloud-models';
+import { isEmbedOnlyModel } from '../lib/model-capabilities';
 import { deviceTimeZone, listTimeZones, resolveTimeZone, utcOffsetLabel } from '../lib/timezone';
 import {
   checkHealth,
@@ -39,6 +41,74 @@ import {
 import { isAutoUpdateDisabled, setAutoUpdateDisabled } from '../components/Desktop/UpdateChecker';
 
 const CLOUD_KEY_STATUS_CHANGED = 'openjarvis-cloud-key-status-changed';
+
+function DefaultModelSelect({ onSaved }: { onSaved: () => void }) {
+  const defaultModel = useAppStore((s) => s.settings.defaultModel);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+  const setSelectedModel = useAppStore((s) => s.setSelectedModel);
+  const models = useAppStore((s) => s.models);
+  const [keyStatus, setKeyStatus] = useState<Record<string, boolean>>({});
+
+  const refresh = useCallback(async () => {
+    try {
+      setKeyStatus(await getCloudKeyStatus());
+    } catch {
+      setKeyStatus({});
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    window.addEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
+    return () => window.removeEventListener(CLOUD_KEY_STATUS_CHANGED, refresh);
+  }, [refresh]);
+
+  const localModels = models.filter((m) => !isEmbedOnlyModel(m.id));
+  const cloudProviders = CLOUD_PROVIDERS.filter((p) => keyStatus[p.envKey]);
+  const listed = new Set([
+    ...localModels.map((m) => m.id),
+    ...cloudProviders.flatMap((p) => p.models.map((m) => m.id)),
+  ]);
+
+  const onChange = (value: string) => {
+    updateSettings({ defaultModel: value });
+    if (value) setSelectedModel(value);
+    onSaved();
+  };
+
+  return (
+    <select
+      aria-label="Default model"
+      value={defaultModel}
+      onChange={(e) => onChange(e.target.value)}
+      className="text-sm px-3 py-1.5 rounded-lg outline-none cursor-pointer max-w-[14rem]"
+      style={{
+        background: 'var(--color-bg-secondary)',
+        color: 'var(--color-text)',
+        border: '1px solid var(--color-border)',
+      }}
+    >
+      <option value="">Server default</option>
+      {defaultModel && !listed.has(defaultModel) && (
+        <option value={defaultModel}>{defaultModel} (unavailable)</option>
+      )}
+      {localModels.length > 0 && (
+        <optgroup label="Local">
+          {localModels.map((m) => (
+            <option key={m.id} value={m.id}>{m.id}</option>
+          ))}
+        </optgroup>
+      )}
+      {cloudProviders.map((p) => (
+        <optgroup key={p.name} label={p.name}>
+          {p.models.map((m) => (
+            <option key={m.id} value={m.id}>{m.id}</option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  );
+}
 
 function OllamaModelList() {
   const [models, setModels] = useState<Array<{ name: string; size: number }>>([]);
@@ -80,19 +150,17 @@ function ApiKeyInput({
   const canManage = desktopKeyStorage || serverToolStorage;
 
   const refresh = useCallback(async () => {
-    if (!canManage) {
-      setHasKey(false);
-      return;
-    }
     try {
-      const status = desktopKeyStorage
-        ? await getCloudKeyStatus()
-        : await fetchToolCredentialStatus(toolName!);
+      // Cloud keys: desktop secure storage, or (in the browser) what the
+      // local server reports. Tool keys: the server's tool credential store.
+      const status = serverToolStorage
+        ? await fetchToolCredentialStatus(toolName!)
+        : await getCloudKeyStatus();
       setHasKey(!!status[keyName]);
     } catch {
       setHasKey(false);
     }
-  }, [canManage, desktopKeyStorage, keyName, toolName]);
+  }, [serverToolStorage, keyName, toolName]);
 
   useEffect(() => {
     void refresh();
@@ -149,11 +217,17 @@ function ApiKeyInput({
         value={value}
         onChange={e => setValue(e.target.value)}
         onBlur={() => { if (value.trim()) void save(value); }}
-        placeholder={hasKey ? (desktopKeyStorage ? 'Saved in secure storage' : 'Saved by local server') : placeholder}
+        placeholder={
+          hasKey
+            ? (desktopKeyStorage ? 'Saved in secure storage' : 'Saved by local server')
+            : canManage
+              ? placeholder
+              : 'Set in cloud-keys.env'
+        }
         disabled={!canManage}
         className="w-48 px-2 py-1 rounded text-xs"
         style={{ background: 'var(--color-bg)', border: '1px solid var(--color-border)', color: 'var(--color-text)' }} />
-      {hasKey && (
+      {hasKey && canManage && (
         <button
           onClick={() => void remove()}
           className="px-2 py-1 rounded text-[10px] cursor-pointer"
@@ -170,20 +244,15 @@ function ApiKeyInput({
 
 function CloudProviderStatus({ label, keyName }: { label: string; keyName: string }) {
   const [hasKey, setHasKey] = useState(false);
-  const desktopKeyStorage = isTauri();
 
   const refresh = useCallback(async () => {
-    if (!desktopKeyStorage) {
-      setHasKey(false);
-      return;
-    }
     try {
       const status = await getCloudKeyStatus();
       setHasKey(!!status[keyName]);
     } catch {
       setHasKey(false);
     }
-  }, [desktopKeyStorage, keyName]);
+  }, [keyName]);
 
   useEffect(() => {
     void refresh();
@@ -639,6 +708,9 @@ export function SettingsPage() {
 
           {/* Models */}
           <Section title="Models">
+            <SettingRow label="Default model" description="Model new sessions start with in this browser">
+              <DefaultModelSelect onSaved={showSaved} />
+            </SettingRow>
             <SettingRow label="Local models (Ollama)" description="Models available for local inference">
               <OllamaModelList />
             </SettingRow>

@@ -1332,6 +1332,19 @@ async def delete_model(model_name: str, request: Request):
     return {"status": "deleted", "model": model_name}
 
 
+@router.get("/v1/cloud/keys/status")
+async def get_cloud_key_status() -> dict[str, bool]:
+    """Report which cloud provider keys the server can see (values never returned).
+
+    The desktop app reads key status from its own secure storage; the browser
+    UI has no such storage and uses this to learn about keys configured in
+    ``cloud-keys.env`` or the server environment.
+    """
+    from openjarvis.server.cloud_router import cloud_key_status
+
+    return await asyncio.to_thread(cloud_key_status)
+
+
 @router.post("/v1/cloud/reload")
 async def reload_cloud_engine(request: Request):
     """Hot-reload cloud API keys and (re-)initialize the cloud engine.

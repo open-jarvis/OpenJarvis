@@ -16,6 +16,7 @@ import type {
 } from '../types';
 import type { ManagedAgent } from './api';
 import { isEmbedOnlyModel } from './model-capabilities';
+import { isCloudPickerModel } from './cloud-models';
 import { serializeToolCallArguments } from './tool-call';
 
 export interface CachedConnector {
@@ -491,9 +492,12 @@ export const useAppStore = create<AppState>((set, get) => {
         // embedder and every chat failed with HTTP 400 "does not support
         // chat". Prefer a real chat model for selection / fallback.
         const chatModels = models.filter((m) => !isEmbedOnlyModel(m.id));
+        // Cloud picker models never appear in /v1/models, so accept them as a
+        // default and never reset a selected one as "missing".
         const preferred =
           (state.settings.defaultModel &&
-            chatModels.some((m) => m.id === state.settings.defaultModel) &&
+            (chatModels.some((m) => m.id === state.settings.defaultModel) ||
+              isCloudPickerModel(state.settings.defaultModel)) &&
             state.settings.defaultModel) ||
           chatModels[0]?.id ||
           models.find((m) => !isEmbedOnlyModel(m.id))?.id ||
@@ -503,6 +507,7 @@ export const useAppStore = create<AppState>((set, get) => {
           !!state.selectedModel && isEmbedOnlyModel(state.selectedModel);
         const currentMissing =
           !!state.selectedModel &&
+          !isCloudPickerModel(state.selectedModel) &&
           !models.some((m) => m.id === state.selectedModel);
 
         if (!state.selectedModel || currentIsBad || currentMissing) {
