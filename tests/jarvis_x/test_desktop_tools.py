@@ -4,6 +4,7 @@ import io
 import pytest
 
 from openjarvis.jarvis_x.desktop_control import LocalDesktopController
+from openjarvis.security.capabilities import canonical_tool_capabilities
 from openjarvis.tools.jarvis_x_desktop import (
     DesktopActionTool,
     DesktopScreenshotTool,
@@ -89,6 +90,12 @@ def test_action_tool_rejects_invalid_coordinates_and_unknown_action():
     assert not invalid.success
     assert not unknown.success
     assert backend.actions == []
+
+
+def test_desktop_tools_have_canonical_capability_inventory():
+    assert canonical_tool_capabilities(DesktopActionTool()) == ["computer:control"]
+    assert canonical_tool_capabilities(DesktopScreenshotTool()) == ["computer:observe"]
+    assert canonical_tool_capabilities(DesktopStatusTool()) == []
 
 
 def test_action_tool_does_not_run_when_desktop_is_disabled():
