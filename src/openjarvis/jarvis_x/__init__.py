@@ -1,6 +1,12 @@
 """JARVIS X extensions for offline-first, online-enhanced assistance."""
 
 from openjarvis.jarvis_x.engine_bridge import EngineBridge, EngineSelection
+from openjarvis.jarvis_x.desktop_control import (
+    DesktopControlDisabled,
+    DesktopControlUnavailable,
+    DesktopStatus,
+    LocalDesktopController,
+)
 from openjarvis.jarvis_x.connectivity import Connectivity, ConnectivityState, classify_connectivity, probe_connectivity
 from openjarvis.jarvis_x.permissions import ActionRisk, ActionReview, review_action
 from openjarvis.jarvis_x.routing import ModelRouter, RouteDecision, TaskKind
@@ -10,9 +16,13 @@ __all__ = [
     "ActionReview",
     "ActionRisk",
     "Connectivity",
+    "DesktopControlDisabled",
+    "DesktopControlUnavailable",
+    "DesktopStatus",
     "EngineBridge",
     "EngineSelection",
     "ConnectivityState",
+    "LocalDesktopController",
     "ModelRouter",
     "OfflineTaskQueue",
     "QueuedTask",
