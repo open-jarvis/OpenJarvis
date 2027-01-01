@@ -3,12 +3,13 @@ import io
 
 import pytest
 
-from openjarvis.jarvis_x.desktop_control import LocalDesktopController
+from openjarvis.jarvis_x.desktop_control import LocalDesktopController, WindowInfo
 from openjarvis.security.capabilities import canonical_tool_capabilities
 from openjarvis.tools.jarvis_x_desktop import (
     DesktopActionTool,
     DesktopScreenshotTool,
     DesktopStatusTool,
+    DesktopWindowsTool,
     set_desktop_controller,
 )
 
@@ -100,5 +101,27 @@ def test_desktop_tools_have_canonical_capability_inventory():
 
 def test_action_tool_does_not_run_when_desktop_is_disabled():
     result = DesktopActionTool().execute(action="press_key", key="enter")
+    assert not result.success
+    assert "disabled" in result.content.lower()
+
+
+
+def test_window_tool_lists_only_metadata_and_requires_observation_capability():
+    windows = [WindowInfo("Editor", 10, 20, 800, 600)]
+    set_desktop_controller(
+        LocalDesktopController(enabled=True, window_provider=lambda: windows)
+    )
+    tool = DesktopWindowsTool()
+    assert "computer:observe" in tool.spec.required_capabilities
+    result = tool.execute()
+    assert result.success
+    assert result.metadata["windows"] == [
+        {"title": "Editor", "x": 10, "y": 20, "width": 800, "height": 600}
+    ]
+    assert canonical_tool_capabilities(tool) == ["computer:observe"]
+
+
+def test_window_discovery_is_disabled_by_default():
+    result = DesktopWindowsTool().execute()
     assert not result.success
     assert "disabled" in result.content.lower()
