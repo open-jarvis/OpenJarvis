@@ -1640,6 +1640,13 @@ class SpeechConfig:
     tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
     voice_id: str = "bm_george"
     voice_speed: float = 1.0
+    # Voice activity detection for microphone capture. "energy" is the original
+    # RMS-threshold detector (default, always available); "silero" uses the
+    # Silero VAD ONNX model (needs onnxruntime plus a silero_vad.onnx file, see
+    # speech/vad.py); "auto" prefers Silero and falls back to energy.
+    vad_backend: str = "energy"
+    vad_model_path: str = ""  # Optional explicit path to silero_vad.onnx
+    vad_threshold: float = 0.5  # Silero speech-probability threshold
 
 
 @dataclass(slots=True)
