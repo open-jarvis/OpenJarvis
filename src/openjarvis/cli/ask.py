@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json as json_mod
 import logging
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -72,6 +73,24 @@ def _resolve_research_model(model_name: str | None, config: JarvisConfig | None)
     return next((m for m in candidates if m), DEFAULT_PLANNER_MODEL)
 
 
+def _style_citations(text: str) -> str:
+    """Wrap each ``[N]`` in inline code so it renders cyan.
+
+    Rich's Markdown class doesn't expose any hook for styling arbitrary
+    text spans, so we cheat: convert the citation tokens into inline-code
+    markdown (`[1]` → `` `[1]` ``) and override the ``markdown.code`` theme
+    entry in ``_run_research`` to colour them. Trims the implicit monospace
+    background that some terminal themes give inline code so the result
+    reads as text, not as code.
+
+    Adjacent citations ("[1][2]") are separated by a space first: wrapped
+    back to back they would read `[1]``[2]`, which Markdown parses as a
+    single code span showing literal backticks.
+    """
+    text = re.sub(r"(\[\d+\])(?=\[\d+\])", r"\1 ", text)
+    return re.sub(r"(\[\d+\])", r"`\1`", text)
+
+
 def _run_research(
     *,
     query_text: str,
@@ -87,7 +106,6 @@ def _run_research(
     Lazy imports keep the cost of this branch off the cold-path of plain
     ``jarvis ask`` calls.
     """
-    import re
 
     from rich.markdown import Markdown
     from rich.theme import Theme
@@ -141,25 +159,13 @@ def _run_research(
     # (so ``jarvis ask --research "..." > out.md`` still gives a clean
     # markdown file), while the rendered synthesis goes to stdout. The
     # ``markdown.code`` theme override is the cyan-citation hack — see
-    # ``_style_citations`` below.
+    # ``_style_citations`` (module level).
     trace = Console(stderr=True, soft_wrap=True, highlight=False)
     answer_console = Console(
         theme=Theme({"markdown.code": "cyan bold not italic"}),
         soft_wrap=True,
         highlight=False,
     )
-
-    def _style_citations(text: str) -> str:
-        """Wrap each ``[N]`` in inline code so it renders cyan.
-
-        Rich's Markdown class doesn't expose any hook for styling
-        arbitrary text spans, so we cheat: convert the citation tokens
-        into inline-code markdown (`[1]` → `` `[1]` ``) and override
-        the ``markdown.code`` theme entry above to colour them. Trims
-        the implicit monospace background that some terminal themes
-        give inline code so the result reads as text, not as code.
-        """
-        return re.sub(r"(\[\d+\])", r"`\1`", text)
 
     def _format_search_call(args: dict) -> str:
         q = args.get("query", "") or ""
