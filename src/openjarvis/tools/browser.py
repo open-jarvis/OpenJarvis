@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from functools import wraps
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -12,13 +15,69 @@ from openjarvis.tools._paths import resolve_allowed_dirs
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 
+class _PlaywrightProxy:
+    """Forward Playwright object access and calls to its owning thread."""
+
+    def __init__(self, session: "_BrowserSession", obj: Any) -> None:
+        self._session = session
+        self._obj = obj
+
+    def __getattr__(self, name: str) -> Any:
+        value = self._session._call(lambda: getattr(self._obj, name))
+        if callable(value):
+
+            def invoke(*args: Any, **kwargs: Any) -> Any:
+                result = self._session._call(
+                    lambda: getattr(self._obj, name)(*args, **kwargs)
+                )
+                return self._session._wrap(result)
+
+            return invoke
+        return self._session._wrap(value)
+
+
 class _BrowserSession:
-    """Manages a shared Playwright browser session (lazy init)."""
+    """Manages a shared Playwright session on one dedicated thread."""
 
     def __init__(self) -> None:
         self._playwright = None
         self._browser = None
         self._page = None
+        self._executor = None
+        self._executor_lock = threading.Lock()
+        self._tool_lock = threading.RLock()
+
+    def _get_executor(self) -> ThreadPoolExecutor:
+        with self._executor_lock:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="openjarvis-playwright",
+                )
+            return self._executor
+
+    def _call(self, fn):
+        return self._get_executor().submit(fn).result()
+
+    def _wrap(self, value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            wrapped = [self._wrap(item) for item in value]
+            return type(value)(wrapped)
+        if isinstance(value, dict):
+            return {key: self._wrap(item) for key, item in value.items()}
+        if type(value).__module__.startswith("playwright."):
+            return _PlaywrightProxy(self, value)
+        return value
+
+    def synchronized(self, fn):
+        """Serialize complete browser tool executions over the shared page."""
+
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            with self._tool_lock:
+                return fn(*args, **kwargs)
+
+        return wrapper
 
     def _ensure_browser(self) -> None:
         if self._page is not None:
@@ -35,15 +94,44 @@ class _BrowserSession:
 
     @property
     def page(self):
-        self._ensure_browser()
-        return self._page
+        self._call(self._ensure_browser)
+        return _PlaywrightProxy(self, self._page)
 
     def close(self) -> None:
-        if self._browser:
-            self._browser.close()
-        if self._playwright:
-            self._playwright.stop()
-        self._playwright = self._browser = self._page = None
+        with self._tool_lock:
+            with self._executor_lock:
+                executor = self._executor
+
+            if executor is None:
+                try:
+                    if self._browser:
+                        self._browser.close()
+                finally:
+                    try:
+                        if self._playwright:
+                            self._playwright.stop()
+                    finally:
+                        self._playwright = self._browser = self._page = None
+                return
+
+            def close_on_owner_thread():
+                try:
+                    if self._browser:
+                        self._browser.close()
+                finally:
+                    try:
+                        if self._playwright:
+                            self._playwright.stop()
+                    finally:
+                        self._playwright = self._browser = self._page = None
+
+            try:
+                executor.submit(close_on_owner_thread).result()
+            finally:
+                executor.shutdown(wait=True)
+                with self._executor_lock:
+                    if self._executor is executor:
+                        self._executor = None
 
 
 _session = _BrowserSession()
@@ -90,6 +178,7 @@ class BrowserNavigateTool(BaseTool):
             required_capabilities=["network:fetch"],
         )
 
+    @_session.synchronized
     def execute(self, **params: Any) -> ToolResult:
         url = params.get("url", "")
         if not url:
@@ -226,6 +315,7 @@ class BrowserClickTool(BaseTool):
         " result results item element link button option entry row".split()
     ) | frozenset(_ORDINALS)
 
+    @_session.synchronized
     def execute(self, **params: Any) -> ToolResult:
         # Models routinely name this param `target`, `text`, `element` or
         # `query` instead of `selector`; rejecting those costs the whole
@@ -427,6 +517,7 @@ class BrowserTypeTool(BaseTool):
             category="browser",
         )
 
+    @_session.synchronized
     def execute(self, **params: Any) -> ToolResult:
         selector = params.get("selector", "")
         text = params.get("text", "")
@@ -518,6 +609,7 @@ class BrowserScreenshotTool(BaseTool):
             category="browser",
         )
 
+    @_session.synchronized
     def execute(self, **params: Any) -> ToolResult:
         path = params.get("path")
         full_page = params.get("full_page", False)
@@ -637,6 +729,7 @@ class BrowserExtractTool(BaseTool):
             category="browser",
         )
 
+    @_session.synchronized
     def execute(self, **params: Any) -> ToolResult:
         selector = params.get("selector", "body")
         extract_type = params.get("extract_type", "text")

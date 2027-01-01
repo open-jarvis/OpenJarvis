@@ -1049,6 +1049,44 @@ class TestBrowserExtractTool:
 
 
 class TestBrowserSession:
+    def test_playwright_proxy_forwards_calls_to_owner_thread(self):
+        import threading
+
+        from openjarvis.tools.browser import _BrowserSession
+
+        class FakePlaywrightObject:
+            __module__ = "playwright.sync_api"
+
+            def get_thread_id(self):
+                return threading.get_ident()
+
+        session = _BrowserSession()
+        try:
+            proxy = session._wrap(FakePlaywrightObject())
+            assert proxy.get_thread_id() == session._call(threading.get_ident)
+            assert proxy.get_thread_id() != threading.get_ident()
+        finally:
+            session.close()
+
+    def test_calls_from_different_threads_share_owner_thread(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from openjarvis.tools.browser import _BrowserSession
+
+        session = _BrowserSession()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as callers:
+                futures = [
+                    callers.submit(session._call, threading.get_ident) for _ in range(2)
+                ]
+                owner_threads = [future.result() for future in futures]
+
+            assert owner_threads[0] == owner_threads[1]
+            assert owner_threads[0] != threading.get_ident()
+        finally:
+            session.close()
+
     def test_session_close_resets_state(self):
         from openjarvis.tools.browser import _BrowserSession
 
@@ -1056,8 +1094,13 @@ class TestBrowserSession:
         session._playwright = MagicMock()
         session._browser = MagicMock()
         session._page = MagicMock()
+        browser = session._browser
+        playwright = session._playwright
 
         session.close()
+
+        browser.close.assert_called_once()
+        playwright.stop.assert_called_once()
 
         assert session._playwright is None
         assert session._browser is None
