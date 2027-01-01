@@ -490,6 +490,7 @@ export async function fetchSpeechHealth(): Promise<SpeechHealth> {
 export interface ManagedAgentConfig extends Record<string, unknown> {
   schedule_type?: string;
   schedule_value?: string | number;
+  max_cost?: number;
 }
 
 export interface ManagedAgent {
@@ -508,8 +509,6 @@ export interface ManagedAgent {
   input_tokens?: number;
   output_tokens?: number;
   last_run_at?: number | null;
-  // Budget
-  budget?: number;
   // Learning
   learning_enabled?: boolean;
   // Live progress

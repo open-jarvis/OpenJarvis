@@ -576,6 +576,10 @@ response limit separate from the agent's lifetime budget. Budgets are checked
 after each tick. Once cumulative usage exceeds either budget, the agent enters
 `budget_exceeded` and the scheduler stops running it.
 
+Cost is the engine's own estimate for each call. Calls made before a run fails
+count too. Local models, and cloud models without a known price, cost `0`, so
+use `max_total_tokens` to limit those.
+
 Earlier versions also interpreted `max_tokens` as a lifetime budget, which
 could stop agents created from bundled templates after their first few ticks.
 If you intentionally used that setting as a lifetime cap, move the cap to

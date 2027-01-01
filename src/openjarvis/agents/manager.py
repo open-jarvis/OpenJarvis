@@ -825,11 +825,16 @@ class AgentManager:
     @staticmethod
     def _row_to_agent(row: sqlite3.Row) -> Dict[str, Any]:
         config_raw = row["config_json"]
+        config = json.loads(config_raw) if config_raw else {}
+        # The web launch wizard used to save its cost limit as "budget", which
+        # nothing read. Honor the limits already stored under that name.
+        if "max_cost" not in config and config.get("budget"):
+            config["max_cost"] = config["budget"]
         return {
             "id": row["id"],
             "name": row["name"],
             "agent_type": row["agent_type"],
-            "config": json.loads(config_raw) if config_raw else {},
+            "config": config,
             "status": row["status"],
             "summary_memory": row["summary_memory"] or "",
             "created_at": row["created_at"],

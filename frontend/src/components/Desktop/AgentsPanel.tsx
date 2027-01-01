@@ -174,7 +174,7 @@ function LaunchWizard({
         tools: wizard.selectedTools,
         learning_enabled: wizard.learningEnabled,
       };
-      if (wizard.budget) config.budget = parseFloat(wizard.budget);
+      if (wizard.budget) config.max_cost = parseFloat(wizard.budget);
       await createManagedAgent(apiUrl, {
         name: wizard.name,
         template_id: wizard.templateId || undefined,
@@ -673,6 +673,7 @@ function OverviewTab({ agent, onRun, onPause, onResume, onRecover }: {
   const valueStyle: React.CSSProperties = { color: C.text, fontWeight: 500 };
 
   const statusColor = statusDotColor(agent.status);
+  const budget = agent.config.max_cost ?? 0;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -711,21 +712,21 @@ function OverviewTab({ agent, onRun, onPause, onResume, onRecover }: {
         </div>
         <div style={{ ...rowStyle, borderBottom: 'none' }}>
           <span style={labelStyle}>Budget</span>
-          <span style={valueStyle}>{agent.budget !== undefined ? `$${agent.budget}` : 'Unlimited'}</span>
+          <span style={valueStyle}>{budget > 0 ? `$${budget}` : 'Unlimited'}</span>
         </div>
         {/* Budget progress bar */}
-        {agent.budget !== undefined && agent.budget > 0 && (
+        {budget > 0 && (
           <div style={{ padding: '8px 0 0 0' }}>
             <div style={{ width: '100%', background: C.surface0, borderRadius: 4, height: 6, overflow: 'hidden' }}>
               <div
                 style={{
-                  width: `${Math.min(100, ((agent.total_cost ?? 0) / agent.budget) * 100)}%`,
+                  width: `${Math.min(100, ((agent.total_cost ?? 0) / budget) * 100)}%`,
                   height: '100%',
                   borderRadius: 4,
                   background:
-                    ((agent.total_cost ?? 0) / agent.budget) > 0.9
+                    ((agent.total_cost ?? 0) / budget) > 0.9
                       ? C.red
-                      : ((agent.total_cost ?? 0) / agent.budget) > 0.75
+                      : ((agent.total_cost ?? 0) / budget) > 0.75
                         ? C.yellow
                         : C.green,
                   transition: 'width 0.3s ease',

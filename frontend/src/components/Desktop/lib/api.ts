@@ -8,6 +8,7 @@
 export interface ManagedAgentConfig extends Record<string, unknown> {
   schedule_type?: string;
   schedule_value?: string | number;
+  max_cost?: number;
 }
 
 export interface ManagedAgent {
@@ -23,7 +24,6 @@ export interface ManagedAgent {
   total_cost?: number;
   total_tokens?: number;
   last_run_at?: number | null;
-  budget?: number;
   learning_enabled?: boolean;
 }
 

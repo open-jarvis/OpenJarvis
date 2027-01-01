@@ -36,6 +36,29 @@ _MAX_RETRIES = 3
 _AGENT_TICK_DEFAULT_MODEL = "gemma4:31b"
 
 
+class _MeteredEngine:
+    """Engine proxy that adds up the cost of the calls made during one run.
+
+    Wrapping the engine, rather than summing in the agent, also counts calls
+    that bypass ``BaseAgent._generate`` and calls made by tools.
+    """
+
+    def __init__(self, engine: Any) -> None:
+        self._metered = engine
+        self._lock = threading.Lock()
+        self.cost_usd = 0.0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._metered, name)
+
+    def generate(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        result = self._metered.generate(*args, **kwargs)
+        cost = result.get("cost_usd") or 0.0
+        with self._lock:
+            self.cost_usd += cost
+        return result
+
+
 def _should_retry_empty_result(result: AgentResult) -> bool:
     """Retry only a genuinely empty turn with no completed tool effects."""
 
@@ -394,6 +417,7 @@ class AgentExecutor:
             model,
             type(engine).__name__,
         )
+        engine = _MeteredEngine(engine)
         self._set_activity(agent["id"], f"Loading model {model}...")
 
         # Optionally override model via router policy
@@ -761,8 +785,21 @@ class AgentExecutor:
                     agent["name"],
                 )
                 result = agent_instance.run(input_text, context=agent_ctx)
+        except Exception:
+            # Calls made before the failure were billed, and a failed run has
+            # no result to carry their cost to _finalize_tick.
+            if engine.cost_usd > 0:
+                self._manager.update_agent(
+                    agent["id"], total_cost_increment=engine.cost_usd
+                )
+            raise
         finally:
             resolved_toolkit.close()
+
+        # Agents that price their own calls report the whole amount themselves.
+        result.metadata.setdefault(
+            "cost", result.metadata.get("cost_usd", engine.cost_usd)
+        )
 
         _elapsed = time.time() - _t0
         logger.info(
@@ -859,33 +896,7 @@ class AgentExecutor:
                     tool_calls=_tool_calls_for_storage(result),
                 )
 
-            # Budget enforcement (post-tick check)
-            agent_data = self._manager.get_agent(agent_id)
-            if agent_data:
-                config = agent_data.get("config", {})
-                max_cost = config.get("max_cost", 0)
-                # Lifetime token budget. Deliberately not "max_tokens": that
-                # key is the per-response generation limit (agent templates
-                # and the agent chat route use it that way), so reading it
-                # here disabled agents after a few thousand tokens in total.
-                max_tokens = config.get("max_total_tokens", 0)
-                exceeded = False
-                if max_cost > 0 and agent_data["total_cost"] > max_cost:
-                    exceeded = True
-                if max_tokens > 0 and agent_data["total_tokens"] > max_tokens:
-                    exceeded = True
-                if exceeded:
-                    self._manager.update_agent(agent_id, status="budget_exceeded")
-                    self._bus.publish(
-                        EventType.AGENT_BUDGET_EXCEEDED,
-                        {
-                            "agent_id": agent_id,
-                            "total_cost": agent_data["total_cost"],
-                            "total_tokens": agent_data["total_tokens"],
-                            "max_cost": max_cost,
-                            "max_tokens": max_tokens,
-                        },
-                    )
+            self._enforce_budget(agent_id)
             self._bus.publish(
                 EventType.AGENT_TICK_END,
                 {
@@ -912,6 +923,7 @@ class AgentExecutor:
                     "duration": duration,
                 },
             )
+            self._enforce_budget(agent_id)
         else:
             logger.error(
                 "Tick failed for agent %s after %.1fs: %s",
@@ -938,6 +950,36 @@ class AgentExecutor:
                     "duration": duration,
                 },
             )
+            self._enforce_budget(agent_id)
+
+    def _enforce_budget(self, agent_id: str) -> None:
+        """Stop an agent whose cumulative usage is over one of its limits."""
+        agent_data = self._manager.get_agent(agent_id)
+        if agent_data:
+            config = agent_data.get("config", {})
+            max_cost = config.get("max_cost") or 0
+            # Lifetime token budget. Deliberately not "max_tokens": that
+            # key is the per-response generation limit (agent templates
+            # and the agent chat route use it that way), so reading it
+            # here disabled agents after a few thousand tokens in total.
+            max_tokens = config.get("max_total_tokens", 0)
+            exceeded = False
+            if max_cost > 0 and agent_data["total_cost"] > max_cost:
+                exceeded = True
+            if max_tokens > 0 and agent_data["total_tokens"] > max_tokens:
+                exceeded = True
+            if exceeded:
+                self._manager.update_agent(agent_id, status="budget_exceeded")
+                self._bus.publish(
+                    EventType.AGENT_BUDGET_EXCEEDED,
+                    {
+                        "agent_id": agent_id,
+                        "total_cost": agent_data["total_cost"],
+                        "total_tokens": agent_data["total_tokens"],
+                        "max_cost": max_cost,
+                        "max_tokens": max_tokens,
+                    },
+                )
 
     def _save_trace(
         self,
