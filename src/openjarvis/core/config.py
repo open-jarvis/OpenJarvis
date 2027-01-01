@@ -1647,6 +1647,14 @@ class SpeechConfig:
     vad_backend: str = "energy"
     vad_model_path: str = ""  # Optional explicit path to silero_vad.onnx
     vad_threshold: float = 0.5  # Silero speech-probability threshold
+    # Wake-phrase detection for the always-on voice service. "none" (default)
+    # keeps the historic behaviour: the caller spots the wake word by
+    # transcribing each utterance. "openwakeword" runs a small ONNX model over
+    # the microphone stream instead (needs the ``openwakeword`` package; its
+    # bundled hey_jarvis model is used by default -- see speech/wake.py).
+    wake_backend: str = "none"
+    wake_model: str = "hey_jarvis"
+    wake_threshold: float = 0.5  # openWakeWord score threshold
 
 
 @dataclass(slots=True)
