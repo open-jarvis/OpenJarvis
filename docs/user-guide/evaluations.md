@@ -573,7 +573,7 @@ Execution settings that apply to the entire suite.
 | `output_dir` | str | `"results/"` | Directory where JSONL and summary files are written |
 | `seed` | int | `42` | Random seed for dataset shuffling |
 | `telemetry` | bool | `false` | Enable GPU telemetry capture (energy, power, utilization, throughput) |
-| `gpu_metrics` | bool | `false` | Enable GPU metric polling via `pynvml` (requires `pynvml` or `nvidia-ml-py`) |
+| `gpu_metrics` | bool | `false` | Enable GPU metric polling via `pynvml` (requires `nvidia-ml-py`) |
 | `warmup_samples` | int | `0` | Untimed warmup samples before measurement |
 | `energy_vendor` | str | `""` | GPU energy vendor override |
 | `max_turns` | int | `None` | Maximum agent turns per query |

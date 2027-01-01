@@ -7,7 +7,7 @@
 #
 # Picks the right extra by platform:
 #   Apple Silicon -> energy-apple  (zeus-apple-silicon, IOReport, no root)
-#   Linux + NVIDIA -> gpu-metrics  (pynvml)
+#   Linux + NVIDIA -> gpu-metrics  (nvidia-ml-py)
 #   Linux + AMD    -> energy-amd   (amdsmi)
 #   Linux, neither -> nothing to install; RAPL is read from sysfs
 set -euo pipefail
