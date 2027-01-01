@@ -41,3 +41,8 @@ provider, agent and approval infrastructure in later stages.
 
 See [hardware guidance](HARDWARE.md) for the current 16 GB Intel integrated
 graphics target.
+
+
+## Desktop control foundation
+
+JARVIS X now includes an opt-in local desktop adapter for screen capture, pointer movement, clicks, text entry, and key presses. It is disabled by default and is not yet exposed as an agent tool. See [DESKTOP_CONTROL.md](DESKTOP_CONTROL.md) for activation and safety details. Install the optional backend with `uv sync --extra computer`.
