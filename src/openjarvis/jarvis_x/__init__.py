@@ -5,6 +5,7 @@ from openjarvis.jarvis_x.desktop_control import (
     DesktopControlDisabled,
     DesktopControlUnavailable,
     DesktopStatus,
+    WindowInfo,
     LocalDesktopController,
 )
 from openjarvis.jarvis_x.connectivity import Connectivity, ConnectivityState, classify_connectivity, probe_connectivity
@@ -19,6 +20,7 @@ __all__ = [
     "DesktopControlDisabled",
     "DesktopControlUnavailable",
     "DesktopStatus",
+    "WindowInfo",
     "EngineBridge",
     "EngineSelection",
     "ConnectivityState",
