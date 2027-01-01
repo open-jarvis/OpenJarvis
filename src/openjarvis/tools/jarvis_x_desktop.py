@@ -107,6 +107,39 @@ class DesktopScreenshotTool(BaseTool):
             )
 
 
+@ToolRegistry.register("jarvis_x_list_windows")
+class DesktopWindowsTool(BaseTool):
+    tool_id = "jarvis_x_list_windows"
+
+    @property
+    def spec(self) -> ToolSpec:
+        return ToolSpec(
+            name=self.tool_id,
+            description="List visible desktop window titles and bounds. Does not read window contents or change focus.",
+            parameters={"type": "object", "properties": {}},
+            category="computer",
+            timeout_seconds=5.0,
+            required_capabilities=["computer:observe"],
+        )
+
+    def execute(self, **params: Any) -> ToolResult:
+        try:
+            windows = _controller.list_windows()
+            rows = [
+                {"title": item.title, "x": item.x, "y": item.y,
+                 "width": item.width, "height": item.height}
+                for item in windows
+            ]
+            return ToolResult(
+                tool_name=self.tool_id,
+                content=f"Found {len(rows)} visible titled window(s).",
+                success=True,
+                metadata={"windows": rows},
+            )
+        except (DesktopControlDisabled, DesktopControlUnavailable) as exc:
+            return ToolResult(tool_name=self.tool_id, content=str(exc), success=False)
+
+
 @ToolRegistry.register("jarvis_x_desktop_action")
 class DesktopActionTool(BaseTool):
     tool_id = "jarvis_x_desktop_action"
@@ -181,5 +214,6 @@ __all__ = [
     "DesktopActionTool",
     "DesktopScreenshotTool",
     "DesktopStatusTool",
+    "DesktopWindowsTool",
     "set_desktop_controller",
 ]
