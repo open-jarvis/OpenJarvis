@@ -257,6 +257,7 @@ DEFAULT_TOOL_CAPABILITIES: Dict[str, List[str]] = {
     "jarvis_x_desktop_action": ["computer:control"],
     "jarvis_x_desktop_screenshot": ["computer:observe"],
     "jarvis_x_desktop_status": [],
+    "jarvis_x_list_windows": ["computer:observe"],
     "code_interpreter_docker": [Capability.CODE_EXECUTE],
     "db_query": [Capability.CODE_EXECUTE],
     "digest_collect": [Capability.MEMORY_READ, Capability.NETWORK_FETCH],
