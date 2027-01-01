@@ -6,6 +6,7 @@ whole desktop interface stays disabled unless the user explicitly opts in.
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import os
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
