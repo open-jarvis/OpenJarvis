@@ -148,10 +148,12 @@ def test_synthesis_failure_falls_back_without_retrying_or_leaking_voice(monkeypa
     speak("First reply", Console(), session)
     speak("Second reply", Console(), session)
 
-    assert checked == ["openai_tts", "kokoro"]
+    # After openai_tts fails, the next healthy backend in the local-first chain
+    # is piper (it leads the local group; see _tts_discovery.TTS_BACKEND_ORDER).
+    assert checked == ["openai_tts", "piper"]
     assert spoken == [
         ("openai_tts", "nova"),
-        ("kokoro", "bm_george"),
-        ("kokoro", "bm_george"),
+        ("piper", "it_IT-riccardo-x_low"),
+        ("piper", "it_IT-riccardo-x_low"),
     ]
     assert played == [b"wav", b"wav"]
