@@ -445,6 +445,132 @@ def test_prepare_anthropic_messages_tool_calls():
     assert blocks[1]["input"] == {"city": "Berlin"}
 
 
+def _claude_thinking_tool_reply() -> Any:
+    """A Claude 5 reply that thinks (adaptive by default) and calls a tool."""
+    from anthropic.types import Message as AnthropicMessage
+
+    return AnthropicMessage.model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-5-6",
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "sig-1"},
+                {"type": "text", "text": "Checking."},
+                {"type": "redacted_thinking", "data": "sig-2"},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "get_weather",
+                    "input": {"city": "Berlin"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 10, "output_tokens": 20},
+        }
+    )
+
+
+def _tool_turn_history(tool_call_id: str = "toolu_1") -> List[Message]:
+    return [
+        Message(role=Role.USER, content="Weather in Berlin?"),
+        Message(
+            role=Role.ASSISTANT,
+            content="Checking.",
+            tool_calls=[
+                ToolCall(
+                    id=tool_call_id,
+                    name="get_weather",
+                    arguments='{"city": "Berlin"}',
+                ),
+            ],
+        ),
+        Message(role=Role.TOOL, content='{"temp": 20}', tool_call_id=tool_call_id),
+    ]
+
+
+_THINKING_TURN = [
+    {"type": "thinking", "thinking": "", "signature": "sig-1"},
+    {"type": "text", "text": "Checking."},
+    {"type": "redacted_thinking", "data": "sig-2"},
+    {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_weather",
+        "input": {"city": "Berlin"},
+    },
+]
+
+
+def test_generate_anthropic_replays_thinking_on_tool_result():
+    """Claude's thinking blocks go back, in place, with the tool result."""
+    mock_anthropic = MagicMock()
+    mock_anthropic.messages.create.return_value = _claude_thinking_tool_reply()
+    engine = _make_cloud_engine(anthropic_client=mock_anthropic)
+
+    result = engine.generate(
+        [Message(role=Role.USER, content="Weather in Berlin?")],
+        model="claude-sonnet-5-6",
+    )
+    assert result["tool_calls"][0]["id"] == "toolu_1"
+
+    engine.generate(_tool_turn_history(), model="claude-sonnet-5-6")
+    sent = mock_anthropic.messages.create.call_args.kwargs["messages"]
+    assert sent[1] == {"role": "assistant", "content": _THINKING_TURN}
+    assert sent[2]["content"][0]["tool_use_id"] == "toolu_1"
+
+
+@pytest.mark.asyncio
+async def test_stream_full_anthropic_replays_thinking_on_tool_result():
+    """The streamed reply's thinking blocks are replayed the same way."""
+    tool_block = MagicMock()
+    tool_block.type = "tool_use"
+    tool_block.id = "toolu_1"
+    tool_block.name = "get_weather"
+    msg_delta = MagicMock()
+    msg_delta.stop_reason = "tool_use"
+    events = [
+        _anthropic_event("content_block_start", content_block=tool_block),
+        _anthropic_event("message_delta", delta=msg_delta),
+    ]
+    stream = MagicMock()
+    stream.__iter__ = MagicMock(return_value=iter(events))
+    stream.get_final_message.return_value = _claude_thinking_tool_reply()
+    mock_stream = MagicMock()
+    mock_stream.__enter__ = MagicMock(return_value=stream)
+    mock_stream.__exit__ = MagicMock(return_value=False)
+    mock_anthropic = MagicMock()
+    mock_anthropic.messages.stream.return_value = mock_stream
+    engine = _make_cloud_engine(anthropic_client=mock_anthropic)
+
+    async for _ in engine._stream_full_anthropic(
+        [Message(role=Role.USER, content="Weather in Berlin?")],
+        model="claude-sonnet-5-6",
+        temperature=0.7,
+        max_tokens=100,
+    ):
+        pass
+
+    _, chat_msgs = engine._prepare_anthropic_messages(_tool_turn_history())
+    assert chat_msgs[1] == {"role": "assistant", "content": _THINKING_TURN}
+
+
+def test_prepare_anthropic_messages_unknown_tool_ids_are_rebuilt():
+    """Tool calls from another turn are rebuilt from the message as before."""
+    mock_anthropic = MagicMock()
+    mock_anthropic.messages.create.return_value = _claude_thinking_tool_reply()
+    engine = _make_cloud_engine(anthropic_client=mock_anthropic)
+    engine.generate(
+        [Message(role=Role.USER, content="Weather in Berlin?")],
+        model="claude-sonnet-5-6",
+    )
+
+    _, chat_msgs = engine._prepare_anthropic_messages(_tool_turn_history("toolu_other"))
+    assert [b["type"] for b in chat_msgs[1]["content"]] == ["text", "tool_use"]
+
+
 # ---------------------------------------------------------------------------
 # _stream_full_google tests
 # ---------------------------------------------------------------------------
