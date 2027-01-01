@@ -100,7 +100,7 @@ class LocalVisionAnalyzer:
 
         if not raw or len(raw) > _MAX_IMAGE_BYTES:
             raise ValueError("image must be between 1 byte and 10 MiB.")
-        if not (raw.startswith(b"\\x89PNG\\r\\n\\x1a\\n") or raw.startswith(b"\\xff\\xd8\\xff")):
+        if not (raw.startswith(b"\x89PNG\r\n\x1a\n") or raw.startswith(b"\xff\xd8\xff")):
             raise ValueError("image must use PNG or JPEG format.")
         return encoded
 
