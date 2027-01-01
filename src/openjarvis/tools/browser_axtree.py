@@ -52,6 +52,7 @@ class BrowserAXTreeTool(BaseTool):
             required_capabilities=["network:fetch"],
         )
 
+    @_session.synchronized
     def execute(self, **params: Any) -> ToolResult:
         max_depth = params.get("max_depth", 10)
 
