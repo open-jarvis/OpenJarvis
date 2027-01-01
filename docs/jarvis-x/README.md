@@ -17,18 +17,21 @@ allow them.
   deletion, security-setting changes, software installation and external
   messages require approval.
 
-These primitives do not yet launch models, capture the desktop, or execute
-computer actions. They are intended to be connected to the existing OpenJarvis
-provider, agent and approval infrastructure in later stages.
+The routing and queue primitives are connected to the existing engine layer.
+The desktop adapter is registered as OpenJarvis tools, with explicit opt-in,
+bounded input, a confirmation gate for actions, and capability requirements.
+Visual interpretation and end-to-end desktop task execution are not yet complete.
 
 ## Development sequence
 
 1. Core routing, connectivity state, deferred task queue and action review.
 2. Connect routing to existing inference engines and add a bounded connectivity
    probe with clear status.
-3. Add a Windows visual-computer adapter with explicit user permissions.
-4. Integrate voice and a JARVIS X command-centre interface.
-5. Add specialist agents, persistent task state and end-to-end tests.
+3. Register guarded desktop observation and action tools in the existing tool system.
+4. Add vision-model screenshot interpretation, window/application discovery,
+   action verification and a live activity view.
+5. Integrate voice and a JARVIS X command-centre interface.
+6. Add specialist agents, persistent task state and end-to-end tests.
 
 ## Design principles
 
@@ -45,4 +48,4 @@ graphics target.
 
 ## Desktop control foundation
 
-JARVIS X now includes an opt-in local desktop adapter for screen capture, pointer movement, clicks, text entry, and key presses. It is disabled by default and is not yet exposed as an agent tool. See [DESKTOP_CONTROL.md](DESKTOP_CONTROL.md) for activation and safety details. Install the optional backend with `uv sync --extra computer`.
+JARVIS X now includes registered tools for desktop status, screenshot capture, and bounded pointer/keyboard actions. They are disabled by default; actions require confirmation and the `computer:control` capability. See [DESKTOP_CONTROL.md](DESKTOP_CONTROL.md) for activation and safety details. Install the optional backend with `uv sync --extra dev --extra computer`.
