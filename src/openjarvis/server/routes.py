@@ -34,6 +34,49 @@ from openjarvis.server.models import (
 router = APIRouter()
 
 
+@router.post("/api/local/shutdown", status_code=202, include_in_schema=False)
+def local_shutdown(request: Request):
+    """Request a stop from the one-click launcher, not a remote shell."""
+    import json
+    import os
+    import re
+
+    from openjarvis.security.file_utils import secure_write_text
+
+    # Local browser GUI only; cross-site requests cannot satisfy these
+    # browser-controlled headers. Existing API authentication still applies.
+    if (
+        request.client is None
+        or request.client.host not in {"127.0.0.1", "::1"}
+        or request.headers.get("host") not in {"127.0.0.1:8000", "localhost:8000"}
+        or request.headers.get("origin")
+        not in {"http://127.0.0.1:5173", "http://localhost:5173"}
+        or request.headers.get("sec-fetch-site") != "same-origin"
+        or request.headers.get("x-openjarvis-local-shutdown") != "1"
+    ):
+        raise HTTPException(403, "Shutdown is only available in the local browser GUI.")
+
+    launch_id = os.environ.get("OPENJARVIS_LOCAL_LAUNCH_ID", "")
+    daemon_token = os.environ.get("OPENJARVIS_DAEMON_LAUNCH_TOKEN", "")
+    if not re.fullmatch(r"[0-9a-f]{32}", launch_id) or not daemon_token:
+        raise HTTPException(
+            409, "Start OpenJarvis using Launch OpenJarvis.cmd to enable GUI shutdown."
+        )
+    prefix = get_config_dir() / ("launcher-" + launch_id)
+    try:
+        marker = json.loads(prefix.with_suffix(".ready").read_text(encoding="utf-8"))
+        if marker.get("daemon_token") != daemon_token:
+            raise ValueError("Launcher token mismatch")
+    except (OSError, ValueError, AttributeError):
+        raise HTTPException(
+            409, "The launcher is not ready. Restart OpenJarvis with the launcher."
+        )
+    # The independent launcher performs normal CLI stop. A child of the API
+    # would be caught in Windows taskkill /T when the server is stopped.
+    secure_write_text(prefix.with_suffix(".stop"), "shutdown requested\n")
+    return {"status": "shutdown_requested"}
+
+
 def _to_messages(chat_messages) -> list[Message]:
     """Convert Pydantic ChatMessage objects to core Message objects."""
     messages = []
@@ -783,11 +826,11 @@ async def _handle_agent_stream(
 ):
     """Run the configured agent and return its result as an SSE response.
 
-    Agents own the tool-execution loop, which is synchronous today.  Run that
-    loop in a worker thread and stream its final answer once complete.  This
-    keeps ``stream:true`` clients (including the desktop UI) on the same agent
-    and configured toolkit as non-streaming requests instead of bypassing the
-    agent and silently dropping server-side tools.
+    Agents own the synchronous tool-execution loop. Run it in a worker thread
+    so configured tools and governance remain intact. Clients opting into
+    ``jarvis_live`` additionally receive named, temporary preview/tool events;
+    the canonical OpenAI-compatible completion is still emitted once at the
+    end. The opt-in is intentionally request scoped.
 
     Requests that explicitly supply OpenAI ``tools`` continue to use
     ``_handle_stream_tools`` so their raw tool-call deltas are preserved.
@@ -808,16 +851,66 @@ async def _handle_agent_stream(
         yield f"data: {first_chunk.model_dump_json()}\n\n"
 
         try:
-            response = await asyncio.to_thread(
-                _handle_agent,
-                agent,
-                model,
-                req,
-                complexity_info,
-                trace_store=trace_store,
-                bus=bus,
-            )
+            if req.jarvis_live:
+                import json
+
+                from openjarvis.agents.live_stream import LiveRun, current_live
+
+                loop = asyncio.get_running_loop()
+                queue = asyncio.Queue()
+                cancelled = threading.Event()
+                sentinel = object()
+
+                def emit(name, data):
+                    if not cancelled.is_set() and not loop.is_closed():
+                        loop.call_soon_threadsafe(queue.put_nowait, (name, data))
+
+                def run():
+                    token = current_live.set(
+                        LiveRun(loop, emit, cancelled, req.jarvis_live_tool_details)
+                    )
+                    try:
+                        return _handle_agent(
+                            agent,
+                            model,
+                            req,
+                            complexity_info,
+                            trace_store=trace_store,
+                            bus=bus,
+                        )
+                    finally:
+                        current_live.reset(token)
+                        if not cancelled.is_set() and not loop.is_closed():
+                            loop.call_soon_threadsafe(queue.put_nowait, sentinel)
+
+                task = asyncio.create_task(asyncio.to_thread(run))
+                # Consume the worker's exception even if the client disconnects.
+                task.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception()
+                )
+                try:
+                    while True:
+                        item = await queue.get()
+                        if item is sentinel:
+                            break
+                        name, data = item
+                        yield f"event: {name}\ndata: {json.dumps(data)}\n\n"
+                    response = await asyncio.shield(task)
+                finally:
+                    cancelled.set()
+            else:
+                response = await asyncio.to_thread(
+                    _handle_agent,
+                    agent,
+                    model,
+                    req,
+                    complexity_info,
+                    trace_store=trace_store,
+                    bus=bus,
+                )
         except Exception as exc:
+            if req.jarvis_live:
+                yield "event: agent_preview_reset\ndata: {}\n\n"
             logging.getLogger("openjarvis.server").error(
                 "Agent stream error: %s",
                 exc,

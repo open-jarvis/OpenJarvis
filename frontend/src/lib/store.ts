@@ -105,6 +105,7 @@ interface Settings {
   defaultAgent: string;
   temperature: number;
   maxTokens: number;
+  showLiveToolDetails: boolean;
   speechEnabled: boolean;
   voiceOutputEnabled: boolean;
   voiceAutoplay: boolean;
@@ -122,6 +123,7 @@ function loadSettings(): Settings {
     defaultAgent: '',
     temperature: 0.7,
     maxTokens: 4096,
+    showLiveToolDetails: false,
     speechEnabled: false,
     voiceOutputEnabled: false,
     voiceAutoplay: false,

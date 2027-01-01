@@ -480,6 +480,14 @@ export function SettingsPage() {
         <div className="flex flex-col gap-4">
           {/* Appearance */}
           <Section title="Appearance">
+            <SettingRow label="Show live tool arguments" description="Save inspected tool arguments in local chat history. Credential redaction is best-effort; do not enable for sensitive tasks.">
+              <input
+                aria-label="Show live tool arguments"
+                type="checkbox"
+                checked={settings.showLiveToolDetails}
+                onChange={(e) => { updateSettings({ showLiveToolDetails: e.target.checked }); showSaved(); }}
+              />
+            </SettingRow>
             <SettingRow label="Theme" description="Choose how OpenJarvis looks">
               <div className="flex gap-1 p-0.5 rounded-lg" style={{ background: 'var(--color-bg-secondary)' }}>
                 {themeOptions.map((opt) => {

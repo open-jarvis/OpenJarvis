@@ -5,6 +5,37 @@ Phase-1 of the native-Windows-support RFC (#298). Mirrors the Linux
 WSL2 or Docker. Choose this over [WSL2](wsl2.md) only if you want to
 avoid a Linux VM; WSL2 remains the smoother experience for most users.
 
+## One-click browser GUI (source checkout)
+
+After installing the project's `.venv` and Node.js dependencies, run
+`scripts\launch-windows.cmd` (or double-click it in File Explorer).
+The launcher uses `jarvis stop` to restart an existing registered session,
+starts `jarvis gui` in the background, waits until the model API is reachable,
+and opens the browser. It never kills unrelated processes occupying ports
+5173 or 8000. Those default ports must be available.
+
+Use **Shut down OpenJarvis** in the sidebar to stop the browser frontend and
+API daemon. The action requires confirmation and only works for a session
+started by the launcher at the default loopback URL. Ollama is left running.
+The ordinary `jarvis gui` and `jarvis stop` commands remain available. The
+launcher diagnostic log is in the OpenJarvis configuration directory.
+
+### Live orchestrator responses
+
+The browser requests named `agent_preview` SSE events for supported Ollama
+Qwen3.5 models in function-calling orchestrator mode. Other engines and output
+redaction/block modes retain the buffered answer path. Temporary previews are
+not saved as the final response; tool-turn previews are discarded when a tool
+is selected. The existing final OpenAI-compatible completion remains intact.
+Tool execution remains behind the existing executor and loop guard; live mode
+runs calls sequentially to report their status and avoids starting subsequent
+calls after cancellation. A tool already running may still finish.
+
+Enable **Show live tool arguments** in Settings if you want to inspect the
+arguments in expandable tool cards. This setting is off by default because
+arguments are persisted in local conversation history. Credential redaction
+is best-effort, not a guarantee: leave it disabled for sensitive tasks.
+
 ## Windows ARM64 desktop
 
 The existing Tauri/React desktop app can be built for Windows 11 on ARM.

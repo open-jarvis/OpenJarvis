@@ -18,6 +18,7 @@ import logging
 import re
 from typing import Any, Callable, List, Optional
 
+from openjarvis.agents import live_stream
 from openjarvis.agents._stubs import AgentContext, AgentResult, ToolUsingAgent
 from openjarvis.core.events import EventBus
 from openjarvis.core.registry import AgentRegistry
@@ -446,7 +447,7 @@ class OrchestratorAgent(ToolUsingAgent):
             if openai_tools:
                 gen_kwargs["tools"] = openai_tools
 
-            result = self._generate(messages, **gen_kwargs)
+            result = live_stream.generate(self, messages, **gen_kwargs)
 
             # Accumulate token usage
             usage = result.get("usage", {})
@@ -492,7 +493,11 @@ class OrchestratorAgent(ToolUsingAgent):
             )
 
             # Execute each tool (with loop guard check) and append results
-            if self._parallel_tools and len(tool_calls) > 1:
+            if (
+                self._parallel_tools
+                and len(tool_calls) > 1
+                and live_stream.current_live.get() is None
+            ):
                 # Governance callbacks often wrap stateful policy engines and
                 # are not assumed to be thread-safe. Evaluate them in request
                 # order before dispatching the approved tool work in parallel.
@@ -582,7 +587,7 @@ class OrchestratorAgent(ToolUsingAgent):
                             )
                             continue
 
-                    tool_result = self._executor.execute(tc)
+                    tool_result = live_stream.execute(self._executor, tc)
                     all_tool_results.append(tool_result)
 
                     # Append tool response message

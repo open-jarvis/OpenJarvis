@@ -17,14 +17,38 @@ import {
   Loader2,
   ScrollText,
   Database,
+  Power,
 } from 'lucide-react';
 import { ConversationList } from './ConversationList';
 import { useAppStore } from '../../lib/store';
+import { authHeaders } from '../../lib/api';
 
 export function Sidebar() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchQuery, setSearchQuery] = useState('');
+  const [shutdownState, setShutdownState] = useState<'idle' | 'pending' | 'requested'>('idle');
+  const [shutdownError, setShutdownError] = useState('');
+  const localGui = ['http://127.0.0.1:5173', 'http://localhost:5173'].includes(window.location.origin);
+  const shutdown = async () => {
+    if (!window.confirm('Shut down OpenJarvis? Any active generation or automation will stop. Ollama will remain running.')) return;
+    setShutdownState('pending');
+    setShutdownError('');
+    try {
+      const response = await fetch('/api/local/shutdown', {
+        method: 'POST',
+        headers: authHeaders({ 'X-OpenJarvis-Local-Shutdown': '1' }),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(body?.detail || `Shutdown failed (${response.status})`);
+      }
+      setShutdownState('requested');
+    } catch (error) {
+      setShutdownError(error instanceof Error ? error.message : 'Shutdown request failed');
+      setShutdownState('idle');
+    }
+  };
 
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const toggleSidebar = useAppStore((s) => s.toggleSidebar);
@@ -227,6 +251,21 @@ export function Sidebar() {
                 </button>
               );
             })}
+            {localGui && (
+              <>
+                <button
+                  onClick={shutdown}
+                  disabled={shutdownState !== 'idle'}
+                  className="relative flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition-colors w-full text-left cursor-pointer disabled:opacity-60"
+                  style={{ color: 'var(--color-error)' }}
+                  title="Shut down the OpenJarvis GUI and local API"
+                >
+                  {shutdownState === 'pending' ? <Loader2 size={16} className="animate-spin" /> : <Power size={16} />}
+                  {shutdownState === 'requested' ? 'Shutdown requested' : shutdownState === 'pending' ? 'Shutting down...' : 'Shut down OpenJarvis'}
+                </button>
+                {shutdownError && <p role="alert" className="px-3 py-1 text-xs" style={{ color: 'var(--color-error)' }}>{shutdownError}</p>}
+              </>
+            )}
           </nav>
         </div>
       </aside>

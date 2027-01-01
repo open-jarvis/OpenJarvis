@@ -235,7 +235,8 @@ export function ChatArea() {
               return (
                 <MessageBubble
                   key={msg.id}
-                  message={msg}
+                  message={isLastAssistant && isCurrentChatStreaming && currentStreamContent
+                    ? { ...msg, content: currentStreamContent } : msg}
                   isLive={isLastAssistant && isCurrentChatStreaming}
                 />
               );
