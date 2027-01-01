@@ -3,6 +3,7 @@
 JARVIS X now exposes three tools through the OpenJarvis tool registry:
 
 - `jarvis_x_desktop_status` — reports activation and screen dimensions.
+- `jarvis_x_list_windows` — lists visible window titles and their screen bounds using read-only Windows APIs; it does not focus windows or inspect their contents.
 - `jarvis_x_desktop_screenshot` — captures a PNG and returns base64 image data in tool metadata.
 - `jarvis_x_desktop_action` — supports bounded click, pointer move, text entry, and key press actions.
 
