@@ -1,14 +1,14 @@
-"""Opt-in local desktop control adapter for JARVIS X.
+"""Opt-in local desktop observation and control for JARVIS X.
 
-This module is deliberately not registered as an agent tool yet. A caller must
-explicitly enable it and integrate its operations with the application's
-permission/approval flow before exposing controls to an AI agent.
+Window discovery uses read-only Windows APIs. Input remains bounded and the
+whole desktop interface stays disabled unless the user explicitly opts in.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 
 class DesktopBackend(Protocol):
@@ -28,6 +28,16 @@ class DesktopStatus:
     screen_height: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class WindowInfo:
+    """Minimal visible-window information; no window contents are collected."""
+    title: str
+    x: int
+    y: int
+    width: int
+    height: int
+
+
 class DesktopControlDisabled(RuntimeError):
     """Raised when desktop control has not been explicitly enabled."""
 
@@ -36,16 +46,50 @@ class DesktopControlUnavailable(RuntimeError):
     """Raised when the optional desktop backend is unavailable."""
 
 
+def _windows_visible_windows() -> list[WindowInfo]:
+    """Enumerate visible, titled windows using read-only Win32 APIs."""
+    if os.name != "nt":
+        raise DesktopControlUnavailable("Window discovery is currently Windows-only.")
+    user32 = ctypes.windll.user32
+    results: list[WindowInfo] = []
+    callback_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    @callback_type
+    def visit(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        title_buffer = ctypes.create_unicode_buffer(min(length + 1, 1025))
+        user32.GetWindowTextW(hwnd, title_buffer, len(title_buffer))
+        title = title_buffer.value.strip()
+        if not title:
+            return True
+        rect = ctypes.wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            width, height = rect.right - rect.left, rect.bottom - rect.top
+            if width > 0 and height > 0:
+                results.append(WindowInfo(title, rect.left, rect.top, width, height))
+        return True
+
+    user32.EnumWindows(visit, 0)
+    return results
+
+
 class LocalDesktopController:
-    """Bounded desktop operations, disabled unless explicitly opted in.
+    """Bounded desktop operations, disabled unless explicitly opted in."""
 
-    The default backend uses PyAutoGUI, imported lazily so headless systems and
-    installations without the optional dependency can still import OpenJarvis.
-    """
-
-    def __init__(self, *, enabled: bool = False, backend: DesktopBackend | None = None):
+    def __init__(
+        self,
+        *,
+        enabled: bool = False,
+        backend: DesktopBackend | None = None,
+        window_provider: Callable[[], list[WindowInfo]] | None = None,
+    ):
         self._enabled = enabled
         self._backend = backend
+        self._window_provider = window_provider
 
     def _require_backend(self) -> DesktopBackend:
         if not self._enabled:
@@ -70,6 +114,15 @@ class LocalDesktopController:
         backend = self._require_backend()
         width, height = backend.size()
         return DesktopStatus(True, os.name, int(width), int(height))
+
+    def list_windows(self) -> list[WindowInfo]:
+        """List visible titled windows without capturing their contents."""
+        if not self._enabled:
+            raise DesktopControlDisabled(
+                "Desktop control is disabled. Enable it explicitly in local settings."
+            )
+        provider = self._window_provider or _windows_visible_windows
+        return provider()
 
     def capture_screen(self) -> Any:
         """Return a screenshot image from the current desktop."""
@@ -117,4 +170,5 @@ __all__ = [
     "DesktopControlUnavailable",
     "DesktopStatus",
     "LocalDesktopController",
+    "WindowInfo",
 ]
