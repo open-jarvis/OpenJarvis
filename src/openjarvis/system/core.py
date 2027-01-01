@@ -204,6 +204,10 @@ class JarvisSystem:
             A connected :class:`~openjarvis.channels._stubs.BaseChannel`
             instance whose ``on_message`` method accepts a callable.
         """
+        from openjarvis.channels.delivery_context import (
+            ChannelDeliveryContext,
+            bind_delivery_context,
+        )
         from openjarvis.core.types import Message
         from openjarvis.sessions.session import SessionStore
 
@@ -236,21 +240,27 @@ class JarvisSystem:
 
             reply = ""
             try:
-                if _system.agent_name and _system.agent_name != "none":
-                    result = _system.ask(
-                        cm.content,
-                        context=False,
-                        agent=_system.agent_name,
-                        prior_messages=prior_msgs,
-                    )
-                    reply = result.get("content", "")
-                else:
-                    result = _system.ask(
-                        cm.content,
-                        context=False,
-                        prior_messages=prior_msgs,
-                    )
-                    reply = result.get("content", "")
+                delivery = ChannelDeliveryContext(
+                    channel_id=cm.channel,
+                    destination=cm.conversation_id,
+                    reply_to=getattr(cm, "message_id", ""),
+                )
+                with bind_delivery_context(delivery):
+                    if _system.agent_name and _system.agent_name != "none":
+                        result = _system.ask(
+                            cm.content,
+                            context=False,
+                            agent=_system.agent_name,
+                            prior_messages=prior_msgs,
+                        )
+                        reply = result.get("content", "")
+                    else:
+                        result = _system.ask(
+                            cm.content,
+                            context=False,
+                            prior_messages=prior_msgs,
+                        )
+                        reply = result.get("content", "")
             except Exception:
                 logger.exception("Channel message handler error")
                 reply = "Sorry, I encountered an error processing your message."

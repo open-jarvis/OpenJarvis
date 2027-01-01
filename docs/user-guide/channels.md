@@ -95,6 +95,34 @@ else:
 channel.disconnect()
 ```
 
+### Sending Agent-Generated Documents to Telegram
+
+Enable `channel_send_document` for an agent to upload a generated file back to
+the Telegram conversation that invoked the agent. The tool accepts only a
+local `path` and an optional `caption`; the destination and reply reference are
+bound to the current inbound Telegram message and cannot be selected by the
+model.
+
+Document delivery fails closed unless `[security] allowed_dirs` contains the
+file. Relative paths are resolved under the first allowed directory. Sensitive
+files, symlink escapes, directories, empty files, unreadable files, and files
+over `channel.telegram.max_document_size_bytes` are rejected before upload.
+
+```toml
+[security]
+allowed_dirs = ["./outputs"]
+
+[tools]
+enabled = ["channel_send_document"]
+
+[channel.telegram]
+max_document_size_bytes = 52428800
+```
+
+The existing text reply is still sent as the agent's acknowledgement. A path
+written in ordinary reply text is never interpreted as an attachment, so the
+same document is not uploaded twice.
+
 ### Receiving Messages
 
 Register handler callbacks before calling `connect()`. Each handler receives a `ChannelMessage` and can optionally return a reply string.

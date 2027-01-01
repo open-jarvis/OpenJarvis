@@ -29,7 +29,9 @@ BROWSER_SUB_TOOLS = (
 _MEMORY_TOOLS = frozenset(
     {"retrieval", "memory_store", "memory_search", "memory_index", "memory_retrieve"}
 )
-_CHANNEL_TOOLS = frozenset({"channel_send", "channel_list", "channel_status"})
+_CHANNEL_TOOLS = frozenset(
+    {"channel_send", "channel_send_document", "channel_list", "channel_status"}
+)
 
 
 class _SpecOverrideTool:
@@ -254,7 +256,12 @@ def instantiate_registered_tool(
                 "fail with 'No channel backend configured'.",
                 name,
             )
-        return tool_cls(channel=channel_backend)
+        from openjarvis.tools._paths import file_tool_kwargs
+
+        return tool_cls(
+            channel=channel_backend,
+            **file_tool_kwargs(name, app_config),
+        )
     if name == "llm":
         return tool_cls(engine=engine, model=model)
     from openjarvis.tools._paths import file_tool_kwargs

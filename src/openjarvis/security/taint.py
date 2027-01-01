@@ -52,6 +52,7 @@ SINK_POLICY: Dict[str, Set[TaintLabel]] = {
     # tainted data must never be POSTed/GET-appended to an arbitrary URL.
     "http_request": {TaintLabel.PII, TaintLabel.SECRET},
     "channel_send": {TaintLabel.SECRET},
+    "channel_send_document": {TaintLabel.SECRET},
     "channel_tools": {TaintLabel.SECRET},
     "code_interpreter": {TaintLabel.SECRET},
     # File writes can stage data for later exfiltration; block secrets.

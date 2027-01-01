@@ -71,6 +71,11 @@ class TestCheckTaint:
         result = check_taint("channel_send", ts)
         assert result is not None
 
+    def test_secret_blocked_for_channel_send_document(self):
+        ts = TaintSet.from_labels(TaintLabel.SECRET)
+        result = check_taint("channel_send_document", ts)
+        assert result is not None
+
     def test_external_allowed_for_web_search(self):
         ts = TaintSet.from_labels(TaintLabel.EXTERNAL)
         assert check_taint("web_search", ts) is None

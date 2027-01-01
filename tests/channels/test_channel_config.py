@@ -36,6 +36,7 @@ class TestChannelConfig:
         assert cfg.bot_token == ""
         assert cfg.allowed_chat_ids == ""
         assert cfg.parse_mode == "Markdown"
+        assert cfg.max_document_size_bytes == 50 * 1024 * 1024
 
     def test_discord_defaults(self):
         cfg = DiscordChannelConfig()
@@ -209,6 +210,7 @@ class TestBuildChannelKwargs:
         kwargs = build_channel_kwargs(cfg, "telegram")
         assert kwargs.get("bot_token") == "tok"
         assert kwargs.get("allowed_chat_ids") == "111, 222"
+        assert kwargs.get("max_document_size_bytes") == 50 * 1024 * 1024
 
     def test_telegram_omits_empty_allowed_chat_ids(self):
         from openjarvis.system._channel_kwargs import build_channel_kwargs

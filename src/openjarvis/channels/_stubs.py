@@ -30,6 +30,16 @@ class ChannelMessage:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class OutboundDocument:
+    """Validated local document prepared for delivery by a channel adapter."""
+
+    content: bytes
+    filename: str
+    caption: str = ""
+    size_bytes: int = 0
+
+
 # Type for message handler callbacks
 ChannelHandler = Callable[[ChannelMessage], Optional[str]]
 
@@ -82,6 +92,20 @@ class BaseChannel(ABC):
             ``MESSAGE_REFERENCE_UNKNOWN_MESSAGE``).
         """
 
+    def send_document(
+        self,
+        channel: str,
+        document: OutboundDocument,
+        *,
+        conversation_id: str = "",
+    ) -> bool:
+        """Send a document when supported by the adapter.
+
+        The default keeps existing adapters backwards compatible while making
+        unsupported document delivery fail explicitly.
+        """
+        return False
+
     @abstractmethod
     def status(self) -> ChannelStatus:
         """Return the current connection status."""
@@ -95,4 +119,10 @@ class BaseChannel(ABC):
         """Register a callback for incoming messages."""
 
 
-__all__ = ["BaseChannel", "ChannelHandler", "ChannelMessage", "ChannelStatus"]
+__all__ = [
+    "BaseChannel",
+    "ChannelHandler",
+    "ChannelMessage",
+    "ChannelStatus",
+    "OutboundDocument",
+]

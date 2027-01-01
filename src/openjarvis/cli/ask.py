@@ -300,7 +300,9 @@ def _get_memory_facts(config):
 _MEMORY_TOOLS = frozenset(
     {"retrieval", "memory_store", "memory_search", "memory_index", "memory_retrieve"}
 )
-_CHANNEL_TOOLS = frozenset({"channel_send", "channel_list", "channel_status"})
+_CHANNEL_TOOLS = frozenset(
+    {"channel_send", "channel_send_document", "channel_list", "channel_status"}
+)
 
 
 def _build_tools(
@@ -354,7 +356,9 @@ def _build_tools(
                     "'No channel backend configured'.",
                     name,
                 )
-            tools.append(tool_cls(channel=channel))
+            from openjarvis.tools._paths import file_tool_kwargs
+
+            tools.append(tool_cls(channel=channel, **file_tool_kwargs(name, config)))
         elif name == "llm":
             tools.append(tool_cls(engine=engine, model=model_name))
         elif name in {"file_read", "file_write", "apply_patch", "browser_screenshot"}:

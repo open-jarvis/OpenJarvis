@@ -39,7 +39,7 @@ EXPECTED_BROWSER_TOOLS = {
 EXPECTED_GENERIC_NETWORK_TOOLS = {"http_request"}
 EXPECTED_WEATHER_TOOLS = {"get_weather"}
 EXPECTED_MARKET_DATA_TOOLS = {"fx_macro_data"}
-EXPECTED_CHANNEL_OUTBOUND_TOOLS = {"channel_send"}
+EXPECTED_CHANNEL_OUTBOUND_TOOLS = {"channel_send", "channel_send_document"}
 EXPECTED_CONNECTOR_NETWORK_TOOLS = {"digest_collect", "execute_pending_actions"}
 EXPECTED_CLOUD_MEDIA_TOOLS = {
     "audio_transcribe",

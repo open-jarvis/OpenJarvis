@@ -199,6 +199,7 @@ All built-in tools are registered via `@ToolRegistry.register()` and are availab
 | **Memory** | `memory_index` | Index a file or directory into the memory backend |
 | **Inference** | `llm` | Delegate a sub-query to an inference engine |
 | **Channel** | `channel_send` | Send a message via a channel (Telegram, Discord, etc.) |
+| **Channel** | `channel_send_document` | Send an allowed local document to the current Telegram conversation |
 | **Channel** | `channel_list` | List available messaging channels |
 | **Channel** | `channel_status` | Check the connection status of a messaging channel |
 | **Scheduler** | `schedule_task` | Schedule a task for future or recurring execution |
