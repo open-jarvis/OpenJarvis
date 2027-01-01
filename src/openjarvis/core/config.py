@@ -680,6 +680,7 @@ class GRPOConfig:
     max_grad_norm: float = 1.0
     gradient_checkpointing: bool = True
     num_samples_per_prompt: int = 8
+    num_iterations: int = 2
     temperature: float = 1.0
     kl_coef: float = 0.0001
     clip_ratio: float = 0.2

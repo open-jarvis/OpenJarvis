@@ -275,15 +275,16 @@ class SkillOptimizer:
                 return list(self._traces[:limit])
 
         try:
-            updates = optimizer.optimize(_BucketStore(skill_traces)) or {}
+            optimization_result = optimizer.optimize(_BucketStore(skill_traces)) or {}
         except Exception as exc:
             LOGGER.warning(
                 "GEPAAgentOptimizer raised for '%s' (using empty output): %s",
                 skill_name,
                 exc,
             )
-            updates = {}
+            optimization_result = {}
 
+        updates = optimization_result.get("config_updates") or {}
         description = str(updates.get("system_prompt", "")) if updates else ""
 
         # Parse GEPA's few_shot_examples output (matches DSPy path semantics)
