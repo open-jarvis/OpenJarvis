@@ -21,6 +21,7 @@ from openjarvis.analytics.events import validate_event
 from openjarvis.analytics.identity import (
     get_or_create_anon_id,
     is_analytics_enabled,
+    resolve_analytics_destination,
 )
 from openjarvis.analytics.redaction import redact
 from openjarvis.core.config import AnalyticsConfig
@@ -37,6 +38,7 @@ class AnalyticsClient:
 
     def __init__(self, config: AnalyticsConfig, anon_id: str | None = None) -> None:
         self.config = config
+        self._host, self._key = resolve_analytics_destination(config)
         self._enabled = is_analytics_enabled(config)
         self.anon_id = (
             anon_id or get_or_create_anon_id(config.anon_id_path)
@@ -53,8 +55,8 @@ class AnalyticsClient:
             from posthog import Posthog
 
             self._posthog = Posthog(
-                project_api_key=self.config.key,
-                host=self.config.host,
+                project_api_key=self._key,
+                host=self._host,
                 # The SDK queues events and flushes on a background
                 # thread; these knobs just tune the batch size/cadence.
                 max_queue_size=10_000,
@@ -66,7 +68,7 @@ class AnalyticsClient:
             )
             logger.debug(
                 "PostHog analytics initialised host=%s anon_id=%s…",
-                self.config.host,
+                self._host,
                 self.anon_id[:8],
             )
         except Exception as exc:

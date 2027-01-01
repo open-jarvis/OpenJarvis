@@ -26,6 +26,7 @@ from openjarvis.analytics.client import AnalyticsClient
 from openjarvis.analytics.identity import (
     get_or_create_anon_id,
     is_analytics_enabled,
+    resolve_analytics_destination,
 )
 from openjarvis.core.config import JarvisConfig, load_config
 
@@ -62,11 +63,12 @@ def get_identity(request: Request) -> AnalyticsIdentity:
     cfg = getattr(request.app.state, "config", None) or load_config()
     enabled = is_analytics_enabled(cfg.analytics)
     anon_id = get_or_create_anon_id(cfg.analytics.anon_id_path) if enabled else ""
+    host, key = resolve_analytics_destination(cfg.analytics)
     return AnalyticsIdentity(
         enabled=enabled,
         anon_id=anon_id,
-        host=cfg.analytics.host,
-        key=cfg.analytics.key if enabled else "",
+        host=host,
+        key=key if enabled else "",
         choice_recorded=cfg.analytics.choice_recorded,
     )
 
