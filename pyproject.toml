@@ -148,7 +148,7 @@ afm = [
     "apple-fm-sdk>=0.2.1; sys_platform == 'darwin'",
     "setuptools>=84.1.0; sys_platform == 'darwin'",
 ]
-gpu-metrics = ["pynvml>=12.0"]
+gpu-metrics = ["nvidia-ml-py>=12.560.30"]
 energy-amd = ["amdsmi>=6.1"]
 # `zeus-ml[apple]` was the previous spelling and never worked: zeus-ml has no
 # `apple` extra, and its `zeus.device.soc` package (which wraps this library)
@@ -156,7 +156,7 @@ energy-amd = ["amdsmi>=6.1"]
 # contains it. Depend on the underlying IOReport extension directly.
 energy-apple = ["zeus-apple-silicon>=1.1.0; sys_platform == 'darwin'"]
 energy-all = [
-    "pynvml>=12.0",
+    "nvidia-ml-py>=12.560.30",
     "amdsmi>=6.1",
     "zeus-apple-silicon>=1.1.0; sys_platform == 'darwin'",
 ]
