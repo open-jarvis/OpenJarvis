@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Mapping
 
+from openjarvis.core.config import JarvisConfig
+from openjarvis.engine._discovery import discover_engines
 from openjarvis.engine._stubs import InferenceEngine
 from openjarvis.jarvis_x.routing import ModelRouter, RouteDecision, TaskKind
 
@@ -28,6 +30,11 @@ class EngineBridge:
     def __init__(self, engines: Mapping[str, InferenceEngine], *, prefer_local: bool = True) -> None:
         self._engines = dict(engines)
         self._prefer_local = prefer_local
+
+    @classmethod
+    def from_config(cls, config: JarvisConfig, *, prefer_local: bool = True) -> "EngineBridge":
+        """Discover healthy configured engines using OpenJarvis native discovery."""
+        return cls(dict(discover_engines(config)), prefer_local=prefer_local)
 
     def select(self, task: TaskKind, *, online: bool) -> EngineSelection:
         local_key, local = self._first_healthy(cloud=False)
