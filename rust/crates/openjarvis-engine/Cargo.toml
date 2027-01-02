@@ -19,4 +19,5 @@ rig-core = { workspace = true }
 schemars = { workspace = true }
 
 [dev-dependencies]
+eventsource-stream = "0.2.3"
 tokio = { version = "1", features = ["full", "test-util"] }
