@@ -35,7 +35,6 @@ from openjarvis.tools.approval_store import (
     DECISION_ALWAYS_DENY,
     STATUS_APPROVED,
     STATUS_DENIED,
-    STATUS_EXECUTED,
     TIER_HIGH,
     TIER_LOW,
     TIER_MEDIUM,
@@ -307,7 +306,12 @@ class RecordDecisionTool(BaseTool):
             )
 
         new_status = STATUS_APPROVED if approved else STATUS_DENIED
-        store.update_status(action_id, new_status)
+        if not store.update_status(action_id, new_status):
+            return ToolResult(
+                tool_name=self.spec.name,
+                success=False,
+                content=f"Action already started: {action_id}",
+            )
 
         if remember:
             decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
@@ -386,9 +390,13 @@ class ExecutePendingActionsTool(BaseTool):
 
         results: List[Dict[str, Any]] = []
         for action in actions:
+            if not store.start_action(action.id):
+                continue  # another caller is running it
             success, message = self._run_action(action)
             if success:
-                store.update_status(action.id, STATUS_EXECUTED)
+                store.record_outcome(action.id, succeeded=True)
+            else:
+                store.release_action(action.id)
             results.append(
                 {
                     "id": action.id,
@@ -504,7 +512,8 @@ def _exec_sms_send(payload: Dict[str, Any]) -> Tuple[bool, str]:
     try:
         from openjarvis.channels.imessage_daemon import send_imessage
 
-        send_imessage(contact, body)
+        if not send_imessage(contact, body):
+            return False, f"iMessage send to {contact} failed"
         return True, f"Sent iMessage to {contact}"
     except Exception as exc:
         return False, str(exc)
@@ -585,7 +594,8 @@ def parse_approval_response(
             pending = s.list_pending()
             for action in pending:
                 new_status = STATUS_APPROVED if approved else STATUS_DENIED
-                s.update_status(action.id, new_status)
+                if not s.update_status(action.id, new_status):
+                    continue
                 if always and action.tier in (TIER_LOW, TIER_MEDIUM):
                     decision = (
                         DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY
@@ -599,7 +609,8 @@ def parse_approval_response(
             if action is None:
                 continue
             new_status = STATUS_APPROVED if approved else STATUS_DENIED
-            s.update_status(target, new_status)
+            if not s.update_status(target, new_status):
+                continue
             remember = always and action.tier in (TIER_LOW, TIER_MEDIUM)
             if remember:
                 decision = DECISION_ALWAYS_APPROVE if approved else DECISION_ALWAYS_DENY

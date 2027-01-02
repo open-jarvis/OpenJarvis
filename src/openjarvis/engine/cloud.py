@@ -5,6 +5,7 @@ OpenAI, Anthropic, Google, MiniMax, DeepSeek, and Atlas Cloud API backends.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -1759,10 +1760,15 @@ class CloudEngine(InferenceEngine):
             "temperature": temperature,
             "stream": True,
         }
-        resp = _chat_completion_with_temperature_retry(
-            self._deepseek_client, create_kwargs
+        # The SDK client is synchronous: open and read the stream off the event
+        # loop so consumers can act on each token while the next one is pending.
+        resp = await asyncio.to_thread(
+            _chat_completion_with_temperature_retry,
+            self._deepseek_client,
+            create_kwargs,
         )
-        for chunk in resp:
+        chunks = iter(resp)
+        while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
             delta = chunk.choices[0].delta if chunk.choices else None
             if delta and delta.content:
                 yield delta.content

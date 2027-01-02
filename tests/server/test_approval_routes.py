@@ -355,3 +355,11 @@ class TestApprovalStoreIntegration:
         resp = client.get("/v1/approvals/pending")
         tiers = {a["tier"] for a in resp.json()["actions"]}
         assert tiers == {"trivial", "low", "medium", "high"}
+
+    def test_started_action_cannot_be_decided_again(self, client, approval_store):
+        action_id = _queue(approval_store)
+        client.post(f"/v1/approvals/{action_id}/approve")
+        assert approval_store.start_action(action_id)
+
+        assert client.post(f"/v1/approvals/{action_id}/approve").status_code == 409
+        assert client.post(f"/v1/approvals/{action_id}/deny").status_code == 409
