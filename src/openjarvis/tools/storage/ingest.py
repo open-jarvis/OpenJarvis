@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -224,6 +225,22 @@ def _should_skip_dir(name: str) -> bool:
     return False
 
 
+def absolute_source(path: Path) -> Path:
+    """Return the absolute form of *path* recorded as a chunk's ``source``.
+
+    A path that goes through a symlink or junction keeps the link's name.
+    """
+    absolute = Path(os.path.abspath(path))
+    real = path.resolve()
+    # Equal on Windows whatever the letter case: take the spelling on disk.
+    if absolute == real:
+        return real
+    # abspath folds ".." as text, which after a link can name another file.
+    if absolute.exists() and absolute.samefile(path):
+        return absolute
+    return real
+
+
 def ingest_path(
     path: Path,
     *,
@@ -234,13 +251,19 @@ def ingest_path(
     If *path* is a file, reads and chunks it.
     If *path* is a directory, recursively walks it (skipping hidden and
     common non-content directories) and chunks each file.
+
+    Each chunk's ``source`` is the absolute path of its file (see
+    :func:`absolute_source`). Memory backends use it as the file's identity, so
+    a relative one would make same-named files from different folders replace
+    each other. Files are still read through *path* as given.
     """
     if not path.exists():
         raise FileNotFoundError(f"Path not found: {path}")
+    source_root = absolute_source(path)
 
     if path.is_file():
         text, _meta = read_document(path)
-        return chunk_text(text, source=str(path), config=config)
+        return chunk_text(text, source=str(source_root), config=config)
 
     # Directory: recursive walk
     all_chunks: List[Chunk] = []
@@ -308,7 +331,7 @@ def ingest_path(
 
         try:
             text, _meta = read_document(child)
-            chunks = chunk_text(text, source=str(child), config=config)
+            chunks = chunk_text(text, source=str(source_root / rel), config=config)
             all_chunks.extend(chunks)
         except (ImportError, OSError):
             # Skip files we can't read (e.g. PDF without pdfplumber,

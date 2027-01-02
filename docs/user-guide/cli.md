@@ -303,7 +303,7 @@ jarvis memory index ./docs/ --backend sqlite
 | `--chunk-size`              | int    | `512`   | Chunk size in tokens                 |
 | `--chunk-overlap`           | int    | `64`    | Overlap between chunks in tokens     |
 
-The ingestion pipeline supports text, markdown, code files, and PDF (with `pdfplumber` installed). Binary files and hidden directories are automatically skipped.
+The ingestion pipeline supports text, markdown, code files, and PDF (with `pdfplumber` installed). Binary files and hidden directories are automatically skipped. Each file is recorded under its absolute path.
 
 ### `jarvis memory search <query>`
 
