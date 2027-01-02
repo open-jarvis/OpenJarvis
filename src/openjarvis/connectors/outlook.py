@@ -9,6 +9,7 @@ at https://account.microsoft.com/security
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 from typing import Iterator, Optional
 
@@ -52,7 +53,9 @@ class OutlookConnector(GmailIMAPConnector):
         since: Optional[datetime] = None,
         cursor: Optional[str] = None,
     ) -> Iterator[Document]:
-        for doc in super().sync(since=since, cursor=cursor):
-            doc.source = "outlook"
-            doc.doc_id = doc.doc_id.replace("gmail:", "outlook:", 1)
-            yield doc
+        # Close explicitly so stopping early always logs out (see IMAPConnector).
+        with closing(super().sync(since=since, cursor=cursor)) as docs:
+            for doc in docs:
+                doc.source = "outlook"
+                doc.doc_id = doc.doc_id.replace("gmail:", "outlook:", 1)
+                yield doc

@@ -6,6 +6,7 @@ import imaplib
 import ipaddress
 import socket
 import ssl
+from contextlib import closing
 from datetime import datetime
 from typing import Iterator, Optional
 
@@ -270,12 +271,15 @@ class IMAPConnector(GmailIMAPConnector):
         since: Optional[datetime] = None,
         cursor: Optional[str] = None,
     ) -> Iterator[Document]:
-        for doc in super().sync(since=since, cursor=cursor):
-            doc.source = self.connector_id
-            doc.doc_id = doc.doc_id.replace("gmail:", f"{self.connector_id}:", 1)
-            # A generic mailbox must not link every result to Gmail.
-            doc.url = ""
-            yield doc
+        # Close explicitly: some Python versions leave the inner generator open
+        # (and the mailbox logged in) when this one is closed early.
+        with closing(super().sync(since=since, cursor=cursor)) as docs:
+            for doc in docs:
+                doc.source = self.connector_id
+                doc.doc_id = doc.doc_id.replace("gmail:", f"{self.connector_id}:", 1)
+                # A generic mailbox must not link every result to Gmail.
+                doc.url = ""
+                yield doc
 
     def mcp_tools(self) -> list:
         """Do not expose Gmail-branded live tools for non-Gmail mailboxes."""
