@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -29,6 +30,20 @@ if TYPE_CHECKING:
     from openjarvis.tools._stubs import BaseTool
 
 logger = logging.getLogger(__name__)
+
+
+def _expand_env(value: Any) -> Any:
+    """Expand ``$VAR`` / ``${VAR}`` in a config string, leaving other types as-is.
+
+    Lets a server entry keep its secret out of ``config.toml``::
+
+        {"name": "home_assistant", "url": "...", "token": "${HOMEASSISTANT_TOKEN}"}
+
+    An unset variable is left verbatim (``os.path.expandvars`` behaviour), so a
+    misconfigured name surfaces as an authentication error rather than silently
+    becoming an empty token.
+    """
+    return os.path.expandvars(value) if isinstance(value, str) else value
 
 
 def load_mcp_tools_from_config(
@@ -98,8 +113,10 @@ def load_mcp_tools_from_config(
         try:
             cfg = json.loads(server_cfg) if isinstance(server_cfg, str) else server_cfg
             name = cfg.get("name", "<unnamed>")
-            url = cfg.get("url")
-            token = cfg.get("token")
+            # ``url``/``token`` may reference environment variables so secrets
+            # stay in the environment (or .env) instead of config.toml (#461).
+            url = _expand_env(cfg.get("url"))
+            token = _expand_env(cfg.get("token"))
             command = cfg.get("command", "")
             args = cfg.get("args", [])
 

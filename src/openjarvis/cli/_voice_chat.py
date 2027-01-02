@@ -68,6 +68,8 @@ class VoiceSession:
         self._stt_lock = threading.RLock()
         self._tts_lock = threading.RLock()
         self._synthesis_lock = threading.Lock()
+        self._vad_resolved = False
+        self._vad: Any = None
 
     def _synthesize(
         self,
@@ -116,6 +118,23 @@ class VoiceSession:
                     self._synthesize(backend, "Ok.", self.synth_kwargs_for(backend))
             except Exception:
                 logger.debug("TTS warm-up failed", exc_info=True)
+
+    def get_vad(self) -> Any:
+        """Build the configured voice-activity detector, or ``None``.
+
+        ``None`` tells :func:`record_until_silence` to use its RMS threshold,
+        so a misconfigured or unavailable VAD never breaks voice input.
+        """
+        if not self._vad_resolved:
+            self._vad_resolved = True
+            try:
+                from openjarvis.speech.vad import create_vad
+
+                self._vad = create_vad(config=self._config)
+            except Exception:
+                logger.debug("VAD setup failed", exc_info=True)
+                self._vad = None
+        return self._vad
 
     def get_stt_backend(self) -> Any:
         """Resolve and health-check STT once, then reuse the loaded backend."""
@@ -228,7 +247,7 @@ def record_voice(
 
     console.print("[dim cyan]Listening… (speak now, stops on silence)[/dim cyan]")
     try:
-        audio_bytes = record_until_silence()
+        audio_bytes = record_until_silence(vad=active_session.get_vad())
     except KeyboardInterrupt:
         return VOICE_EXIT
     except Exception as exc:

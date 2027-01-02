@@ -41,6 +41,7 @@ _CHANNEL_MODULES = [
     "nostr_channel",
     "twilio_sms",
     "sendblue",
+    "zepp_notify",
     "gmail",
 ]
 

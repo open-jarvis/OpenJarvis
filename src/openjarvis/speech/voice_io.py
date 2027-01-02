@@ -3,8 +3,15 @@
 from __future__ import annotations
 
 import io
+import logging
 import wave
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from openjarvis.speech.vad import VADBackend
+
+logger = logging.getLogger(__name__)
 
 _SAMPLE_RATE = 16000
 _CHANNELS = 1
@@ -26,6 +33,13 @@ def _rms(data: bytes) -> float:
     return (sum(s * s for s in shorts) / n) ** 0.5
 
 
+def _pcm16_to_float(data: bytes) -> "np.ndarray":
+    """Convert 16-bit PCM bytes to float32 mono samples in [-1, 1]."""
+    import numpy as np
+
+    return np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+
+
 def record_until_silence(
     *,
     sample_rate: int = _SAMPLE_RATE,
@@ -33,11 +47,17 @@ def record_until_silence(
     silence_seconds: float = _SILENCE_SECONDS,
     startup_silence_seconds: float = _STARTUP_SILENCE_SECONDS,
     max_seconds: float = _MAX_RECORD_SECONDS,
+    vad: "VADBackend | None" = None,
 ) -> bytes:
     """Record from the default microphone until silence is detected.
 
     Returns raw WAV bytes (16-bit mono).
     Raises RuntimeError if sounddevice is not installed.
+
+    ``vad`` optionally replaces the RMS-threshold detector for speech/silence
+    decisions (e.g. a Silero VAD built by ``openjarvis.speech.vad.create_vad``).
+    When omitted, the historic threshold behaviour is used unchanged. A VAD
+    with a different required sample rate is ignored rather than misfiring.
     """
     try:
         import sounddevice as sd
@@ -47,7 +67,19 @@ def record_until_silence(
             "Install with: pip install sounddevice"
         )
 
-    chunks_per_second = sample_rate / _CHUNK
+    if vad is not None and vad.sample_rate is not None and vad.sample_rate != sample_rate:
+        logger.debug(
+            "VAD %s needs %d Hz but capture is %d Hz; using RMS threshold",
+            vad.backend_id,
+            vad.sample_rate,
+            sample_rate,
+        )
+        vad = None
+    frame_size = vad.frame_samples if vad is not None else _CHUNK
+    if vad is not None:
+        vad.reset()
+
+    chunks_per_second = sample_rate / frame_size
     silence_chunks = int(silence_seconds * chunks_per_second)
     startup_silence_chunks = max(1, int(startup_silence_seconds * chunks_per_second))
     max_chunks = int(max_seconds * chunks_per_second)
@@ -60,15 +92,19 @@ def record_until_silence(
         samplerate=sample_rate,
         channels=_CHANNELS,
         dtype="int16",
-        blocksize=_CHUNK,
+        blocksize=frame_size,
     ) as stream:
         for _ in range(max_chunks):
-            raw, _ = stream.read(_CHUNK)
+            raw, _ = stream.read(frame_size)
             data = bytes(raw)
             frames.append(data)
 
-            amplitude = _rms(data)
-            if amplitude > silence_threshold:
+            if vad is not None:
+                speech = vad.is_speech(_pcm16_to_float(data))
+            else:
+                speech = _rms(data) > silence_threshold
+
+            if speech:
                 has_speech = True
                 silence_count = 0
             elif not has_speech and len(frames) >= startup_silence_chunks:

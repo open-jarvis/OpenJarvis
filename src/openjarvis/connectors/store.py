@@ -574,6 +574,81 @@ class KnowledgeStore(MemoryBackend):
         ).fetchall()
         return [r[0] for r in rows]
 
+    def list_documents(
+        self,
+        *,
+        source: Optional[str] = None,
+        doc_type: Optional[str] = None,
+        since: Optional[Union[datetime, str]] = None,
+        until: Optional[Union[datetime, str]] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        """Return one row per document, newest first.
+
+        Unlike ``retrieve()`` this is a plain lookup, not a search: callers
+        list what a connector has already indexed (optionally narrowed by
+        ``doc_type`` and a timestamp range) without supplying a query. Only
+        the first chunk of each document is returned so multi-chunk bodies
+        don't appear more than once. Content that is valid JSON (structured
+        payloads emitted by connectors like ``zepp_health``) is decoded back
+        into its native shape; anything else is returned as the raw string.
+        """
+        filters: List[str] = ["chunk_index = 0", "deleted_at IS NULL"]
+        params: List[Any] = []
+
+        if source:
+            filters.append("source = ?")
+            params.append(source)
+        if doc_type:
+            filters.append("doc_type = ?")
+            params.append(doc_type)
+
+        since_str = _to_iso(since) if since not in (None, "") else ""
+        until_str = _to_iso(until) if until not in (None, "") else ""
+        if since_str:
+            filters.append("timestamp >= ?")
+            params.append(since_str)
+        if until_str:
+            filters.append("timestamp <= ?")
+            params.append(until_str)
+
+        where_clause = " AND ".join(filters)
+        rows = self._conn.execute(
+            "SELECT doc_id, content, source, doc_type, title, timestamp, url, metadata "
+            f"FROM knowledge_chunks WHERE {where_clause} "
+            "ORDER BY timestamp DESC, doc_id LIMIT ? OFFSET ?",
+            params + [max(1, int(limit)), max(0, int(offset))],
+        ).fetchall()
+
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                meta: Dict[str, Any] = (
+                    json.loads(row["metadata"]) if row["metadata"] else {}
+                )
+            except (TypeError, ValueError):
+                meta = {}
+            content: Any = row["content"]
+            if content:
+                try:
+                    content = json.loads(content)
+                except (TypeError, ValueError):
+                    content = row["content"]
+            results.append(
+                {
+                    "doc_id": row["doc_id"],
+                    "source": row["source"],
+                    "doc_type": row["doc_type"],
+                    "title": row["title"],
+                    "timestamp": row["timestamp"],
+                    "url": row["url"],
+                    "content": content,
+                    "metadata": meta,
+                }
+            )
+        return results
+
     def close(self) -> None:
         """Close the underlying SQLite connection."""
         try:

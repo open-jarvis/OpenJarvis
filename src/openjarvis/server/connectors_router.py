@@ -1008,6 +1008,59 @@ def create_connectors_router():
             "error": effective_error,
         }
 
+    @router.get("/{connector_id}/documents")
+    async def connector_documents(
+        connector_id: str,
+        doc_type: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """List the documents a connector has already indexed.
+
+        Reads the shared KnowledgeStore (the same store the sync engine
+        writes to) filtered by the connector's owned sources, so the desktop
+        UI can render ingested data -- e.g. Zepp workouts -- without a search
+        query. Optional ``doc_type`` and ``since``/``until`` narrow the set.
+        """
+        from starlette.concurrency import run_in_threadpool
+
+        _ensure_connectors_registered()
+        if not ConnectorRegistry.contains(connector_id):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Connector '{connector_id}' not found",
+            )
+        instance = _get_or_create(connector_id)
+        sources = _knowledge_sources(connector_id, instance)
+
+        def _load() -> list:
+            from openjarvis.connectors.store import KnowledgeStore
+
+            docs: list = []
+            with KnowledgeStore() as store:
+                for src in sources:
+                    docs.extend(
+                        store.list_documents(
+                            source=src,
+                            doc_type=doc_type,
+                            since=since,
+                            until=until,
+                            limit=limit,
+                            offset=offset,
+                        )
+                    )
+            docs.sort(key=lambda d: d.get("timestamp") or "", reverse=True)
+            return docs[: max(1, int(limit))]
+
+        documents = await run_in_threadpool(_load)
+        return {
+            "connector_id": connector_id,
+            "sources": list(sources),
+            "documents": documents,
+        }
+
     return router
 
 

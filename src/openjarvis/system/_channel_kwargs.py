@@ -165,6 +165,19 @@ def _sendblue(c: Any) -> Dict[str, Any]:
     return kw
 
 
+def _zepp_notify(c: Any) -> Dict[str, Any]:
+    if c is None:
+        return {}
+    kw: Dict[str, Any] = {}
+    if getattr(c, "url", ""):
+        kw["url"] = c.url
+    if getattr(c, "token", ""):
+        kw["token"] = c.token
+    if getattr(c, "title_prefix", ""):
+        kw["title_prefix"] = c.title_prefix
+    return kw
+
+
 # Maps channel key → (config.channel.<attr>, mapper).
 # Omit a channel here to have it fall through with only {"bus": bus}.
 _CHANNEL_MAPPERS: Dict[str, tuple] = {
@@ -185,6 +198,7 @@ _CHANNEL_MAPPERS: Dict[str, tuple] = {
     "bluebubbles": ("bluebubbles", _bluebubbles),
     "whatsapp_baileys": ("whatsapp_baileys", _whatsapp_baileys),
     "sendblue": ("sendblue", _sendblue),
+    "zepp_notify": ("zepp_notify", _zepp_notify),
 }
 
 
