@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import logging
-import os
+import ipaddress
+import socket
 import time
-import urllib.parse
 from typing import Any
 
 import httpx
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
-from openjarvis.security.ssrf import check_ssrf
+from openjarvis.security.ssrf import check_ssrf, is_private_ip
 from openjarvis.tools._stubs import BaseTool, ToolSpec
-
-logger = logging.getLogger(__name__)
 
 # Maximum response body size: 1 MB
 _MAX_RESPONSE_BYTES = 1_048_576
@@ -26,8 +23,58 @@ _ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"})
 _MAX_REDIRECTS = 5
 
 
-class _SSRFRedirectError(Exception):
-    """Raised when a redirect target fails the SSRF check."""
+class _BlockedDestination(Exception):
+    """The HTTP transport could not verify a public destination."""
+
+
+def _public_addresses(target: httpx.URL) -> list[str]:
+    """Validate the complete answer set used by the connection, even after preflight."""
+    if target.scheme not in ("http", "https") or not target.host or target.userinfo:
+        raise _BlockedDestination("Expected an HTTP(S) URL without credentials")
+    port = target.port or (443 if target.scheme == "https" else 80)
+    try:
+        answers = socket.getaddrinfo(
+            target.raw_host.decode("ascii"), port, type=socket.SOCK_STREAM
+        )
+        addresses = []
+        for *_, sockaddr in answers:
+            ip = ipaddress.ip_address(sockaddr[0])
+            if not ip.is_global or is_private_ip(str(ip)):
+                raise _BlockedDestination("Non-public address")
+            if str(ip) not in addresses:
+                addresses.append(str(ip))
+    except (OSError, ValueError) as exc:
+        raise _BlockedDestination("Could not resolve destination") from exc
+    if not addresses:
+        raise _BlockedDestination("No addresses returned for destination")
+    return addresses
+
+
+def _send_pinned(
+    method: str, target: httpx.URL, *, headers: dict, content: Any, timeout: float
+) -> httpx.Response:
+    addresses = _public_addresses(target)
+    # Connect to a checked IP. Keep the URL's authority for HTTP routing and
+    # original hostname for TLS certificate verification, including IDNA.
+    outbound = httpx.Headers(headers)
+    outbound["Host"] = target.netloc.decode("ascii")
+    with httpx.Client(
+        trust_env=False, follow_redirects=False, timeout=timeout
+    ) as client:
+        for pos, ip in enumerate(addresses):
+            try:
+                return client.request(
+                    method,
+                    target.copy_with(host=ip),
+                    headers=outbound,
+                    content=content,
+                    extensions={"sni_hostname": target.raw_host.decode("ascii")},
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # Only try another checked address if connection setup failed.
+                if pos + 1 == len(addresses):
+                    raise
+    raise _BlockedDestination("No usable public address")
 
 
 @ToolRegistry.register("http_request")
@@ -63,7 +110,7 @@ class HttpRequestTool(BaseTool):
                     },
                     "headers": {
                         "type": "object",
-                        "description": "Optional HTTP headers as key-value pairs.",
+                        "description": "Optional HTTP headers with literal values.",
                     },
                     "body": {
                         "type": "string",
@@ -100,8 +147,11 @@ class HttpRequestTool(BaseTool):
                 success=False,
             )
 
-        # SSRF protection check
-        ssrf_error = check_ssrf(url)
+        # Apply the URL policy before transport-level address checks.
+        try:
+            ssrf_error = check_ssrf(url)
+        except (ValueError, OSError):
+            ssrf_error = "Could not validate URL"
         if ssrf_error:
             return ToolResult(
                 tool_name="http_request",
@@ -109,38 +159,11 @@ class HttpRequestTool(BaseTool):
                 success=False,
             )
 
-        headers = {
-            k: os.path.expandvars(v) if isinstance(v, str) else v
-            for k, v in (params.get("headers") or {}).items()
-        }
+        # Tool arguments have already passed outbound checks. Keep header
+        # values literal and use the same redirect checks on every install.
+        headers = dict(params.get("headers") or {})
         body = params.get("body")
         timeout = params.get("timeout", 30)
-
-        _rust = None
-        try:
-            from openjarvis._rust_bridge import get_rust_module
-
-            _rust = get_rust_module()
-        except ImportError:
-            pass
-        if _rust is not None and not headers:
-            try:
-                content = _rust.HttpRequestTool().execute(url, method, body)
-                return ToolResult(
-                    tool_name="http_request",
-                    content=(
-                        content[:_MAX_RESPONSE_BYTES]
-                        if len(content) > _MAX_RESPONSE_BYTES
-                        else content
-                    ),
-                    success=True,
-                    metadata={
-                        "status_code": 200,
-                        "truncated": len(content) > _MAX_RESPONSE_BYTES,
-                    },
-                )
-            except Exception as exc:
-                logger.debug("Rust HTTP request fallback to httpx: %s", exc)
 
         try:
             t0 = time.time()
@@ -184,10 +207,10 @@ class HttpRequestTool(BaseTool):
                 content=f"Request timed out after {timeout}s: {exc}",
                 success=False,
             )
-        except _SSRFRedirectError as exc:
+        except _BlockedDestination as exc:
             return ToolResult(
                 tool_name="http_request",
-                content=f"SSRF protection blocked redirect: {exc}",
+                content=f"SSRF protection blocked {exc}",
                 success=False,
             )
         except httpx.RequestError as exc:
@@ -212,43 +235,40 @@ class HttpRequestTool(BaseTool):
         content: Any,
         timeout: float,
     ) -> httpx.Response:
-        """Issue the request, re-checking SSRF on every redirect hop.
-
-        httpx's built-in ``follow_redirects`` would chase a 30x ``Location``
-        without re-validating it, letting a public URL bounce us to an internal
-        host. We follow manually and run :func:`check_ssrf` on each target.
-        """
-        current_url = url
-        current_method = method
-        body = content
-        # Use module-level ``httpx.request`` (not a private Client) so the SSRF
-        # re-check seam stays patchable by callers' tests, with redirects
-        # disabled so we control every hop ourselves.
-        for _ in range(_MAX_REDIRECTS + 1):
-            response = httpx.request(
-                current_method,
-                current_url,
-                headers=headers,
-                content=body,
-                timeout=timeout,
-                follow_redirects=False,
-            )
+        """Validate each redirect against the logical URL, never the pinned IP."""
+        target = httpx.URL(url)
+        for hop in range(_MAX_REDIRECTS + 1):
+            if hop:
+                reason = check_ssrf(str(target))
+                if reason:
+                    raise _BlockedDestination(f"redirect: {reason}")
+            try:
+                response = _send_pinned(
+                    method, target, headers=headers, content=content, timeout=timeout
+                )
+            except _BlockedDestination as exc:
+                stage = "redirect" if hop else "request"
+                raise _BlockedDestination(f"{stage}: {exc}") from exc
             if response.status_code not in (301, 302, 303, 307, 308):
                 return response
-            location = response.headers.get("location", "")
+            location = response.headers.get("location")
             if not location:
                 return response
-            # Resolve relative redirects against the URL we just fetched.
-            current_url = urllib.parse.urljoin(str(response.url), location)
-            ssrf_error = check_ssrf(current_url)
-            if ssrf_error:
-                raise _SSRFRedirectError(ssrf_error)
-            # Per RFC 7231, 301/302/303 turn the method into GET and drop
-            # the body (except for HEAD).
-            if response.status_code in (301, 302, 303) and current_method != "HEAD":
-                current_method = "GET"
-                body = None
-        raise _SSRFRedirectError(f"Exceeded maximum of {_MAX_REDIRECTS} redirects.")
+            if hop == _MAX_REDIRECTS:
+                break
+            next_target = target.join(location)
+            if response.status_code in (301, 302, 303) and method != "HEAD":
+                method, content = "GET", None
+            if (target.scheme, target.netloc) != (
+                next_target.scheme,
+                next_target.netloc,
+            ):
+                # Never replay caller data or custom credentials to a new origin.
+                if content:
+                    raise _BlockedDestination("redirect with cross-origin body")
+                headers = {}
+            target = next_target
+        raise _BlockedDestination(f"redirect: exceeded {_MAX_REDIRECTS} redirects")
 
 
 __all__ = ["HttpRequestTool"]

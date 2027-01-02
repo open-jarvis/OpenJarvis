@@ -329,6 +329,16 @@ def test_oauth_callback_error_param_renders_failure(client: TestClient) -> None:
     assert "access_denied" in resp.text
 
 
+def test_oauth_callback_does_not_reflect_provider_text(client: TestClient) -> None:
+    resp = client.get(
+        "/v1/connectors/gdrive/oauth/callback",
+        params={"error": "example_provider_diagnostic"},
+    )
+    assert resp.status_code == 400
+    assert resp.headers["content-type"].startswith("text/plain")
+    assert "example_provider_diagnostic" not in resp.text
+
+
 def test_oauth_callback_exchange_failure_renders_error(
     client: TestClient,
 ) -> None:
@@ -344,6 +354,8 @@ def test_oauth_callback_exchange_failure_renders_error(
 
     assert resp.status_code == 500
     assert "Token Exchange Failed" in resp.text
+    assert resp.headers["content-type"].startswith("text/plain")
+    assert "token endpoint 400" not in resp.text
 
 
 def test_oauth_callback_rejects_missing_access_token_without_false_success(
@@ -370,3 +382,25 @@ def test_oauth_callback_rejects_missing_access_token_without_false_success(
     from openjarvis.connectors.spotify import SpotifyConnector
 
     assert SpotifyConnector().is_connected() is False
+
+
+@pytest.mark.parametrize(("use_auth", "expected"), [(False, 400), (True, 401)])
+def test_callback_error_in_full_app(
+    hermetic_connectors: Path, use_auth: bool, expected: int
+) -> None:
+    from unittest.mock import MagicMock
+
+    from openjarvis.server.app import create_app
+
+    app = create_app(
+        MagicMock(), "local-test", api_key="fixture-only" if use_auth else ""
+    )
+    response = TestClient(app).get(
+        "/v1/connectors/gdrive/oauth/callback",
+        params={"error": "user_cancelled_test"},
+    )
+    assert response.status_code == expected
+    assert "user_cancelled_test" not in response.text
+    if not use_auth:
+        assert response.headers["content-type"].startswith("text/plain")
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
