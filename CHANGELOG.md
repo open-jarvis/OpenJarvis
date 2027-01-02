@@ -10,6 +10,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+**WhatsApp voice notes (opt-in)** — `WhatsAppBaileysChannel` can now receive voice
+notes. They are disabled unless `audio_dir`, `audio_approver` and
+`audio_transcriber` are all given. The bridge first *offers* a voice note; it is
+downloaded only after the approver accepts the sender, from the default media host
+via the validated `directPath` (never the sender-supplied `url`), within size, time
+and concurrency limits. The transcript reaches `on_message` handlers as a normal
+message with `metadata["voice"] = True`. The bridge also ignores history-sync
+messages (`messages.upsert` of type `append`), and the channel serializes writes to
+the bridge's stdin.
+
 **Apple Foundation Models (AFM 3)** — a new in-process `afm` engine drives
 Apple's `apple-fm-sdk` directly, with no HTTP hop and no second process whose
 CPU draw would land inside the same energy measurement window. Install with
