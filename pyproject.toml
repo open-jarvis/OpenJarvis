@@ -269,6 +269,8 @@ openjarvis-rust = { path = "rust/crates/openjarvis-python" }
 exclude = [
     "/desktop/src-tauri/binaries",
     "/frontend/src-tauri/binaries",
+    # The README demo is large and is never used by the Python package.
+    "/assets/openjarvis_demo_reel.webp",
 ]
 # The publishing workflow builds this UI before packaging. Keep its generated
 # files even though the directory is intentionally ignored by Git.
