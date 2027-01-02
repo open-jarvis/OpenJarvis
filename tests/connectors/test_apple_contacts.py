@@ -651,3 +651,25 @@ def test_sync_old_local_copy_does_not_hide_updated_source(tmp_path: Path) -> Non
     assert [(doc.doc_id, doc.title) for doc in docs] == [
         ("apple_contacts:uid-alice", "New Name")
     ]
+
+
+def test_contacts_tools_execute_against_db(tmp_path: Path) -> None:
+    from openjarvis.tools.apple_contacts import (
+        ContactsGetContactTool,
+        ContactsSearchTool,
+    )
+
+    db = tmp_path / "AddressBook-v22.abcddb"
+    _create_minimal_db(db, [(1, "Alice", "Smith", "Acme Corp", "uid-alice")])
+
+    search_res = ContactsSearchTool().execute(query="Alice", db_path=str(db))
+    assert search_res.success is True
+    assert "Alice Smith" in search_res.content
+    assert search_res.metadata["count"] == 1
+
+    get_res = ContactsGetContactTool().execute(contact_id="uid-alice", db_path=str(db))
+    assert get_res.success is True
+    assert "Alice Smith" in get_res.content
+
+    missing = ContactsGetContactTool().execute(contact_id="missing", db_path=str(db))
+    assert missing.success is False
