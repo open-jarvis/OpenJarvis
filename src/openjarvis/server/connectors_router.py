@@ -861,7 +861,10 @@ def create_connectors_router():
                     "account and delegated IMAP permission. Close this tab "
                     "and try again in OpenJarvis."
                     if provider.name == "microsoft"
-                    else "Token Exchange Failed. Close this tab and try again in OpenJarvis."
+                    else (
+                        "Token Exchange Failed. Close this tab and try again in "
+                        "OpenJarvis."
+                    )
                 ),
                 status_code=400 if provider.name == "microsoft" else 500,
             )
