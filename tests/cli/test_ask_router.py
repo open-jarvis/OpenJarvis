@@ -348,3 +348,55 @@ class TestAskModelResolution:
             )
         assert result.exit_code == 0, result.output
         assert engine.generate.call_args.kwargs["model"] == "forced-model"
+
+    def test_router_models_allowlist_restricts_candidates(self) -> None:
+        """[intelligence] router_models restricts router candidates."""
+        engine = _mock_engine()
+        patches = _patch_engine(engine)
+        models = ["llama3.2:3b", "qwen2.5-coder:7b", "qwen3:32b"]
+        with (
+            patches[0],
+            patches[1],
+            mock.patch.object(
+                _ask_mod,
+                "discover_models",
+                return_value={"mock": models},
+            ),
+            patches[3],
+            patches[4],
+            patches[5],
+            mock.patch.object(
+                _ask_mod,
+                "load_config",
+                return_value=JarvisConfig(),
+            ) as mock_config,
+        ):
+            cfg = mock_config.return_value
+            cfg.telemetry.enabled = False
+            cfg.learning.enabled = True
+            cfg.learning.routing.policy = "heuristic"
+            cfg.intelligence.default_model = "qwen3:32b"
+            cfg.intelligence.router_models = ["llama3.2:3b"]
+            cfg.agent.default_agent = ""
+            result = CliRunner().invoke(
+                cli,
+                ["ask", "Write a Python function to parse JSON: def parse(): pass"],
+            )
+        assert result.exit_code == 0, result.output
+        assert engine.generate.call_args.kwargs["model"] == "llama3.2:3b"
+
+    def test_router_models_loaded_from_toml(self, tmp_path) -> None:
+        from openjarvis.core.config import load_config, validate_config_key
+
+        cfg_path = tmp_path / "config.toml"
+        cfg_path.write_text(
+            '[intelligence]\nrouter_models = ["llama3.2:3b", "qwen2.5:7b"]\n',
+            encoding="utf-8",
+        )
+        load_config.cache_clear()
+        try:
+            cfg = load_config(cfg_path)
+            assert cfg.intelligence.router_models == ["llama3.2:3b", "qwen2.5:7b"]
+            assert validate_config_key("intelligence.router_models") == list[str]
+        finally:
+            load_config.cache_clear()
