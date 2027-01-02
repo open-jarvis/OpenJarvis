@@ -56,3 +56,8 @@ fnmatch-regex = "0.2"
 url = "2.5.9"
 rig-core = "0.31"
 schemars = "1"
+
+# RUSTSEC-2026-0733 has no patched release in Rig's supported 0.2 series.
+# Use the reviewed source fix until it is available on crates.io.
+[patch.crates-io]
+eventsource-stream = { path = "vendor/eventsource-stream" }
