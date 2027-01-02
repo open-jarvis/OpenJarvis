@@ -8,7 +8,7 @@
  *   {"type":"disconnect"}
  *
  * Output events (stdout):
- *   {"type":"message","jid":"<jid>","sender":"<sender>","text":"<text>","message_id":"<id>"}
+ *   {"type":"message","jid":"<jid>","sender":"<sender>","sender_alt":"<alt-id or empty>","text":"<text>","message_id":"<id>"}
  *   {"type":"status","status":"connected"|"disconnected"}
  *   {"type":"qr","data":"<qr-string>"}
  *   {"type":"error","message":"<description>"}
@@ -103,6 +103,9 @@ async function main(): Promise<void> {
           type: "message",
           jid: msg.key.remoteJid || "",
           sender: msg.key.participant || msg.key.remoteJid || "",
+          // Alternate id of the sender (phone id for LID-addressed messages and
+          // vice versa); lets the Python side resolve @lid without extra lookups.
+          sender_alt: msg.key.participantAlt || msg.key.remoteJidAlt || "",
           text,
           message_id: msg.key.id || "",
         });

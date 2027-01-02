@@ -603,7 +603,27 @@ channel.disconnect()
 | `auth_dir`                 | `str`      | `~/.openjarvis/whatsapp_baileys_bridge/auth` | Baileys auth state directory |
 | `assistant_name`           | `str`      | `"Jarvis"`  | Display name for the assistant                         |
 | `assistant_has_own_number` | `bool`     | `False`     | Whether the assistant has a dedicated WhatsApp number  |
+| `allowed_senders`          | `str`      | `""`        | Comma-separated phone numbers allowed to message the assistant (empty = anyone) |
 | `bus`                      | `EventBus` | `None`      | Event bus for publishing channel events                |
+
+### Restricting Who Can Message the Assistant
+
+By default anyone who knows the number can talk to the assistant. Set `allowed_senders` to restrict it:
+
+```toml title="~/.openjarvis/config.toml"
+[channel.whatsapp_baileys]
+allowed_senders = "15551234567,15557654321"
+```
+
+When set, only **direct chats** from the listed numbers are dispatched. The following are dropped and logged by sender id only, never by content:
+
+- group messages, newsletters, `status@broadcast` and anything that is not a direct chat
+- direct chats from numbers that are not listed
+- `@lid` senders that cannot be resolved to a phone number
+
+WhatsApp often reports the sender as an anonymous `<digits>@lid` id instead of the phone number. The channel resolves it first from the alternate id the bridge passes along (`sender_alt`) and then from the mapping file Baileys keeps in the auth directory (`lid-mapping-<lid>_reverse.json`). A legitimate contact can therefore be rejected on the first message until Baileys has learned the mapping. The log line for a rejected message contains the `@lid`, so you can see what happened.
+
+If `allowed_senders` is empty, the channel logs a warning on `connect()` that it is open to anyone.
 
 ### Bridge Events
 
