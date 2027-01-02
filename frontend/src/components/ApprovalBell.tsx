@@ -37,7 +37,7 @@ export function ApprovalBell() {
 
   useEffect(() => {
     load();
-    const id = setInterval(load, 10000);
+    const id = setInterval(load, 3000);
     return () => clearInterval(id);
   }, [load]);
 

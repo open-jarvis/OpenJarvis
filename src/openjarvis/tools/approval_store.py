@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -151,9 +152,11 @@ class ApprovalStore:
         if not db_path:
             db_path = str(get_config_dir() / "approvals.db")
         self._db_path = db_path
+        self._lock = threading.RLock()
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
         self._create_tables()
         self._conn.commit()
 
@@ -193,9 +196,15 @@ class ApprovalStore:
         permission_key: str,
         tier: str,
         ttl_hours: int = 24,
+        ttl_seconds: Optional[float] = None,
     ) -> PendingAction:
         """Create and persist a new pending action."""
         now = datetime.now(timezone.utc)
+        ttl_delta = (
+            timedelta(seconds=ttl_seconds)
+            if ttl_seconds is not None
+            else timedelta(hours=ttl_hours)
+        )
         action = PendingAction(
             id=uuid.uuid4().hex[:12],
             action_type=action_type,
@@ -205,61 +214,66 @@ class ApprovalStore:
             tier=tier,
             status=STATUS_PENDING,
             created_at=now.isoformat(),
-            expires_at=(now + timedelta(hours=ttl_hours)).isoformat(),
+            expires_at=(now + ttl_delta).isoformat(),
         )
-        self._conn.execute(
-            """
-            INSERT OR REPLACE INTO pending_actions
-                (id, action_type, description, payload, permission_key,
-                 tier, status, created_at, expires_at, notification_sent, decision_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                action.id,
-                action.action_type,
-                action.description,
-                json.dumps(action.payload),
-                action.permission_key,
-                action.tier,
-                action.status,
-                action.created_at,
-                action.expires_at,
-                int(action.notification_sent),
-                action.decision_at,
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO pending_actions
+                    (id, action_type, description, payload, permission_key,
+                     tier, status, created_at, expires_at,
+                     notification_sent, decision_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    action.id,
+                    action.action_type,
+                    action.description,
+                    json.dumps(action.payload),
+                    action.permission_key,
+                    action.tier,
+                    action.status,
+                    action.created_at,
+                    action.expires_at,
+                    int(action.notification_sent),
+                    action.decision_at,
+                ),
+            )
+            self._conn.commit()
         return action
 
     def get_action(self, action_id: str) -> Optional[PendingAction]:
-        row = self._conn.execute(
-            "SELECT id, action_type, description, payload, permission_key, "
-            "tier, status, created_at, expires_at, notification_sent, decision_at "
-            "FROM pending_actions WHERE id = ?",
-            (action_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                "FROM pending_actions WHERE id = ?",
+                (action_id,),
+            ).fetchone()
         return PendingAction.from_row(row) if row else None
 
     def list_pending(self) -> List[PendingAction]:
         """Return all non-expired pending actions."""
         now = datetime.now(timezone.utc).isoformat()
-        rows = self._conn.execute(
-            "SELECT id, action_type, description, payload, permission_key, "
-            "tier, status, created_at, expires_at, notification_sent, decision_at "
-            "FROM pending_actions WHERE status = ? AND expires_at > ? "
-            "ORDER BY created_at",
-            (STATUS_PENDING, now),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                "FROM pending_actions WHERE status = ? AND expires_at > ? "
+                "ORDER BY created_at",
+                (STATUS_PENDING, now),
+            ).fetchall()
         return [PendingAction.from_row(r) for r in rows]
 
     def list_approved(self) -> List[PendingAction]:
         """Return approved-but-not-yet-executed actions."""
-        rows = self._conn.execute(
-            "SELECT id, action_type, description, payload, permission_key, "
-            "tier, status, created_at, expires_at, notification_sent, decision_at "
-            "FROM pending_actions WHERE status = ? ORDER BY created_at",
-            (STATUS_APPROVED,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                "FROM pending_actions WHERE status = ? ORDER BY created_at",
+                (STATUS_APPROVED,),
+            ).fetchall()
         return [PendingAction.from_row(r) for r in rows]
 
     def update_status(
@@ -270,38 +284,42 @@ class ApprovalStore:
         notification_sent: Optional[bool] = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        if notification_sent is not None:
-            self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ?, "
-                "notification_sent = ? WHERE id = ?",
-                (status, now, int(notification_sent), action_id),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ? WHERE id = ?",
-                (status, now, action_id),
-            )
-        self._conn.commit()
+        with self._lock:
+            if notification_sent is not None:
+                self._conn.execute(
+                    "UPDATE pending_actions SET status = ?, decision_at = ?, "
+                    "notification_sent = ? WHERE id = ?",
+                    (status, now, int(notification_sent), action_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE pending_actions SET status = ?, decision_at = ? "
+                    "WHERE id = ?",
+                    (status, now, action_id),
+                )
+            self._conn.commit()
 
     def expire_stale(self) -> int:
         """Mark past-TTL pending actions as expired. Returns count."""
         now = datetime.now(timezone.utc).isoformat()
-        cur = self._conn.execute(
-            "UPDATE pending_actions SET status = ? "
-            "WHERE status = ? AND expires_at <= ?",
-            (STATUS_EXPIRED, STATUS_PENDING, now),
-        )
-        self._conn.commit()
-        return cur.rowcount
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pending_actions SET status = ? "
+                "WHERE status = ? AND expires_at <= ?",
+                (STATUS_EXPIRED, STATUS_PENDING, now),
+            )
+            self._conn.commit()
+            return cur.rowcount
 
     # -- Permission memory -----------------------------------------------------
 
     def get_permission(self, permission_key: str) -> Optional[PermissionRule]:
-        row = self._conn.execute(
-            "SELECT permission_key, decision, times_approved, times_denied, "
-            "last_updated, notes FROM permission_memory WHERE permission_key = ?",
-            (permission_key,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT permission_key, decision, times_approved, times_denied, "
+                "last_updated, notes FROM permission_memory WHERE permission_key = ?",
+                (permission_key,),
+            ).fetchone()
         return PermissionRule.from_row(row) if row else None
 
     def set_permission(
@@ -314,52 +332,55 @@ class ApprovalStore:
     ) -> None:
         """Upsert a permission rule, incrementing the relevant counter."""
         now = datetime.now(timezone.utc).isoformat()
-        existing = self.get_permission(permission_key)
-        if existing:
-            times_approved = existing.times_approved + (1 if approved else 0)
-            times_denied = existing.times_denied + (0 if approved else 1)
-            self._conn.execute(
-                "UPDATE permission_memory SET decision = ?, times_approved = ?, "
-                "times_denied = ?, last_updated = ?, notes = ? "
-                "WHERE permission_key = ?",
-                (
-                    decision,
-                    times_approved,
-                    times_denied,
-                    now,
-                    notes or existing.notes,
-                    permission_key,
-                ),
-            )
-        else:
-            self._conn.execute(
-                "INSERT INTO permission_memory "
-                "(permission_key, decision, times_approved, times_denied, "
-                "last_updated, notes) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    permission_key,
-                    decision,
-                    1 if approved else 0,
-                    0 if approved else 1,
-                    now,
-                    notes,
-                ),
-            )
-        self._conn.commit()
+        with self._lock:
+            existing = self.get_permission(permission_key)
+            if existing:
+                times_approved = existing.times_approved + (1 if approved else 0)
+                times_denied = existing.times_denied + (0 if approved else 1)
+                self._conn.execute(
+                    "UPDATE permission_memory SET decision = ?, times_approved = ?, "
+                    "times_denied = ?, last_updated = ?, notes = ? "
+                    "WHERE permission_key = ?",
+                    (
+                        decision,
+                        times_approved,
+                        times_denied,
+                        now,
+                        notes or existing.notes,
+                        permission_key,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO permission_memory "
+                    "(permission_key, decision, times_approved, times_denied, "
+                    "last_updated, notes) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        permission_key,
+                        decision,
+                        1 if approved else 0,
+                        0 if approved else 1,
+                        now,
+                        notes,
+                    ),
+                )
+            self._conn.commit()
 
     def clear_permission(self, permission_key: str) -> None:
-        self._conn.execute(
-            "DELETE FROM permission_memory WHERE permission_key = ?",
-            (permission_key,),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM permission_memory WHERE permission_key = ?",
+                (permission_key,),
+            )
+            self._conn.commit()
 
     def list_permissions(self) -> List[PermissionRule]:
-        rows = self._conn.execute(
-            "SELECT permission_key, decision, times_approved, times_denied, "
-            "last_updated, notes FROM permission_memory ORDER BY last_updated DESC"
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT permission_key, decision, times_approved, times_denied, "
+                "last_updated, notes FROM permission_memory ORDER BY last_updated DESC"
+            ).fetchall()
         return [PermissionRule.from_row(r) for r in rows]
 
     def get_seen_ids(self) -> set:
@@ -369,7 +390,8 @@ class ApprovalStore:
         they don't resurface on every run while still unread/unanswered.
         """
         seen: set = set()
-        rows = self._conn.execute("SELECT payload FROM pending_actions").fetchall()
+        with self._lock:
+            rows = self._conn.execute("SELECT payload FROM pending_actions").fetchall()
         for (payload_json,) in rows:
             try:
                 payload = json.loads(payload_json) if payload_json else {}
@@ -384,7 +406,8 @@ class ApprovalStore:
         return seen
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
 
 __all__ = [

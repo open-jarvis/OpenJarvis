@@ -1746,12 +1746,20 @@ def create_agent_manager_router(
         def _run_tick():
             try:
                 from openjarvis.agents.executor import AgentExecutor
+                from openjarvis.server.approval_routes import _get_store
+                from openjarvis.server.tool_approval import (
+                    make_approval_confirm_callback,
+                )
 
                 _ts = getattr(app_state, "trace_store", None)
                 executor = AgentExecutor(
                     manager=manager,
                     event_bus=server_bus,
                     trace_store=_ts,
+                    confirm_callback=make_approval_confirm_callback(
+                        agent_id=agent_id,
+                        store_factory=_get_store,
+                    ),
                 )
                 system = _make_lightweight_system(
                     server_engine,
@@ -2147,11 +2155,20 @@ def create_agent_manager_router(
                     _srv_model,
                 )
                 try:
+                    from openjarvis.server.approval_routes import _get_store
+                    from openjarvis.server.tool_approval import (
+                        make_approval_confirm_callback,
+                    )
+
                     _ts2 = getattr(_app_state, "trace_store", None)
                     executor = AgentExecutor(
                         manager=manager,
                         event_bus=_srv_bus,
                         trace_store=_ts2,
+                        confirm_callback=make_approval_confirm_callback(
+                            agent_id=agent_id,
+                            store_factory=_get_store,
+                        ),
                     )
                     system = _make_lightweight_system(
                         _srv_engine,
