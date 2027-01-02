@@ -6,7 +6,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -158,10 +158,16 @@ class TelemetryAggregator:
         since: Optional[float] = None,
         until: Optional[float] = None,
         current_methodology_only: bool = False,
+        exclude_engines: Sequence[str] = (),
     ) -> List[ModelStats]:
+        """Aggregate per model, skipping rows recorded by *exclude_engines*."""
         where, params = self._time_filter(
             since, until, current_methodology_only=current_methodology_only
         )
+        if exclude_engines:
+            marks = ", ".join("?" * len(exclude_engines))
+            where += f"{' AND' if where else ' WHERE'} engine NOT IN ({marks})"
+            params.extend(exclude_engines)
 
         # Build optional columns for new fields (graceful on old DBs)
         extra_cols = ""

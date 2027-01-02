@@ -1438,9 +1438,15 @@ async def savings(request: Request):
         # the leaderboard's per-token efficiency numerator/denominator
         # — see the comment on _time_filter for the bimodal-Wh/token
         # background.
-        summary = agg.summary(since=session_start, current_methodology_only=True)
         # Exclude cloud model tokens from savings — only local
-        # inference counts toward cost savings.
+        # inference counts toward cost savings. Rows served by the cloud
+        # engine are dropped whatever the model is called; the name prefixes
+        # catch cloud models recorded under another engine (e.g. "multi").
+        per_model = agg.per_model_stats(
+            since=session_start,
+            current_methodology_only=True,
+            exclude_engines=("cloud",),
+        )
         _cloud_prefixes = (
             "gpt-",
             "o1-",
@@ -1452,7 +1458,7 @@ async def savings(request: Request):
         )
         local_models = [
             m
-            for m in summary.per_model
+            for m in per_model
             if not any(m.model_id.startswith(p) for p in _cloud_prefixes)
         ]
         result = compute_savings(
