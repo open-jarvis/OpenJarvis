@@ -192,6 +192,7 @@ nav:
       - Tools: user-guide/tools.md
       - Memory: user-guide/memory.md
       - External MCP Servers: user-guide/mcp-external-servers.md
+      - Use OpenJarvis in Claude: user-guide/mcp-server-claude.md
       - Scheduler: user-guide/scheduler.md
       - Telemetry: user-guide/telemetry.md
       - Evaluations: user-guide/evaluations.md
