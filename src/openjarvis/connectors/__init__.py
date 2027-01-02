@@ -109,6 +109,11 @@ except ImportError:
     pass
 
 try:
+    import openjarvis.connectors.zepp_health  # noqa: F401
+except ImportError:
+    pass
+
+try:
     import openjarvis.connectors.strava  # noqa: F401
 except ImportError:
     pass
