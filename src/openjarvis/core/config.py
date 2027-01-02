@@ -1392,6 +1392,15 @@ class WhatsAppBaileysChannelConfig:
     assistant_has_own_number: bool = False
 
 
+@dataclass(slots=True)
+class ZeppNotifyChannelConfig:
+    """Per-channel config for Zepp / Amazfit notifications (send-only)."""
+
+    url: str = ""
+    token: str = ""
+    title_prefix: str = ""
+
+
 @dataclass
 class ChannelConfig:
     """Channel messaging settings."""
@@ -1420,6 +1429,9 @@ class ChannelConfig:
     )
     whatsapp_baileys: WhatsAppBaileysChannelConfig = field(
         default_factory=WhatsAppBaileysChannelConfig,
+    )
+    zepp_notify: ZeppNotifyChannelConfig = field(
+        default_factory=ZeppNotifyChannelConfig,
     )
 
 
