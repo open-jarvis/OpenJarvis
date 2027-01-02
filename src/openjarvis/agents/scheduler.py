@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from datetime import datetime
@@ -51,8 +52,8 @@ def _next_cron_fire(
 class AgentScheduler:
     """Schedules managed agent ticks based on cron/interval configs.
 
-    Runs a background thread that checks for due agents and dispatches
-    ticks to the executor.
+    Runs a background loop thread that checks for due agents and enqueues
+    them for a bounded pool of daemon worker threads that run the ticks.
     """
 
     def __init__(
@@ -61,16 +62,26 @@ class AgentScheduler:
         executor: AgentExecutor | Any,
         tick_interval: float = 1.0,
         event_bus: Any = None,
+        *,
+        max_workers: int = 4,
     ) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be at least 1")
         self._manager = manager
         self._executor = executor
         self._tick_interval = tick_interval
         self._bus = event_bus
+        self._max_workers = max_workers
+        self._jobs: queue.Queue[str] = queue.Queue()
+        self._workers: list[threading.Thread] = []
+        # Agent ids queued or executing; guarded by self._lock.
+        self._in_flight: set[str] = set()
         # agent_id -> {schedule_type, schedule_value, next_fire}
         self._agents: dict[str, dict] = {}
         self._tick_counts: dict[str, int] = {}
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._reconcile_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
     @property
@@ -129,10 +140,15 @@ class AgentScheduler:
         if self._bus:
             self._bus.subscribe(EventType.AGENT_TICK_END, self._on_tick_event)
         self._stop_event.clear()
+        self._ensure_workers()
         self._thread = threading.Thread(
             target=self._loop, daemon=True, name="agent-scheduler"
         )
         self._thread.start()
+        self._reconcile_thread = threading.Thread(
+            target=self._reconcile_loop, daemon=True, name="agent-scheduler-reconcile"
+        )
+        self._reconcile_thread.start()
         logger.info("Agent scheduler started")
 
     def request_stop(self) -> None:
@@ -150,10 +166,22 @@ class AgentScheduler:
             return True
         if thread is threading.current_thread():
             return False
+        deadline = time.monotonic() + timeout
         thread.join(timeout=timeout)
         if thread.is_alive():
             logger.warning("Agent scheduler did not stop within %.1fs", timeout)
             return False
+        reconcile_thread = self._reconcile_thread
+        if reconcile_thread is not None:
+            reconcile_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if reconcile_thread.is_alive():
+                logger.warning(
+                    "Agent scheduler reconcile thread did not stop within %.1fs",
+                    timeout,
+                )
+                return False
+            if self._reconcile_thread is reconcile_thread:
+                self._reconcile_thread = None
         if self._thread is thread:
             self._thread = None
         return True
@@ -167,18 +195,70 @@ class AgentScheduler:
 
     def _loop(self) -> None:
         """Main scheduler loop."""
-        last_reconcile = 0.0
-        reconcile_interval = 30
         while not self._stop_event.is_set():
             try:
                 self._check_due_agents()
-                now = time.time()
-                if now - last_reconcile >= reconcile_interval:
-                    self._reconcile()
-                    last_reconcile = now
             except Exception:
                 logger.exception("Scheduler tick error")
             self._stop_event.wait(self._tick_interval)
+        # Exit only after active ticks drain; workers drop queued jobs once stop is set.
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            worker.join()
+        with self._lock:
+            self._workers = [w for w in self._workers if w.is_alive()]
+
+    def _reconcile_loop(self) -> None:
+        """Run stall reconciliation every 30s, independent of tick dispatch."""
+        while not self._stop_event.is_set():
+            try:
+                self._reconcile()
+            except Exception:
+                logger.exception("Scheduler reconcile error")
+            self._stop_event.wait(30)
+
+    def _ensure_workers(self) -> None:
+        """Top up the worker pool to ``max_workers`` live daemon threads."""
+        with self._lock:
+            self._workers = [w for w in self._workers if w.is_alive()]
+            while len(self._workers) < self._max_workers:
+                worker = threading.Thread(
+                    target=self._worker_loop,
+                    daemon=True,
+                    name=f"agent-scheduler-worker-{len(self._workers)}",
+                )
+                self._workers.append(worker)
+                worker.start()
+
+    def _worker_loop(self) -> None:
+        """Run queued ticks until stop is requested and the queue is empty."""
+        while True:
+            try:
+                agent_id = self._jobs.get(timeout=0.1)
+            except queue.Empty:
+                if self._stop_event.is_set():
+                    return
+                continue
+            try:
+                if self._stop_event.is_set():
+                    continue
+                self._executor.execute_tick(agent_id)
+            except Exception:
+                logger.exception("Error executing tick for agent %s", agent_id)
+            finally:
+                with self._lock:
+                    self._in_flight.discard(agent_id)
+                self._jobs.task_done()
+
+    def _wait_for_idle(self, timeout: float = 5.0) -> bool:
+        """Poll until every queued tick finished; return False on timeout."""
+        deadline = time.monotonic() + timeout
+        while self._jobs.unfinished_tasks > 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+        return True
 
     def _check_due_agents(self) -> None:
         """Check all registered agents and fire those that are due."""
@@ -204,11 +284,14 @@ class AgentScheduler:
             ):
                 continue
 
+            with self._lock:
+                if agent_id in self._in_flight:
+                    continue
+                self._in_flight.add(agent_id)
+
             logger.info("Firing tick for agent %s", agent_id)
-            try:
-                self._executor.execute_tick(agent_id)
-            except Exception:
-                logger.exception("Error executing tick for agent %s", agent_id)
+            self._ensure_workers()
+            self._jobs.put(agent_id)
 
             # Update next fire time
             with self._lock:
@@ -284,39 +367,49 @@ class AgentScheduler:
 
     def _on_tick_completed(self, agent_id: str) -> None:
         """Track completed ticks and trigger learning if schedule is met."""
-        self._tick_counts[agent_id] = self._tick_counts.get(agent_id, 0) + 1
-
+        # Manager lookup stays outside self._lock.
         agent = self._manager.get_agent(agent_id)
-        if agent is None:
+        threshold = self._learning_threshold(agent)
+
+        with self._lock:
+            count = self._tick_counts.get(agent_id, 0) + 1
+            triggered = threshold is not None and count >= threshold
+            self._tick_counts[agent_id] = 0 if triggered else count
+
+        if not triggered:
             return
+
+        # Publish outside the lock: subscribers may re-enter the scheduler.
+        if self._bus:
+            self._bus.publish(
+                EventType.AGENT_LEARNING_STARTED,
+                {
+                    "agent_id": agent_id,
+                },
+            )
+        logger.info(
+            "Learning triggered for agent %s after %d ticks",
+            agent_id,
+            threshold,
+        )
+
+    @staticmethod
+    def _learning_threshold(agent: dict | None) -> int | None:
+        """Return the tick threshold for learning, or None if learning is off."""
+        if agent is None:
+            return None
 
         config = agent.get("config", {})
         if not config.get("learning_enabled", False):
-            return
+            return None
 
         schedule = config.get("learning_schedule", "every_20_ticks")
-        if schedule.startswith("every_"):
-            try:
-                threshold = int(schedule.split("_")[1].replace("ticks", ""))
-            except (IndexError, ValueError):
-                threshold = 20
-        else:
-            return
-
-        if self._tick_counts[agent_id] >= threshold:
-            self._tick_counts[agent_id] = 0
-            if self._bus:
-                self._bus.publish(
-                    EventType.AGENT_LEARNING_STARTED,
-                    {
-                        "agent_id": agent_id,
-                    },
-                )
-            logger.info(
-                "Learning triggered for agent %s after %d ticks",
-                agent_id,
-                threshold,
-            )
+        if not schedule.startswith("every_"):
+            return None
+        try:
+            return int(schedule.split("_")[1].replace("ticks", ""))
+        except (IndexError, ValueError):
+            return 20
 
     def _on_tick_event(self, event: Any) -> None:
         """Handle AGENT_TICK_END to count ticks."""
