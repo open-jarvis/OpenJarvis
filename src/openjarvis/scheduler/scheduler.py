@@ -292,8 +292,13 @@ class TaskScheduler:
             # If already run, no more runs
             if task.last_run is not None:
                 return None
-            # Otherwise the schedule_value is the target ISO datetime
-            return task.schedule_value
+            # Otherwise the schedule_value is the target ISO datetime.
+            # Store it in UTC: the store finds due tasks by comparing
+            # next_run to a UTC "now" as text, which is only correct when
+            # both use the same offset (#1363). A time without an offset is
+            # read as the machine's local time.
+            target = datetime.fromisoformat(task.schedule_value)
+            return target.astimezone(timezone.utc).isoformat()
 
         if task.schedule_type == "interval":
             seconds = float(task.schedule_value)
