@@ -127,7 +127,7 @@ def test_claude_runner_wheel_maps_only_runtime_files() -> None:
     assert f"/{source}" in wheel["exclude"]
 
 
-def test_sdist_omits_desktop_binaries_and_rebuilds_runtime_wheel(tmp_path) -> None:
+def test_sdist_omits_binaries_and_demo_and_rebuilds_runtime_wheel(tmp_path) -> None:
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is required for archive-content validation")
@@ -168,7 +168,10 @@ def test_sdist_omits_desktop_binaries_and_rebuilds_runtime_wheel(tmp_path) -> No
         directory = project / relative
         directory.mkdir(parents=True)
         (directory / "bundled-native-executable").write_bytes(b"native binary")
-    # Keep buildable desktop source; only prebuilt executables are excluded.
+    demo_reel = "assets/openjarvis_demo_reel.webp"
+    (project / demo_reel).parent.mkdir(parents=True, exist_ok=True)
+    (project / demo_reel).write_bytes(b"README demo")
+    # Keep buildable desktop source.
     desktop_source = "frontend/src-tauri/src/lib.rs"
     (project / desktop_source).parent.mkdir(parents=True)
     (project / desktop_source).write_text("// desktop source\n")
@@ -201,6 +204,7 @@ def test_sdist_omits_desktop_binaries_and_rebuilds_runtime_wheel(tmp_path) -> No
         for name in source_files
         for directory in binary_dirs
     )
+    assert demo_reel not in source_files
     assert desktop_source in source_files
     assert set(runtime_sources) <= source_files
     assert set(generated_assets) <= source_files
