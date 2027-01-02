@@ -33,7 +33,11 @@ pub const MODEL_PARAMS: &[(&str, f64)] = &[
 
 /// Look up a value in a `&[(&str, f64)]` table using case-insensitive substring matching.
 fn lookup(table: &[(&str, f64)], key: &str) -> Option<f64> {
-    let key_lower = key.to_lowercase();
+    let key_trimmed = key.trim();
+    if key_trimmed.is_empty() {
+        return None;
+    }
+    let key_lower = key_trimmed.to_lowercase();
     // Try exact match first (case-insensitive)
     for &(name, val) in table {
         if name.to_lowercase() == key_lower {
@@ -42,7 +46,8 @@ fn lookup(table: &[(&str, f64)], key: &str) -> Option<f64> {
     }
     // Fall back to substring match
     for &(name, val) in table {
-        if key_lower.contains(&name.to_lowercase()) || name.to_lowercase().contains(&key_lower) {
+        let name_lower = name.to_lowercase();
+        if key_lower.contains(&name_lower) || name_lower.contains(&key_lower) {
             return Some(val);
         }
     }
@@ -224,5 +229,34 @@ mod tests {
         for &(name, params) in MODEL_PARAMS {
             assert!(params > 0.0, "{name} has non-positive params: {params}");
         }
+    }
+
+    #[test]
+    fn lookup_rejects_empty_and_whitespace() {
+        for blank in ["", " ", "   \t\n"] {
+            assert_eq!(lookup(GPU_PEAK_TFLOPS, blank), None, "GPU blank={blank:?}");
+            assert_eq!(lookup(MODEL_PARAMS, blank), None, "Model blank={blank:?}");
+        }
+    }
+
+    #[test]
+    fn estimate_flops_rejects_empty_and_whitespace_model() {
+        for blank in ["", " ", " \t\n "] {
+            assert_eq!(estimate_flops(blank, 100, 50), (0.0, 0.0));
+            assert_eq!(estimate_flops_no_kv_cache(blank, 100, 50), (0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn compute_mfu_rejects_empty_and_whitespace_gpu() {
+        for blank in ["", " ", "   \t\n"] {
+            assert_eq!(compute_mfu(1e12, 1.0, blank, 1), 0.0);
+        }
+    }
+
+    #[test]
+    fn lookup_trims_surrounding_whitespace() {
+        assert_eq!(lookup(GPU_PEAK_TFLOPS, "  H100  "), Some(989.0));
+        assert_eq!(lookup(MODEL_PARAMS, " qwen3:8b "), Some(8.0));
     }
 }
