@@ -1,0 +1,45 @@
+name: Android APK
+on:
+  push:
+    branches: [android-apk]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Build web app
+        working-directory: frontend
+        run: |
+          npm install -g npm@11
+          npm ci
+          npx vite build --outDir dist
+      - name: Wrap as Android app
+        working-directory: frontend
+        run: |
+          npm install @capacitor/core@8 @capacitor/android@8
+          npm install -D @capacitor/cli@8
+          cat > capacitor.config.json <<'JSON'
+          {
+            "appId": "com.openjarvis.mobile",
+            "appName": "OpenJarvis",
+            "webDir": "dist",
+            "server": { "androidScheme": "http", "hostname": "tauri.localhost", "cleartext": true }
+          }
+          JSON
+          npx cap add android
+          cd android
+          ./gradlew assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: openjarvis-apk
+          path: frontend/android/app/build/outputs/apk/debug/*.apk
