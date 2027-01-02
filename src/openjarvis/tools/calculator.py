@@ -28,6 +28,9 @@ _UNARYOPS = {
     ast.USub: operator.neg,
 }
 
+# Maximum allowed exponent in Python fallback to prevent CPU/memory exhaustion
+_MAX_EXPONENT = 1000
+
 # Allowed math functions (safe subset)
 _MATH_FUNCS = {
     "abs": abs,
@@ -54,7 +57,7 @@ def _safe_eval_node(node: ast.AST) -> Any:
     if isinstance(node, ast.Expression):
         return _safe_eval_node(node.body)
     if isinstance(node, ast.Constant):
-        if isinstance(node.value, (int, float, complex)):
+        if not isinstance(node.value, bool) and isinstance(node.value, (int, float)):
             return node.value
         raise ValueError(f"Unsupported constant type: {type(node.value).__name__}")
     if isinstance(node, ast.BinOp):
@@ -63,6 +66,10 @@ def _safe_eval_node(node: ast.AST) -> Any:
             raise ValueError(f"Unsupported operator: {op_type.__name__}")
         left = _safe_eval_node(node.left)
         right = _safe_eval_node(node.right)
+        if op_type is ast.Pow and abs(right) > _MAX_EXPONENT:
+            raise ValueError(
+                f"Exponent exceeds maximum allowed magnitude ({_MAX_EXPONENT})"
+            )
         return _BINOPS[op_type](left, right)
     if isinstance(node, ast.UnaryOp):
         op_type = type(node.op)
@@ -74,9 +81,9 @@ def _safe_eval_node(node: ast.AST) -> Any:
         if not isinstance(node.func, ast.Name):
             raise ValueError("Only simple function calls are allowed")
         fname = node.func.id
-        if fname not in _MATH_FUNCS:
+        func = _MATH_FUNCS.get(fname)
+        if not callable(func):
             raise ValueError(f"Unknown function: {fname}")
-        func = _MATH_FUNCS[fname]
         args = [_safe_eval_node(a) for a in node.args]
         return func(*args)
     if isinstance(node, ast.Name):
