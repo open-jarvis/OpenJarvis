@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import wave
 from pathlib import Path
+from typing import Any
 
 _SAMPLE_RATE = 16000
 _CHANNELS = 1
@@ -26,27 +27,42 @@ def _rms(data: bytes) -> float:
     return (sum(s * s for s in shorts) / n) ** 0.5
 
 
-def record_until_silence(
-    *,
-    sample_rate: int = _SAMPLE_RATE,
-    silence_threshold: int = _SILENCE_THRESHOLD,
-    silence_seconds: float = _SILENCE_SECONDS,
-    startup_silence_seconds: float = _STARTUP_SILENCE_SECONDS,
-    max_seconds: float = _MAX_RECORD_SECONDS,
-) -> bytes:
-    """Record from the default microphone until silence is detected.
-
-    Returns raw WAV bytes (16-bit mono).
-    Raises RuntimeError if sounddevice is not installed.
-    """
+def open_input_stream(sample_rate: int = _SAMPLE_RATE) -> Any:
+    """Open and start a shared 16-bit mono ``sounddevice.RawInputStream``."""
     try:
         import sounddevice as sd
     except ImportError:
         raise RuntimeError(
             "sounddevice is required for voice input. "
             "Install with: pip install sounddevice"
-        )
+        ) from None
 
+    stream = sd.RawInputStream(
+        samplerate=sample_rate,
+        channels=_CHANNELS,
+        dtype="int16",
+        blocksize=_CHUNK,
+    )
+    stream.start()
+    return stream
+
+
+def _drain_stream(stream: Any) -> None:
+    """Discard audio queued on a reused stream while the user was not speaking."""
+    available = getattr(stream, "read_available", 0)
+    if isinstance(available, int) and available > 0:
+        stream.read(available)
+
+
+def _record_from_stream(
+    stream: Any,
+    *,
+    sample_rate: int,
+    silence_threshold: int,
+    silence_seconds: float,
+    startup_silence_seconds: float,
+    max_seconds: float,
+) -> bytes:
     chunks_per_second = sample_rate / _CHUNK
     silence_chunks = int(silence_seconds * chunks_per_second)
     startup_silence_chunks = max(1, int(startup_silence_seconds * chunks_per_second))
@@ -56,29 +72,75 @@ def record_until_silence(
     silence_count = 0
     has_speech = False
 
+    for _ in range(max_chunks):
+        raw, _ = stream.read(_CHUNK)
+        data = bytes(raw)
+        frames.append(data)
+
+        amplitude = _rms(data)
+        if amplitude > silence_threshold:
+            has_speech = True
+            silence_count = 0
+        elif not has_speech and len(frames) >= startup_silence_chunks:
+            break
+        elif has_speech:
+            silence_count += 1
+            if silence_count >= silence_chunks:
+                break
+
+    return _frames_to_wav(frames, sample_rate)
+
+
+def record_until_silence(
+    *,
+    sample_rate: int = _SAMPLE_RATE,
+    silence_threshold: int = _SILENCE_THRESHOLD,
+    silence_seconds: float = _SILENCE_SECONDS,
+    startup_silence_seconds: float = _STARTUP_SILENCE_SECONDS,
+    max_seconds: float = _MAX_RECORD_SECONDS,
+    stream: Any | None = None,
+) -> bytes:
+    """Record from the default microphone until silence is detected.
+
+    When *stream* is provided, drains queued frames and reuses that open
+    stream instead of reopening a new input stream per phrase (#1378).
+
+    Returns raw WAV bytes (16-bit mono).
+    Raises RuntimeError if sounddevice is not installed.
+    """
+    if stream is not None:
+        _drain_stream(stream)
+        return _record_from_stream(
+            stream,
+            sample_rate=sample_rate,
+            silence_threshold=silence_threshold,
+            silence_seconds=silence_seconds,
+            startup_silence_seconds=startup_silence_seconds,
+            max_seconds=max_seconds,
+        )
+
+    try:
+        import sounddevice as sd
+    except ImportError:
+        raise RuntimeError(
+            "sounddevice is required for voice input. "
+            "Install with: pip install sounddevice"
+        )
+
     with sd.RawInputStream(
         samplerate=sample_rate,
         channels=_CHANNELS,
         dtype="int16",
         blocksize=_CHUNK,
-    ) as stream:
-        for _ in range(max_chunks):
-            raw, _ = stream.read(_CHUNK)
-            data = bytes(raw)
-            frames.append(data)
-
-            amplitude = _rms(data)
-            if amplitude > silence_threshold:
-                has_speech = True
-                silence_count = 0
-            elif not has_speech and len(frames) >= startup_silence_chunks:
-                break
-            elif has_speech:
-                silence_count += 1
-                if silence_count >= silence_chunks:
-                    break
-
-    return _frames_to_wav(frames, sample_rate)
+    ) as owned_stream:
+        return _record_from_stream(
+            owned_stream,
+            sample_rate=sample_rate,
+            silence_threshold=silence_threshold,
+            silence_seconds=silence_seconds,
+            startup_silence_seconds=startup_silence_seconds,
+            max_seconds=max_seconds,
+        )
 
 
 def _frames_to_wav(frames: list[bytes], sample_rate: int) -> bytes:
@@ -147,4 +209,9 @@ def play_wav(audio: bytes, sample_rate: int = 24000) -> None:
     sd.wait()
 
 
-__all__ = ["play_audio_file", "play_wav", "record_until_silence"]
+__all__ = [
+    "open_input_stream",
+    "play_audio_file",
+    "play_wav",
+    "record_until_silence",
+]

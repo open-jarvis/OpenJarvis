@@ -199,6 +199,40 @@ class TestVoiceInput:
         discover.assert_called_once()
         assert backend.transcribe.call_count == 2
 
+    def test_shared_input_stream_is_reused_and_closed_on_session_close(self) -> None:
+        backend = MagicMock()
+        backend.transcribe.side_effect = [
+            SimpleNamespace(text="one"),
+            SimpleNamespace(text="two"),
+        ]
+        stream = MagicMock()
+        session = VoiceSession(JarvisConfig())
+        console = MagicMock()
+
+        with (
+            patch(
+                "openjarvis.speech._discovery.get_speech_backend",
+                return_value=backend,
+            ),
+            patch(
+                "openjarvis.speech.voice_io.open_input_stream",
+                return_value=stream,
+            ) as open_stream,
+            patch(
+                "openjarvis.speech.voice_io.record_until_silence",
+                return_value=b"wav",
+            ) as record,
+        ):
+            assert record_voice(console, session) == "one"
+            assert record_voice(console, session) == "two"
+            session.close()
+
+        open_stream.assert_called_once()
+        assert record.call_count == 2
+        assert all(c.kwargs == {"stream": stream} for c in record.call_args_list)
+        stream.stop.assert_called_once()
+        stream.close.assert_called_once()
+
     @pytest.mark.parametrize(
         ("language", "expected"),
         [("pt", "pt"), (" pt ", "pt"), ("", None), ("   ", None)],
