@@ -479,7 +479,9 @@ class DigestCollectTool(BaseTool):
         hours_back: float = params.get("hours_back", 24)
         unacted_only: bool = bool(params.get("unacted_only", False))
         seen_ids: set = set(params.get("seen_ids", []))
-        since = datetime.now() - timedelta(hours=hours_back)
+        # Aware: several connectors read a naive cutoff as UTC, which shifts
+        # the window by the local offset. Local, so dates stay local dates.
+        since = datetime.now().astimezone() - timedelta(hours=hours_back)
 
         # Collect raw documents per source
         collected_docs: Dict[str, List[Document]] = {}

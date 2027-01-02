@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from openjarvis.connectors.whatsapp import WhatsAppConnector
@@ -192,3 +193,26 @@ def test_registry_registration() -> None:
     assert cls.connector_id == "whatsapp"
     assert cls.display_name == "WhatsApp"
     assert cls.auth_type == "filesystem"
+
+
+def test_since_compares_export_times_as_local_time(tmp_path: Path, monkeypatch) -> None:
+    """Export timestamps are local wall clock, whatever zone ``since`` is in."""
+    # Windows has no tzset: the test then runs in the machine's own zone.
+    try:
+        with monkeypatch.context() as m:
+            if hasattr(time, "tzset"):
+                m.setenv("TZ", "UTC-9")  # POSIX sign: nine hours east of UTC
+                time.tzset()
+            _write_chat(tmp_path, "Chat.txt", "1/15/24, 12:00 PM - Alice: hi\n")
+            conn = WhatsAppConnector(export_path=str(tmp_path))
+            sent = datetime(2024, 1, 15, 12, 0).astimezone(timezone.utc)
+
+            assert len(list(conn.sync(since=sent - timedelta(minutes=30)))) == 1
+            assert list(conn.sync(since=sent + timedelta(minutes=30))) == []
+
+            naive = datetime(2024, 1, 15, 12, 0)
+            assert len(list(conn.sync(since=naive - timedelta(minutes=30)))) == 1
+            assert list(conn.sync(since=naive + timedelta(minutes=30))) == []
+    finally:
+        if hasattr(time, "tzset"):
+            time.tzset()

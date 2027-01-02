@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
@@ -103,3 +103,15 @@ def test_sync_yields_documents(connector):
 def test_disconnect(connector):
     connector.disconnect()
     assert connector.is_connected() is False
+
+
+def test_sync_sends_since_in_utc(connector):
+    """An offset-aware cutoff is converted to UTC, not suffixed with ``Z``."""
+    since = datetime(2026, 4, 1, 10, 0, 0, 5, tzinfo=timezone(timedelta(hours=2)))
+    with patch(
+        "openjarvis.connectors.github_notifications._github_api_get",
+        return_value=[],
+    ) as api:
+        list(connector.sync(since=since))
+
+    assert api.call_args.kwargs["params"] == {"since": "2026-04-01T08:00:00Z"}

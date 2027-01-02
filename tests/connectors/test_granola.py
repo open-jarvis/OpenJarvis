@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List
 from unittest.mock import patch
@@ -462,3 +463,19 @@ def test_handle_callback_invalid_key_does_not_overwrite_existing(connector) -> N
     # The pre-existing credential must be untouched.
     stored = json.loads(creds_path.read_text())
     assert stored["token"] == "grl_real_existing_key"
+
+
+def test_sync_sends_created_after_in_utc() -> None:
+    """An offset-aware cutoff is converted to UTC, not suffixed with ``Z``."""
+    from openjarvis.connectors.granola import GranolaConnector
+
+    since = datetime(2026, 4, 1, 10, 0, 0, 5, tzinfo=timezone(timedelta(hours=2)))
+    with patch(
+        "openjarvis.connectors.granola._granola_api_list_notes",
+        return_value={"notes": [], "hasMore": False},
+    ) as api:
+        connector = GranolaConnector()
+        with patch.object(connector, "_resolve_api_key", return_value="k"):
+            list(connector.sync(since=since))
+
+    assert api.call_args.kwargs["created_after"] == "2026-04-01T08:00:00Z"

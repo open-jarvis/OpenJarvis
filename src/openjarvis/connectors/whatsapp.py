@@ -138,15 +138,12 @@ class WhatsAppConnector(BaseConnector):
         self._items_total = len(txt_files)
         synced = 0
 
-        since_utc: Optional[datetime] = None
-        if since is not None:
-            if since.tzinfo is None:
-                since_utc = since.replace(tzinfo=timezone.utc)
-            else:
-                since_utc = since
+        # A naive cutoff is local time, like the timestamps in the export.
+        if since is not None and since.tzinfo is None:
+            since = since.astimezone()
 
         for txt_file in txt_files:
-            doc = self._parse_export_file(txt_file, since=since_utc)
+            doc = self._parse_export_file(txt_file, since=since)
             if doc is not None:
                 synced += 1
                 yield doc
@@ -273,8 +270,11 @@ class WhatsAppConnector(BaseConnector):
 
         # Apply since filter: skip the whole chat if the latest message
         # predates the since threshold.
-        if since is not None and latest_ts is not None and latest_ts < since:
-            return None
+        # Exports hold local wall-clock times (labelled UTC when parsed), so
+        # turn the latest one back into a local instant before comparing.
+        if since is not None and latest_ts is not None:
+            if latest_ts.replace(tzinfo=None).astimezone() < since:
+                return None
 
         content = "\n".join(lines)
         path_hash = hashlib.sha1(path.name.encode(), usedforsecurity=False)
