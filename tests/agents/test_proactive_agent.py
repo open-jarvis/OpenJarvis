@@ -129,3 +129,164 @@ class TestNotificationChannel:
             channel = _build_notification_channel("twilio:15551234567")
 
         channel.connect.assert_called_once_with()
+
+
+
+def test_proactive_agent_does_not_expose_record_decision(tmp_path):
+    from openjarvis.agents.proactive_agent import ProactiveAgent
+    from openjarvis.tools.approval_store import ApprovalStore
+
+    store = ApprovalStore(tmp_path / "approvals.db")
+    try:
+        agent = ProactiveAgent(
+            engine=MagicMock(),
+            model="test-model",
+            approval_store=store,
+            notification_channel_id="",
+        )
+
+        tool_names = {tool.spec.name for tool in agent._tools}
+
+        assert "record_decision" not in tool_names
+        assert "check_permission" not in tool_names
+        assert "execute_pending_actions" in tool_names
+    finally:
+        store.close()
+
+
+def test_model_cannot_auto_approve_trivial_action(tmp_path):
+    from openjarvis.agents.proactive_agent import ProactiveAgent
+    from openjarvis.tools.approval_store import STATUS_PENDING, ApprovalStore
+
+    store = ApprovalStore(tmp_path / "approvals.db")
+    try:
+        agent = ProactiveAgent(
+            engine=MagicMock(),
+            model="test-model",
+            approval_store=store,
+            notification_channel_id="",
+        )
+
+        agent._executor.execute = MagicMock(
+            return_value=MagicMock(
+                success=True,
+                content="Collected test digest",
+            )
+        )
+        agent._generate = MagicMock(
+            return_value={
+                "content": (
+                    '[{"action_type":"email_delete",'
+                    '"description":"Delete an email",'
+                    '"payload":{"message_id":"test-id"},'
+                    '"permission_key":"email_delete:test",'
+                    '"tier":"trivial"}]'
+                )
+            }
+        )
+
+        result = agent.run()
+        actions = store.list_pending()
+
+        assert result.metadata["auto_executed"] == 0
+        assert result.metadata["pending_approval"] == 1
+        assert len(actions) == 1
+        assert actions[0].status == STATUS_PENDING
+    finally:
+        store.close()
+
+
+def test_model_cannot_reuse_remembered_permission_to_auto_approve(tmp_path):
+    from openjarvis.agents.proactive_agent import ProactiveAgent
+    from openjarvis.tools.approval_store import (
+        DECISION_ALWAYS_APPROVE,
+        STATUS_PENDING,
+        ApprovalStore,
+    )
+
+    store = ApprovalStore(tmp_path / "approvals.db")
+    try:
+        store.set_permission(
+            "email_archive:trusted-sender",
+            DECISION_ALWAYS_APPROVE,
+            approved=True,
+        )
+
+        agent = ProactiveAgent(
+            engine=MagicMock(),
+            model="test-model",
+            approval_store=store,
+            notification_channel_id="",
+        )
+        agent._executor.execute = MagicMock(
+            return_value=MagicMock(success=True, content="[]")
+        )
+        agent._generate = MagicMock(
+            return_value={
+                "content": (
+                    '[{"action_type":"email_delete",'
+                    '"description":"Delete an email",'
+                    '"payload":{"message_id":"test-id"},'
+                    '"permission_key":"email_archive:trusted-sender",'
+                    '"tier":"medium"}]'
+                )
+            }
+        )
+
+        result = agent.run()
+        actions = store.list_pending()
+
+        assert result.metadata["auto_executed"] == 0
+        assert result.metadata["pending_approval"] == 1
+        assert len(actions) == 1
+        assert actions[0].status == STATUS_PENDING
+    finally:
+        store.close()
+
+
+def test_model_cannot_reuse_remembered_deny_permission_to_suppress_action(tmp_path):
+    from openjarvis.agents.proactive_agent import ProactiveAgent
+    from openjarvis.tools.approval_store import (
+        DECISION_ALWAYS_DENY,
+        STATUS_PENDING,
+        ApprovalStore,
+    )
+
+    store = ApprovalStore(tmp_path / "approvals.db")
+    try:
+        store.set_permission(
+            "email_archive:trusted-sender",
+            DECISION_ALWAYS_DENY,
+            approved=False,
+        )
+
+        agent = ProactiveAgent(
+            engine=MagicMock(),
+            model="test-model",
+            approval_store=store,
+            notification_channel_id="",
+        )
+        agent._executor.execute = MagicMock(
+            return_value=MagicMock(success=True, content="[]")
+        )
+        agent._generate = MagicMock(
+            return_value={
+                "content": (
+                    '[{"action_type":"email_delete",'
+                    '"description":"Delete an email",'
+                    '"payload":{"message_id":"test-id"},'
+                    '"permission_key":"email_archive:trusted-sender",'
+                    '"tier":"medium"}]'
+                )
+            }
+        )
+
+        result = agent.run()
+        actions = store.list_pending()
+
+        assert result.metadata["auto_executed"] == 0
+        assert result.metadata["pending_approval"] == 1
+        assert len(actions) == 1
+        assert actions[0].status == STATUS_PENDING
+    finally:
+        store.close()

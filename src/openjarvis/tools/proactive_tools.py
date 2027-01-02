@@ -128,12 +128,11 @@ class QueueActionTool(BaseTool):
         return ToolSpec(
             name="queue_action",
             description=(
-                "Queue a proposed action. Tier controls whether user approval is required:\n"
-                f"  '{TIER_TRIVIAL}' — execute immediately, no approval needed\n"
-                f"  '{TIER_LOW}'     — ask once per pattern, then remember\n"
-                f"  '{TIER_MEDIUM}'  — ask each time unless user said 'always'\n"
-                f"  '{TIER_HIGH}'    — always ask, never auto-remember\n"
-                "Returns the action_id so you can reference it in notifications."
+                "Queue a proposed action for explicit user approval. "
+                "Queueing never approves or executes an action. "
+                "The tier is descriptive metadata only and must not be used "
+                "to infer authorization. Returns the action_id so you can "
+                "reference it in notifications."
             ),
             parameters={
                 "type": "object",
