@@ -80,6 +80,12 @@ class FileReadTool(BaseTool):
                 content=f"Access denied: {file_path} is a sensitive file.",
                 success=False,
             )
+        if not self._is_path_allowed(path):
+            return ToolResult(
+                tool_name="file_read",
+                content=f"Access denied: {file_path} is outside allowed directories.",
+                success=False,
+            )
         if not path.exists():
             return ToolResult(
                 tool_name="file_read",
@@ -90,12 +96,6 @@ class FileReadTool(BaseTool):
             return ToolResult(
                 tool_name="file_read",
                 content=f"Not a file: {file_path}",
-                success=False,
-            )
-        if not self._is_path_allowed(path):
-            return ToolResult(
-                tool_name="file_read",
-                content=f"Access denied: {file_path} is outside allowed directories.",
                 success=False,
             )
         # Check size

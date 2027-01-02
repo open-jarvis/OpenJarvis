@@ -51,6 +51,25 @@ class TestFileReadTool:
         assert result.success is False
         assert "Access denied" in result.content
 
+    def test_allowed_dirs_checked_before_existence_or_type(self, tmp_path):
+        sandbox = tmp_path / "sandbox"
+        sandbox.mkdir()
+        outside_dir = tmp_path / "outside_dir"
+        outside_dir.mkdir()
+        outside_missing = tmp_path / "does_not_exist.txt"
+
+        tool = FileReadTool(allowed_dirs=[str(sandbox)])
+
+        missing_res = tool.execute(path=str(outside_missing))
+        assert missing_res.success is False
+        assert "Access denied" in missing_res.content
+        assert "File not found" not in missing_res.content
+
+        dir_res = tool.execute(path=str(outside_dir))
+        assert dir_res.success is False
+        assert "Access denied" in dir_res.content
+        assert "Not a file" not in dir_res.content
+
     def test_allowed_dirs_permits(self, tmp_path):
         f = tmp_path / "ok.txt"
         f.write_text("ok data", encoding="utf-8")
