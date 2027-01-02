@@ -152,20 +152,87 @@ class TestDiscoverModels:
 
 class TestLiteLLMDiscovery:
     def test_configured_default_model_is_advertised(self) -> None:
-        """Regression for #713: discovery must configure LiteLLM's model.
+        """Regression for #713: advertise configured default model for LiteLLM.
 
         LiteLLM cannot enumerate every model supported by every provider, so
         ``LiteLLMEngine.list_models()`` advertises the configured default
-        model.  Dropping that value while constructing the engine leaves the
-        API and Web UI with an empty model list.
+        model when LiteLLM is configured or explicitly selected.
         """
         cfg = JarvisConfig()
+        cfg.engine.default = "litellm"
         cfg.intelligence.default_model = "groq/llama-3.3-70b-versatile"
         EngineRegistry.register_value("litellm", LiteLLMEngine)
 
         engine = _make_engine("litellm", cfg)
 
         assert engine.list_models() == ["groq/llama-3.3-70b-versatile"]
+
+    def test_preferred_litellm_engine_advertises_default_model(self) -> None:
+        cfg = JarvisConfig()
+        cfg.engine.default = "ollama"
+        cfg.intelligence.preferred_engine = "litellm"
+        cfg.intelligence.default_model = "anthropic/claude-sonnet-4-20250514"
+        EngineRegistry.register_value("litellm", LiteLLMEngine)
+
+        engine = _make_engine("litellm", cfg)
+
+        assert engine.list_models() == ["anthropic/claude-sonnet-4-20250514"]
+
+    def test_explicit_litellm_selection_advertises_model_even_with_local_default(
+        self,
+    ) -> None:
+        cfg = JarvisConfig()
+        cfg.engine.default = "ollama"
+        cfg.intelligence.default_model = "groq/llama-3.3-70b-versatile"
+        EngineRegistry.register_value("litellm", LiteLLMEngine)
+
+        fake_litellm = mock.MagicMock()
+        with mock.patch.dict("sys.modules", {"litellm": fake_litellm}):
+            resolved_default = get_engine(cfg, engine_key="litellm")
+            resolved_explicit = get_engine(
+                cfg, engine_key="litellm", model="anthropic/claude-sonnet-4-20250514"
+            )
+
+        assert resolved_default is not None
+        assert resolved_default[0] == "litellm"
+        assert resolved_default[1].list_models() == ["groq/llama-3.3-70b-versatile"]
+
+        assert resolved_explicit is not None
+        assert resolved_explicit[0] == "litellm"
+        assert resolved_explicit[1].list_models() == [
+            "anthropic/claude-sonnet-4-20250514"
+        ]
+
+    def test_local_ollama_default_model_not_advertised_by_litellm(self) -> None:
+        """Regression for #1328: discovery must not copy Ollama's model to LiteLLM."""
+        cfg = JarvisConfig()
+        cfg.engine.default = "ollama"
+        cfg.intelligence.preferred_engine = "ollama"
+        cfg.intelligence.default_model = "qwen3.5:0.8b"
+        EngineRegistry.register_value("litellm", LiteLLMEngine)
+
+        fake_litellm = mock.MagicMock()
+        with mock.patch.dict("sys.modules", {"litellm": fake_litellm}):
+            assert _make_engine("litellm", cfg).list_models() == []
+            discovered = dict(discover_engines(cfg))
+
+        assert "litellm" in discovered
+        assert discovered["litellm"].list_models() == []
+
+    def test_local_mlx_slash_model_not_advertised_by_litellm(self) -> None:
+        """Local/HF slash model IDs must not be advertised by LiteLLM discovery."""
+        cfg = JarvisConfig()
+        cfg.engine.default = "mlx"
+        cfg.intelligence.default_model = "mlx-community/local-only-model"
+        EngineRegistry.register_value("litellm", LiteLLMEngine)
+
+        fake_litellm = mock.MagicMock()
+        with mock.patch.dict("sys.modules", {"litellm": fake_litellm}):
+            assert _make_engine("litellm", cfg).list_models() == []
+            discovered = dict(discover_engines(cfg))
+
+        assert "litellm" in discovered
+        assert discovered["litellm"].list_models() == []
 
 
 class TestGetEngine:

@@ -17,6 +17,8 @@ class MultiEngine(InferenceEngine):
     """Wraps multiple engines and routes by model name.
 
     Models from each engine are discovered via ``list_models()``.
+    Engines are checked in priority order, so the first engine advertising a
+    model ID owns it when multiple engines report the same model.
     When ``generate()`` or ``stream()`` is called, the model name
     is looked up to find which engine owns it.
     """
@@ -45,8 +47,9 @@ class MultiEngine(InferenceEngine):
                     if owner is engine and self._model_key_map.get(model) == key
                 ]
             for model_id in model_ids:
-                model_map[model_id] = engine
-                key_map[model_id] = key
+                if model_id not in model_map:
+                    model_map[model_id] = engine
+                    key_map[model_id] = key
         self._model_map = model_map
         self._model_key_map = key_map
 
