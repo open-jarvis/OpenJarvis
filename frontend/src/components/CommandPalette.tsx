@@ -80,6 +80,15 @@ const CLOUD_PROVIDERS: CloudProvider[] = [
       { id: 'atlascloud/Qwen/Qwen3-235B-A22B-Instruct-2507', desc: 'Qwen3 235B via Atlas Cloud' },
     ],
   },
+  {
+    name: 'MartLLM',
+    envKey: 'MARTLLM_API_KEY',
+    models: [
+      { id: 'martllm/deepseek/deepseek-v4.1-flash', desc: 'DeepSeek V4.1 Flash via MartLLM' },
+      { id: 'martllm/google/gemini-3.1-flash-lite', desc: 'Gemini 3.1 Flash Lite via MartLLM' },
+      { id: 'martllm/z-ai/glm-5.3', desc: 'GLM 5.3 via MartLLM' },
+    ],
+  },
 ];
 
 type Tab = 'installed' | 'catalogue' | 'cloud';
