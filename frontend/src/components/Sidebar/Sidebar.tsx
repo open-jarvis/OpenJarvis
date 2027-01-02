@@ -1,16 +1,18 @@
 import { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router';
 import {
-  MessageSquare,
+  MessageSquareText,
   Plus,
-  BarChart3,
-  Settings,
+  Activity,
+  SlidersHorizontal,
   Search,
   PanelLeftClose,
   PanelLeft,
   Cpu,
   Rocket,
-  Bot,
+  BrainCircuit,
+  Atom,
+  Sparkles,
   Sun,
   Moon,
   Monitor,
@@ -53,13 +55,13 @@ export function Sidebar() {
   };
 
   const navItems = [
-    { path: '/', icon: MessageSquare, label: 'Chat' },
-    { path: '/dashboard', icon: BarChart3, label: 'Dashboard' },
+    { path: '/', icon: MessageSquareText, label: 'Chat' },
+    { path: '/dashboard', icon: Activity, label: 'Dashboard' },
     { path: '/data-sources', icon: Database, label: 'Data Sources' },
-    { path: '/agents', icon: Bot, label: 'Agents' },
+    { path: '/agents', icon: BrainCircuit, label: 'Agents' },
     { path: '/logs', icon: ScrollText, label: 'Logs' },
-    { path: '/settings', icon: Settings, label: 'Settings' },
-    { path: '/get-started', icon: Rocket, label: 'Get Started' },
+    { path: '/settings', icon: SlidersHorizontal, label: 'Settings' },
+    { path: '/get-started', icon: Sparkles, label: 'Get Started' },
   ];
 
   return (
@@ -68,10 +70,12 @@ export function Sidebar() {
       {!sidebarOpen && (
         <button
           onClick={toggleSidebar}
+          aria-label="Expand sidebar"
           className="fixed top-3 left-3 z-30 p-2 rounded-lg transition-colors cursor-pointer"
           style={{ color: 'var(--color-text-secondary)', background: 'var(--color-bg-secondary)' }}
           onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--color-bg-tertiary)')}
           onMouseLeave={(e) => (e.currentTarget.style.background = 'var(--color-bg-secondary)')}
+          title="Expand sidebar"
         >
           <PanelLeft size={18} />
         </button>
@@ -93,16 +97,50 @@ export function Sidebar() {
         <div className="flex flex-col h-full w-[260px]">
           {/* Header */}
           <div className="flex items-center justify-between px-3 pt-3 pb-2">
-            <button
-              onClick={toggleSidebar}
-              className="p-2 rounded-lg transition-colors cursor-pointer"
-              style={{ color: 'var(--color-text-secondary)' }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--color-bg-tertiary)')}
-              onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
-            >
-              <PanelLeftClose size={18} />
-            </button>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-2 min-w-0">
+              <div
+                className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"
+                style={{
+                  color: 'white',
+                  background: 'linear-gradient(145deg, var(--color-accent), var(--color-accent-purple))',
+                  boxShadow: '0 0 22px var(--color-accent-glow)',
+                }}
+              >
+                <Atom size={20} strokeWidth={1.8} aria-hidden="true" />
+                <Sparkles
+                  size={9}
+                  className="absolute -right-0.5 -top-0.5"
+                  style={{ color: 'var(--color-accent-amber)' }}
+                  aria-hidden="true"
+                />
+              </div>
+              <div className="min-w-0">
+                <span
+                  className="block truncate text-sm font-semibold leading-tight"
+                  style={{ color: 'var(--color-text)', fontFamily: 'var(--font-display)' }}
+                >
+                  OpenJarvis
+                </span>
+                <span
+                  className="mt-0.5 block truncate text-[9px] font-medium tracking-[0.16em]"
+                  style={{ color: 'var(--color-text-tertiary)' }}
+                >
+                  PERSONAL AI
+                </span>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                onClick={toggleSidebar}
+                aria-label="Collapse sidebar"
+                className="p-2 rounded-lg transition-colors cursor-pointer"
+                style={{ color: 'var(--color-text-secondary)' }}
+                onMouseEnter={(e) => (e.currentTarget.style.background = 'var(--color-bg-tertiary)')}
+                onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
+                title="Collapse sidebar"
+              >
+                <PanelLeftClose size={16} />
+              </button>
               <button
                 onClick={() => updateSettings({ theme: nextTheme })}
                 className="p-2 rounded-lg transition-colors cursor-pointer"
@@ -121,7 +159,7 @@ export function Sidebar() {
                 onMouseLeave={(e) => (e.currentTarget.style.background = 'transparent')}
                 title="New chat"
               >
-                <Plus size={18} />
+                <Plus size={16} />
               </button>
             </div>
           </div>

@@ -7,7 +7,7 @@ interface Props {
   content: string;
 }
 
-/** Reads one assistant message aloud through the server's TTS backend. */
+/** Reads one assistant message aloud, preferring server audio over system speech. */
 export function SpeakMessageButton({ messageId, content }: Props) {
   const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
   const { speak, stop, speakingId, available, state, error, errorId } = useTts();
