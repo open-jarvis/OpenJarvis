@@ -105,25 +105,27 @@ impl TelemetrySessionCore {
 
     /// Return samples within [start_ns, end_ns] using binary search on monotonic timestamps.
     pub fn window(&self, start_ns: u64, end_ns: u64) -> Vec<TelemetrySample> {
+        if start_ns > end_ns {
+            return Vec::new();
+        }
         let buf = self.buffer.read();
         let ordered = buf.as_ordered();
         if ordered.is_empty() {
             return Vec::new();
         }
 
-        // Binary search for first element >= start_ns
-        let lo = match ordered.binary_search_by(|s| s.timestamp_ns.cmp(&start_ns)) {
-            Ok(i) => i,
-            Err(i) => i,
-        };
+        // First element >= start_ns (preserves duplicate boundary timestamps)
+        let lo = ordered.partition_point(|s| s.timestamp_ns < start_ns);
 
-        // Binary search for last element <= end_ns
-        let hi = match ordered.binary_search_by(|s| s.timestamp_ns.cmp(&end_ns)) {
-            Ok(i) => i + 1,
-            Err(i) => i,
-        };
+        // One past last element <= end_ns (preserves duplicate boundary timestamps)
+        let hi = ordered.partition_point(|s| s.timestamp_ns <= end_ns);
 
-        ordered[lo..hi].iter().map(|s| (*s).clone()).collect()
+        ordered
+            .get(lo..hi)
+            .unwrap_or(&[])
+            .iter()
+            .map(|s| (*s).clone())
+            .collect()
     }
 
     /// Compute energy delta via trapezoidal integration of power samples.
@@ -137,7 +139,7 @@ impl TelemetrySessionCore {
         let mut gpu_j = 0.0;
         let mut cpu_j = 0.0;
         for pair in samples.windows(2) {
-            let dt_s = (pair[1].timestamp_ns - pair[0].timestamp_ns) as f64 / 1e9;
+            let dt_s = pair[1].timestamp_ns.saturating_sub(pair[0].timestamp_ns) as f64 / 1e9;
             // Trapezoidal rule: area = (a + b) / 2 * dt
             gpu_j += (pair[0].gpu_power_w + pair[1].gpu_power_w) / 2.0 * dt_s;
             cpu_j += (pair[0].cpu_power_w + pair[1].cpu_power_w) / 2.0 * dt_s;
@@ -387,5 +389,55 @@ mod tests {
     fn session_sampling_interval() {
         let session = TelemetrySessionCore::new(100, 42);
         assert_eq!(session.sampling_interval_ms(), 42);
+    }
+
+    #[test]
+    fn session_window_inverted_range_returns_empty() {
+        let session = TelemetrySessionCore::new(100, 10);
+        session.add_sample(make_sample(1_000_000, 100.0, 50.0));
+        session.add_sample(make_sample(2_000_000, 100.0, 50.0));
+        session.add_sample(make_sample(3_000_000, 100.0, 50.0));
+
+        assert!(session.window(3_000_000, 1_000_000).is_empty());
+        assert_eq!(
+            session.compute_energy_delta(3_000_000, 1_000_000),
+            (0.0, 0.0)
+        );
+        assert_eq!(session.compute_avg_power(3_000_000, 1_000_000), (0.0, 0.0));
+    }
+
+    #[test]
+    fn session_window_preserves_duplicate_boundary_timestamps() {
+        let session = TelemetrySessionCore::new(100, 10);
+        session.add_sample(make_sample(100, 1.0, 0.0));
+        session.add_sample(make_sample(200, 2.0, 0.0));
+        session.add_sample(make_sample(200, 3.0, 0.0));
+        session.add_sample(make_sample(200, 4.0, 0.0));
+        session.add_sample(make_sample(300, 5.0, 0.0));
+        session.add_sample(make_sample(400, 6.0, 0.0));
+        session.add_sample(make_sample(400, 7.0, 0.0));
+        session.add_sample(make_sample(400, 8.0, 0.0));
+        session.add_sample(make_sample(500, 9.0, 0.0));
+
+        let win = session.window(200, 400);
+        let powers: Vec<f64> = win.iter().map(|s| s.gpu_power_w).collect();
+        assert_eq!(powers, vec![2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+
+        let exact = session.window(200, 200);
+        let exact_powers: Vec<f64> = exact.iter().map(|s| s.gpu_power_w).collect();
+        assert_eq!(exact_powers, vec![2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn session_energy_delta_non_monotonic_timestamps_saturates() {
+        let session = TelemetrySessionCore::new(100, 10);
+        session.add_sample(make_sample(1_000_000_000, 100.0, 50.0));
+        session.add_sample(make_sample(3_000_000_000, 100.0, 50.0));
+        session.add_sample(make_sample(2_000_000_000, 100.0, 50.0));
+        session.add_sample(make_sample(4_000_000_000, 100.0, 50.0));
+
+        let (gpu_j, cpu_j) = session.compute_energy_delta(0, 5_000_000_000);
+        assert!((gpu_j - 400.0).abs() < 1e-9, "gpu_j = {gpu_j}");
+        assert!((cpu_j - 200.0).abs() < 1e-9, "cpu_j = {cpu_j}");
     }
 }
