@@ -107,8 +107,8 @@ def test_init_lists_every_search_path_when_preset_is_missing(
     assert "not found" in result.output
     # Rich wraps long paths at the terminal width; compare without whitespace.
     compact = "".join(result.output.split())
-    assert str(tmp_path / "pkg") in compact
-    assert str(tmp_path / "src") in compact
+    assert "".join(str(tmp_path / "pkg").split()) in compact
+    assert "".join(str(tmp_path / "src").split()) in compact
     assert not (config_dir / "config.toml").exists()
 
 

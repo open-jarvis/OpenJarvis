@@ -97,6 +97,10 @@ class FactExtractor:
         if not content or not content.strip():
             return []
 
+        content = self._strip_think_tags(content)
+        if not content:
+            return []
+
         raw = self._coerce_to_list(content)
 
         facts: List[str] = []
@@ -114,32 +118,47 @@ class FactExtractor:
                 break
         return facts
 
-    def _coerce_to_list(self, content: str) -> List[str]:
-        """Best-effort conversion of model output to a list of strings."""
-        # 1. Try to locate and parse a JSON array anywhere in the output
-        #    (models often wrap it in prose or code fences).
-        match = re.search(r"\[.*\]", content, re.DOTALL)
-        if match:
-            try:
-                parsed = json.loads(match.group(0))
-                if isinstance(parsed, list):
-                    return [str(x) for x in parsed]
-            except (json.JSONDecodeError, ValueError):
-                pass
+    @staticmethod
+    def _strip_think_tags(text: str) -> str:
+        """Remove full and leading bare think reasoning blocks."""
+        text = re.sub(
+            r"<think>.*?</think>\s*",
+            "",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        text = re.sub(
+            r"^.*?</think>\s*",
+            "",
+            text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        return text.strip()
 
-        # 2. Fall back to line-based parsing (markdown bullets / numbered).
-        #    Deliberately permissive: small local models routinely answer with
-        #    one bare fact per line, and rejecting those would quietly stop
-        #    memory capture. Injected text can trivially add list markers, so
-        #    filtering here buys no defence — provenance tagging and the
-        #    injection scanner in MemoryService are the real gate.
+    def _coerce_to_list(self, content: str) -> List[str]:
+        """Convert valid JSON arrays or explicit bullet lists into facts."""
+        decoder = json.JSONDecoder()
+
+        # 1. Find and decode a valid JSON array.
+        for match in re.finditer(r"\[", content):
+            try:
+                parsed, _ = decoder.raw_decode(content[match.start():])
+                if isinstance(parsed, list):
+                    return [item for item in parsed if isinstance(item, str)]
+            except (json.JSONDecodeError, ValueError):
+                continue
+
+        # 2. Accept explicit bullet or numbered lists only.
         items: List[str] = []
         for line in content.splitlines():
             line = line.strip()
             if not line:
                 continue
-            line = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", line)
-            items.append(line)
+
+            match = re.match(r"^(?:[-*•]|\d+[.)])\s+(.+)$", line)
+            if match:
+                items.append(match.group(1).strip())
+
         return items
 
     def _clean_fact(self, item: str) -> str:
@@ -150,6 +169,5 @@ class FactExtractor:
         if len(fact) > self._max_fact_chars:
             fact = fact[: self._max_fact_chars].rstrip()
         return fact
-
 
 __all__ = ["FactExtractor"]

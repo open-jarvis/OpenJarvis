@@ -1,3 +1,4 @@
+
 """Tests for the LLM-backed fact extractor (openjarvis.memory.extractor)."""
 
 from __future__ import annotations
@@ -80,7 +81,6 @@ def test_empty_user_text_skips_engine():
 def test_broken_pipe_returns_empty():
     engine = FakeEngine(raises=BrokenPipeError("client gone"))
     extractor = FactExtractor(engine, "m")
-    # Must not raise — extraction is best-effort.
     assert extractor.extract("hi", "hello") == []
 
 
@@ -103,3 +103,70 @@ def test_filters_non_fact_tokens():
     engine = FakeEngine('["none", "N/A", "Real fact"]')
     extractor = FactExtractor(engine, "m")
     assert extractor.extract("x", "y") == ["Real fact"]
+
+
+def test_strips_think_block_before_json():
+    engine = FakeEngine(
+        '<think>Let me think carefully.</think>\n'
+        '["User likes Python"]'
+    )
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("I like Python", "Noted.") == [
+        "User likes Python"
+    ]
+
+
+def test_strips_reasoning_before_bare_think_close():
+    engine = FakeEngine(
+        'Let me think carefully.\n'
+        'The user mentioned a preference.\n'
+        '</think>\n'
+        '["User likes Python"]'
+    )
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("I like Python", "Noted.") == [
+        "User likes Python"
+    ]
+def test_strips_think_block_before_bullets():
+    engine = FakeEngine(
+        '<think>Let me analyze the conversation.</think>\n'
+        '- User likes Python\n'
+        '- User studies economics'
+    )
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("I like Python and study economics", "Noted.") == [
+        "User likes Python",
+        "User studies economics",
+    ]
+def test_rejects_json_fragments():
+    engine = FakeEngine(
+        'project_name": "JARVIS POCKET ULTIMATE",\n'
+        'memory_status": "Active",'
+    )
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("x", "y") == []
+
+
+def test_rejects_think_tag_fragment():
+    engine = FakeEngine("</think>")
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("x", "y") == []
+
+
+def test_rejects_standalone_brackets():
+    engine = FakeEngine("[\n]")
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("x", "y") == []
+
+
+def test_keeps_valid_bullets_after_reasoning():
+    engine = FakeEngine(
+        "Here are the facts:\n"
+        "- User studies economics\n"
+        "- User is building JARVIS"
+    )
+    extractor = FactExtractor(engine, "m")
+    assert extractor.extract("x", "y") == [
+        "User studies economics",
+        "User is building JARVIS",
+    ]
