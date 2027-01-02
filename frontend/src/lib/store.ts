@@ -123,8 +123,8 @@ function loadSettings(): Settings {
     temperature: 0.7,
     maxTokens: 4096,
     speechEnabled: false,
-    voiceOutputEnabled: false,
-    voiceAutoplay: false,
+    voiceOutputEnabled: true,
+    voiceAutoplay: true,
     timeZone: '',
   };
   try {
@@ -150,6 +150,8 @@ const INITIAL_STREAM: StreamState = {
   activeToolCalls: [],
   content: '',
 };
+
+const initialViewportWidth = typeof window === 'undefined' ? 1280 : window.innerWidth;
 
 interface AppState {
   // Conversations
@@ -292,8 +294,8 @@ export const useAppStore = create<AppState>((set, get) => {
     settings: loadSettings(),
 
     commandPaletteOpen: false,
-    sidebarOpen: true,
-    systemPanelOpen: true,
+    sidebarOpen: initialViewportWidth >= 768,
+    systemPanelOpen: initialViewportWidth >= 1280,
 
     optInEnabled: localStorage.getItem(OPTIN_KEY) === 'true',
     optInDisplayName: localStorage.getItem(OPTIN_NAME_KEY) || '',

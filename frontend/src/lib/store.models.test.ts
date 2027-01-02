@@ -62,3 +62,28 @@ describe('setModels', () => {
     expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
   });
 });
+
+describe('voice defaults', () => {
+  it('enables spoken replies automatically for new settings', async () => {
+    const { useAppStore } = await import('./store');
+
+    expect(useAppStore.getState().settings).toMatchObject({
+      voiceOutputEnabled: true,
+      voiceAutoplay: true,
+    });
+  });
+
+  it('preserves saved voice preferences', async () => {
+    localStorage.setItem(
+      'openjarvis-settings',
+      JSON.stringify({ voiceOutputEnabled: false, voiceAutoplay: false }),
+    );
+
+    const { useAppStore } = await import('./store');
+
+    expect(useAppStore.getState().settings).toMatchObject({
+      voiceOutputEnabled: false,
+      voiceAutoplay: false,
+    });
+  });
+});

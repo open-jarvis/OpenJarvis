@@ -6,7 +6,7 @@ import { StreamingDots } from './StreamingDots';
 import { useAppStore } from '../../lib/store';
 import { shouldAutoplayFinishedReply, useTtsStore } from '../../lib/tts';
 import { stripThinkTags } from '../../lib/message-text';
-import { Sparkles, PanelRightOpen, PanelRightClose, Database, MessageSquare, X } from 'lucide-react';
+import { AudioLines, Cpu, Database, MessageSquare, PanelRightOpen, PanelRightClose, Sparkles, X } from 'lucide-react';
 import { listConnectors } from '../../lib/connectors-api';
 
 function getGreeting(): string {
@@ -19,11 +19,16 @@ function getGreeting(): string {
 export function ChatArea() {
   const activeId = useAppStore((s) => s.activeId);
   const messages = useAppStore((s) => s.messages);
+  const selectedModel = useAppStore((s) => s.selectedModel);
+  const modelLoading = useAppStore((s) => s.modelLoading);
+  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const streamState = useAppStore((s) => s.streamState);
   const systemPanelOpen = useAppStore((s) => s.systemPanelOpen);
   const toggleSystemPanel = useAppStore((s) => s.toggleSystemPanel);
   const navigate = useNavigate();
   const listRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const [draft, setDraft] = useState('');
   const shouldAutoScroll = useRef(true);
   const wasStreaming = useRef(false);
   const lastScrollTop = useRef(0);
@@ -131,19 +136,55 @@ export function ChatArea() {
   const isEmpty = messages.length === 0 && !isCurrentChatStreaming;
 
   const PanelIcon = systemPanelOpen ? PanelRightClose : PanelRightOpen;
+  const starterPrompts = [
+    'Explain a complex topic in plain language',
+    'Help me plan a focused day',
+    'Research a topic in depth',
+  ];
 
   return (
     <div className="flex flex-col h-full">
-      {/* Toggle bar */}
-      <div className="flex items-center justify-end px-3 py-1.5 shrink-0">
-        <button
-          onClick={toggleSystemPanel}
-          className="p-1.5 rounded-md transition-colors cursor-pointer"
-          style={{ color: 'var(--color-text-tertiary)' }}
-          title={`${systemPanelOpen ? 'Hide' : 'Show'} system panel (${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}+I)`}
-        >
-          <PanelIcon size={16} />
-        </button>
+      <header className="assistant-chat-header">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="assistant-brand-mark" aria-hidden="true">
+            <Sparkles size={15} />
+          </span>
+          <div className="flex items-baseline gap-2 min-w-0">
+            <span className="assistant-brand-name">OPENJARVIS</span>
+            <span className="assistant-header-divider" aria-hidden="true">/</span>
+            <span className="assistant-header-context">ASSISTANT</span>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            className="assistant-model-chip"
+            title="Choose a model"
+          >
+            {modelLoading ? (
+              <span className="assistant-status-dot is-loading" aria-hidden="true" />
+            ) : (
+              <Cpu size={13} aria-hidden="true" />
+            )}
+            <span className="assistant-model-label">
+              {modelLoading ? 'Loading model' : selectedModel || 'Choose a model'}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={toggleSystemPanel}
+            className="assistant-panel-toggle"
+            aria-label={`${systemPanelOpen ? 'Hide' : 'Show'} system panel`}
+            title={`${systemPanelOpen ? 'Hide' : 'Show'} system panel (${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl'}+I)`}
+          >
+            <PanelIcon size={16} />
+          </button>
+        </div>
+      </header>
+
+      <div className="sr-only" aria-live="polite">
+        {isCurrentChatStreaming ? streamState.phase || 'Assistant is responding' : ''}
       </div>
 
       {/* Data sources banner */}
@@ -170,6 +211,7 @@ export function ChatArea() {
             onClick={() => setBannerDismissed(true)}
             className="p-1 rounded cursor-pointer"
             style={{ color: 'var(--color-text-tertiary)', background: 'transparent', border: 'none' }}
+            aria-label="Dismiss data sources suggestion"
           >
             <X size={14} />
           </button>
@@ -181,50 +223,65 @@ export function ChatArea() {
         className="flex-1 overflow-y-auto"
       >
         {isEmpty ? (
-          <div className="flex flex-col items-center justify-center h-full px-4">
-            <div
-              className="w-12 h-12 rounded-2xl flex items-center justify-center mb-4"
-              style={{ background: 'var(--color-accent-subtle)', color: 'var(--color-accent)' }}
-            >
-              <Sparkles size={24} />
+          <div className="assistant-welcome">
+            <div className="assistant-orb" aria-hidden="true">
+              <span>J</span>
             </div>
-            <h2 className="text-xl font-semibold mb-2" style={{ color: 'var(--color-text)' }}>
-              {getGreeting()}
-            </h2>
-            <p className="text-sm text-center max-w-sm mb-6" style={{ color: 'var(--color-text-secondary)' }}>
-              Ask anything. Your AI runs locally — private, fast, and always available.
+            <div className="assistant-eyebrow">
+              <span className="assistant-status-dot" aria-hidden="true" />
+              PERSONAL AI / OPENJARVIS
+            </div>
+            <h1 className="assistant-welcome-title">
+              {getGreeting()},<br className="sm:hidden" /> I'm Jarvis.
+            </h1>
+            <p className="assistant-welcome-copy">
+              What's on your mind? Start with a question, explore an idea, or ask for help with your day.
             </p>
 
-            {/* Quick action hints */}
-            <div className="flex gap-3">
-              <button
-                onClick={() => navigate('/data-sources')}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs cursor-pointer transition-colors"
-                style={{
-                  background: 'var(--color-bg-secondary)',
-                  border: '1px solid var(--color-border)',
-                  color: 'var(--color-text-secondary)',
-                }}
-                onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
-                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--color-border)')}
-              >
-                <Database size={14} style={{ color: 'var(--color-accent)' }} />
-                Connect Data Sources
-              </button>
-              <button
-                onClick={() => { navigate('/data-sources'); setTimeout(() => window.dispatchEvent(new CustomEvent('switch-tab', { detail: 'messaging' })), 100); }}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs cursor-pointer transition-colors"
-                style={{
-                  background: 'var(--color-bg-secondary)',
-                  border: '1px solid var(--color-border)',
-                  color: 'var(--color-text-secondary)',
-                }}
-                onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
-                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--color-border)')}
-              >
-                <MessageSquare size={14} style={{ color: 'var(--color-accent)' }} />
-                Set Up Messaging Channels
-              </button>
+            <div className="assistant-starters" role="group" aria-label="Suggested prompts">
+              {starterPrompts.map((prompt, index) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => {
+                    setDraft(prompt);
+                    inputRef.current?.focus();
+                  }}
+                  className="assistant-prompt-card"
+                >
+                  <span className="assistant-prompt-index">0{index + 1}</span>
+                  <span>{prompt}</span>
+                  <AudioLines size={15} className="assistant-prompt-icon" aria-hidden="true" />
+                </button>
+              ))}
+            </div>
+
+            <div className="assistant-welcome-footer">
+              <span className="assistant-voice-hint">
+                <AudioLines size={14} aria-hidden="true" />
+                Dictate from the microphone when speech is configured
+              </span>
+              <div className="assistant-setup-links">
+                <button
+                  type="button"
+                  onClick={() => navigate('/data-sources')}
+                  className="assistant-setup-link"
+                >
+                  <Database size={14} aria-hidden="true" />
+                  Connect data
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigate('/data-sources');
+                    setTimeout(() => window.dispatchEvent(new CustomEvent('switch-tab', { detail: 'messaging' })), 100);
+                  }}
+                  className="assistant-setup-link"
+                >
+                  <MessageSquare size={14} aria-hidden="true" />
+                  Set up messaging
+                </button>
+              </div>
             </div>
           </div>
         ) : (
@@ -255,7 +312,11 @@ export function ChatArea() {
           </div>
         )}
       </div>
-      <InputArea />
+      <InputArea
+        input={draft}
+        onInputChange={setDraft}
+        inputRef={inputRef}
+      />
     </div>
   );
 }
