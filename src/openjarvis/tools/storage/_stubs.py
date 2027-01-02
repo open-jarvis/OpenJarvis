@@ -16,9 +16,12 @@ from typing import Any, Dict, List, Optional
 #: SDK and the regression tests all surface exactly the same wording.
 RUST_MISSING_HINT = (
     "Memory backend unavailable: the native `openjarvis_rust` extension is not "
-    "installed in this environment. Build it into the venv that runs the server "
-    "with `uv run maturin develop -m rust/crates/openjarvis-python/Cargo.toml` "
-    "(needs rustc >= 1.88), then restart. Verify with "
+    "installed in this environment. If you used the installer, run `jarvis doctor` "
+    "to check the background build and follow any retry instructions. "
+    "For source installs, run `uv run maturin develop "
+    "-m rust/crates/openjarvis-python/Cargo.toml` from the OpenJarvis "
+    "repository root. After the build succeeds, restart the server. "
+    "Verify in the server's virtual environment with "
     '`python -c "from openjarvis._rust_bridge import RUST_AVAILABLE; '
     'print(RUST_AVAILABLE)"`.'
 )

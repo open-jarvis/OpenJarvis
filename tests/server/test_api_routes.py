@@ -218,6 +218,8 @@ class TestMemoryRustMissing:
         assert resp.status_code == 503
         detail = resp.json()["detail"]
         assert "openjarvis_rust" in detail
+        assert "jarvis doctor" in detail
+        assert "repository root" in detail
         assert "maturin develop" in detail
 
     def test_index_surfaces_actionable_detail(self, monkeypatch, tmp_path):
