@@ -272,7 +272,7 @@ def _get_memory_backend(config):
         if not MemoryRegistry.contains(key):
             return None
 
-        if key == "sqlite":
+        if key in ("sqlite", "hybrid"):
             backend = MemoryRegistry.create(
                 key,
                 db_path=config.memory.db_path,

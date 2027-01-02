@@ -222,3 +222,76 @@ def test_event_bus_retrieve():
         assert any(e.data.get("backend") == "hybrid" for e in events)
     finally:
         mod.get_event_bus = original
+
+
+def test_registry_create_hybrid_defaults_and_persists_dense_cache(
+    tmp_path, monkeypatch
+):
+    """MemoryRegistry.create('hybrid', db_path=...) works without explicit sub-backends
+    and re-hydrates dense entries across fresh HybridMemory instances (#1074)."""
+    from unittest.mock import patch
+
+    MemoryRegistry.register_value("hybrid", HybridMemory)
+    db_file = tmp_path / "mem.db"
+
+    shared_sparse_docs: Dict[str, tuple] = {}
+
+    class _PersistentSparse(MemoryBackend):
+        backend_id = "sqlite"
+
+        def __init__(self, db_path="") -> None:
+            self._db_path = str(db_path)
+
+        def store(self, content, *, source="", metadata=None):
+            doc_id = uuid.uuid4().hex
+            shared_sparse_docs[doc_id] = (content, source, metadata or {})
+            return doc_id
+
+        def retrieve(self, query, *, top_k=5, **kwargs):
+            return [
+                RetrievalResult(content=c, score=1.0, source=s, metadata=m)
+                for c, s, m in shared_sparse_docs.values()
+                if query.lower() in c.lower()
+            ][:top_k]
+
+        def delete(self, doc_id):
+            return shared_sparse_docs.pop(doc_id, None) is not None
+
+        def clear(self):
+            shared_sparse_docs.clear()
+
+        def count(self):
+            return len(shared_sparse_docs)
+
+    dense_one = _FakeBackend()
+    dense_two = _FakeBackend()
+
+    with patch(
+        "openjarvis.tools.storage.sqlite.SQLiteMemory",
+        side_effect=lambda db_path="": _PersistentSparse(db_path=db_path),
+    ):
+        first = MemoryRegistry.create("hybrid", db_path=str(db_file), dense=dense_one)
+        first.store("quarterly revenue grew in Lisbon", source="report.md")
+        assert first.count() == 1
+        first.close()
+
+        second = MemoryRegistry.create("hybrid", db_path=str(db_file), dense=dense_two)
+        results = second.retrieve("Lisbon")
+        assert len(results) == 1
+        assert len(dense_two.retrieve("Lisbon")) == 1
+        second.close()
+
+
+def test_hybrid_falls_back_to_sparse_when_embedder_offline():
+    class _OfflineDense(_FakeBackend):
+        def store(self, content, *, source="", metadata=None):
+            raise ConnectionError("Ollama unavailable")
+
+        def retrieve(self, query, *, top_k=5, **kwargs):
+            raise ConnectionError("Ollama unavailable")
+
+    hybrid = HybridMemory(sparse=_FakeBackend(), dense=_OfflineDense())
+    hybrid.store("offline resilient chunk", source="doc.txt")
+    results = hybrid.retrieve("resilient")
+    assert len(results) == 1
+    assert results[0].content == "offline resilient chunk"

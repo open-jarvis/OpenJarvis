@@ -262,3 +262,22 @@ def test_memory_clear_empty(tmp_path: Path, monkeypatch):
     result = CliRunner().invoke(cli, ["memory", "clear"])
     assert result.exit_code == 0
     assert "No memory facts to clear" in result.output
+
+
+def test_get_backend_hybrid_passes_db_path(tmp_path: Path, monkeypatch):
+    from unittest.mock import patch
+
+    from openjarvis.core.config import JarvisConfig
+    from openjarvis.tools.storage.hybrid import HybridMemory
+
+    MemoryRegistry.register_value("hybrid", HybridMemory)
+    cfg = JarvisConfig()
+    cfg.memory.db_path = str(tmp_path / "hybrid.db")
+
+    mod = importlib.import_module("openjarvis.cli.memory_cmd")
+    monkeypatch.setattr(mod, "load_config", lambda: cfg)
+
+    with patch.object(MemoryRegistry, "create", return_value="ok") as create_mock:
+        assert mod._get_backend("hybrid") == "ok"
+
+    create_mock.assert_called_once_with("hybrid", db_path=cfg.memory.db_path)
