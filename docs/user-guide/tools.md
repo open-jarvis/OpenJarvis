@@ -212,6 +212,18 @@ All built-in tools are registered via `@ToolRegistry.register()` and are availab
 
 ## Built-in Tool Details
 
+### HTTP requests
+
+The `http_request` tool treats header values as literal text. If an integration
+needs a credential, provide it in trusted application code that restricts where
+the credential can be sent. Keep credentials out of model prompts.
+
+The Python tool checks each destination and follows up to five redirects.
+It drops custom headers on origin changes and refuses to resend a request body
+to a different origin. Direct native HTTP calls stop at redirects. Both paths
+connect directly to validated addresses and do not inherit proxy settings from
+the environment. Check network requirements before deploying behind a proxy.
+
 ### Calculator
 
 **Registry key:** `calculator` | **Category:** `math`

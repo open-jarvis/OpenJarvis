@@ -2,7 +2,7 @@
 
 use once_cell::sync::Lazy;
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 static BLOCKED_HOSTS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
     HashSet::from([
@@ -136,10 +136,13 @@ fn is_link_local_v6(addr: &Ipv6Addr) -> bool {
 /// Check a URL for SSRF vulnerabilities.
 /// Returns an error message or None if safe.
 pub fn check_ssrf(url_str: &str) -> Option<String> {
-    let parsed = match url::Url::parse(url_str) {
-        Ok(u) => u,
-        Err(_) => return Some("Invalid URL".into()),
-    };
+    validated_destination(url_str).err()
+}
+
+/// Parse a destination and return only addresses cleared for that URL.
+/// A transport must use these addresses for the connection it opens.
+pub fn validated_destination(url_str: &str) -> Result<(url::Url, Vec<SocketAddr>), String> {
+    let parsed = url::Url::parse(url_str).map_err(|_| "Invalid URL".to_owned())?;
 
     // Use the typed `Host` enum rather than `host_str()`. `host_str()` returns
     // IPv6 addresses with brackets and in canonicalized hex form (e.g.
@@ -147,7 +150,7 @@ pub fn check_ssrf(url_str: &str) -> Option<String> {
     // `BLOCKED_HOSTS` lookup can match against.
     let host = match parsed.host() {
         Some(h) => h,
-        None => return Some("No hostname in URL".into()),
+        None => return Err("No hostname in URL".into()),
     };
 
     let literal_ip: Option<IpAddr> = match &host {
@@ -172,39 +175,54 @@ pub fn check_ssrf(url_str: &str) -> Option<String> {
     };
 
     if BLOCKED_HOSTS.contains(canonical_host.as_str()) {
-        return Some(format!(
+        return Err(format!(
             "Blocked host: {canonical_host} (cloud metadata endpoint)"
         ));
     }
 
-    if let Some(ip) = literal_ip {
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let addresses = if let Some(ip) = literal_ip {
         if is_private_ip(&ip) {
-            return Some(format!("URL resolves to private IP: {ip}"));
+            return Err(format!("URL resolves to private IP: {ip}"));
         }
-        return None;
-    }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        checked_answers((canonical_host.as_str(), port).to_socket_addrs())?
+    };
+    Ok((parsed, addresses))
+}
 
-    // Domain hostname — fall through to DNS resolution.
-    let port = parsed.port().unwrap_or(match parsed.scheme() {
-        "https" => 443,
-        _ => 80,
-    });
-
-    let addr_str = format!("{canonical_host}:{port}");
-    if let Ok(addrs) = addr_str.to_socket_addrs() {
-        for addr in addrs {
-            if is_private_ip(&addr.ip()) {
-                return Some(format!("URL resolves to private IP: {}", addr.ip()));
-            }
+fn checked_answers(
+    lookup: std::io::Result<impl Iterator<Item = SocketAddr>>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut addresses = Vec::new();
+    for addr in lookup.map_err(|_| "Could not resolve host".to_owned())? {
+        if is_private_ip(&addr.ip()) {
+            return Err(format!("URL resolves to private IP: {}", addr.ip()));
         }
+        addresses.push(addr);
     }
-
-    None
+    if addresses.is_empty() {
+        return Err("No addresses returned for host".into());
+    }
+    Ok(addresses)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_missing_or_mixed_dns_answers() {
+        let failure: std::io::Result<std::vec::IntoIter<SocketAddr>> =
+            Err(std::io::Error::other("resolver unavailable"));
+        assert!(checked_answers(failure).is_err());
+        assert!(checked_answers(Ok(std::iter::empty())).is_err());
+        let public: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let private: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        assert!(checked_answers(Ok([public, private].into_iter())).is_err());
+        assert_eq!(checked_answers(Ok([public].into_iter())).unwrap(), [public]);
+    }
 
     #[test]
     fn test_private_ip_detection() {

@@ -5,7 +5,7 @@ Tests cover:
 - Prompt building for each mention type
 - Mention polling → handler dispatch
 - Full reactive flow: mention → classify → prompt → agent → tool call → reply
-- Environment variable expansion in http_request headers (GitHub issue creation)
+- Literal header values in HTTP requests
 """
 
 from __future__ import annotations
@@ -495,21 +495,16 @@ class TestMentionPolling:
 
 
 # =========================================================================
-# 4. Env var expansion in http_request (GitHub issue creation)
+# 4. Literal headers in http_request
 # =========================================================================
 
 
-class TestEnvVarExpansion:
-    """Verify the http_request tool expands $ENV_VARS in headers."""
+class TestLiteralHeaders:
+    """Keep process credentials out of model-controlled header values."""
 
-    def test_github_token_expanded(self):
-        """$GITHUB_TOKEN in Authorization header should be expanded."""
+    def test_github_token_is_never_expanded(self):
+        """A process credential must not change a supplied header."""
         tool = HttpRequestTool()
-
-        mock_rust = MagicMock()
-        mock_rust.HttpRequestTool.return_value.execute.side_effect = RuntimeError(
-            "mocked",
-        )
 
         mock_resp = MagicMock()
         mock_resp.status_code = 201
@@ -518,13 +513,9 @@ class TestEnvVarExpansion:
 
         with (
             patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_test123"}),
-            patch(
-                "openjarvis._rust_bridge.get_rust_module",
-                return_value=mock_rust,
-            ),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request._send_pinned",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -540,17 +531,12 @@ class TestEnvVarExpansion:
 
         assert result.success is True
         actual_headers = mock_req.call_args[1]["headers"]
-        assert actual_headers["Authorization"] == "Bearer ghp_test123"
+        assert actual_headers["Authorization"] == "Bearer $GITHUB_TOKEN"
         assert actual_headers["Accept"] == "application/vnd.github+json"
 
     def test_unexpanded_var_without_env(self):
         """$GITHUB_TOKEN without env var set should remain as literal."""
         tool = HttpRequestTool()
-
-        mock_rust = MagicMock()
-        mock_rust.HttpRequestTool.return_value.execute.side_effect = RuntimeError(
-            "mocked",
-        )
 
         mock_resp = MagicMock()
         mock_resp.status_code = 401
@@ -560,13 +546,9 @@ class TestEnvVarExpansion:
         env = {k: v for k, v in os.environ.items() if k != "GITHUB_TOKEN"}
         with (
             patch.dict(os.environ, env, clear=True),
-            patch(
-                "openjarvis._rust_bridge.get_rust_module",
-                return_value=mock_rust,
-            ),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request._send_pinned",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -584,24 +566,15 @@ class TestEnvVarExpansion:
         """Non-string header values should pass through without error."""
         tool = HttpRequestTool()
 
-        mock_rust = MagicMock()
-        mock_rust.HttpRequestTool.return_value.execute.side_effect = RuntimeError(
-            "mocked",
-        )
-
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.text = "ok"
         mock_resp.headers = {}
 
         with (
-            patch(
-                "openjarvis._rust_bridge.get_rust_module",
-                return_value=mock_rust,
-            ),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request._send_pinned",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -804,20 +777,15 @@ class TestReplyConversationId:
 
 
 # =========================================================================
-# 7. GitHub issue creation e2e (http_request with expanded token)
+# 7. Explicit HTTP request bodies and literal headers
 # =========================================================================
 
 
-class TestGitHubIssueCreation:
-    """Simulate the LLM calling http_request to create a GitHub issue."""
+class TestLiteralRequestBody:
+    """Check that a mocked request preserves the exact caller-supplied input."""
 
     def test_create_bug_issue(self):
         tool = HttpRequestTool()
-
-        mock_rust = MagicMock()
-        mock_rust.HttpRequestTool.return_value.execute.side_effect = RuntimeError(
-            "mocked"
-        )
 
         mock_resp = MagicMock()
         mock_resp.status_code = 201
@@ -831,10 +799,9 @@ class TestGitHubIssueCreation:
 
         with (
             patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_testtoken123"}),
-            patch("openjarvis._rust_bridge.get_rust_module", return_value=mock_rust),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request._send_pinned",
                 return_value=mock_resp,
             ) as mock_req,
         ):
@@ -862,8 +829,8 @@ class TestGitHubIssueCreation:
 
         actual_call = mock_req.call_args
         assert actual_call[0][0] == "POST"
-        assert "api.github.com" in actual_call[0][1]
-        assert actual_call[1]["headers"]["Authorization"] == "Bearer ghp_testtoken123"
+        assert actual_call[0][1].host == "api.github.com"
+        assert actual_call[1]["headers"]["Authorization"] == "Bearer $GITHUB_TOKEN"
 
         body = actual_call[1]["content"]
         parsed_body = json.loads(body)
@@ -873,11 +840,6 @@ class TestGitHubIssueCreation:
     def test_create_feature_issue(self):
         tool = HttpRequestTool()
 
-        mock_rust = MagicMock()
-        mock_rust.HttpRequestTool.return_value.execute.side_effect = RuntimeError(
-            "mocked"
-        )
-
         mock_resp = MagicMock()
         mock_resp.status_code = 201
         mock_resp.text = json.dumps({"number": 43})
@@ -885,10 +847,9 @@ class TestGitHubIssueCreation:
 
         with (
             patch.dict(os.environ, {"GITHUB_TOKEN": "ghp_testtoken123"}),
-            patch("openjarvis._rust_bridge.get_rust_module", return_value=mock_rust),
             patch("openjarvis.tools.http_request.check_ssrf", return_value=None),
             patch(
-                "openjarvis.tools.http_request.httpx.request",
+                "openjarvis.tools.http_request._send_pinned",
                 return_value=mock_resp,
             ) as mock_req,
         ):

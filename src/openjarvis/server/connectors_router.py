@@ -796,7 +796,7 @@ def create_connectors_router():
         error: str = "",
     ):
         """Handle OAuth callback from the provider."""
-        from fastapi.responses import HTMLResponse
+        from fastapi.responses import HTMLResponse, PlainTextResponse
 
         from openjarvis.connectors.oauth import (
             _CONNECTORS_DIR,
@@ -812,15 +812,14 @@ def create_connectors_router():
         _reject_pending_disconnect(connector_id)
 
         if error:
-            _style = "font-family:system-ui;text-align:center;padding:60px"
-            return HTMLResponse(
-                content=(
-                    f"<html><body style='{_style}'>"
-                    f"<h2 style='color:#ef4444'>Authorization Failed</h2>"
-                    f"<p>{error}</p>"
-                    "<script>setTimeout(()=>window.close(),3000)</script>"
-                    "</body></html>"
-                ),
+            # Never reflect the provider's arbitrary text into a browser page.
+            message = (
+                "Authorization Failed (access_denied)."
+                if error == "access_denied"
+                else "Authorization Failed."
+            )
+            return PlainTextResponse(
+                f"{message} Close this tab and try again in OpenJarvis.",
                 status_code=400,
             )
 
@@ -844,15 +843,10 @@ def create_connectors_router():
                 provider, code, client_id, client_secret, redirect_uri
             )
             access_token = require_access_token(tokens)
-        except Exception as exc:
-            _style = "font-family:system-ui;text-align:center;padding:60px"
-            return HTMLResponse(
-                content=(
-                    f"<html><body style='{_style}'>"
-                    f"<h2 style='color:#ef4444'>Token Exchange Failed</h2>"
-                    f"<p>{exc}</p>"
-                    "</body></html>"
-                ),
+        except Exception:
+            # Provider exceptions can contain sensitive details. Do not echo them.
+            return PlainTextResponse(
+                "Token Exchange Failed. Close this tab and try again in OpenJarvis.",
                 status_code=500,
             )
 
