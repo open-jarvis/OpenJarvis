@@ -1,0 +1,3 @@
+The OpenJarvis Twitter bot is temporarily paused, including live polling and
+automatic GitHub issue filing. A local ~/.openjarvis/twitter.pause marker
+also prevents startup. Keep both controls in place during the pause.

@@ -21,6 +21,30 @@ from typing import Optional
 import click
 
 
+def _paused() -> bool:
+    """A checkout or service-account pause takes effect before any API calls."""
+    for marker in (
+        Path(__file__).with_name("PAUSED"),
+        Path.home() / ".openjarvis" / "twitter.pause",
+    ):
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # If we cannot check the state, do not post.
+            return True
+        return True
+    return False
+
+
+def _skip_if_paused() -> bool:
+    if not _paused():
+        return False
+    click.echo("The OpenJarvis Twitter bot is paused. No actions taken.", err=True)
+    return True
+
+
 class _DemoChannel:
     """Stub channel for demo mode.
 
@@ -514,6 +538,9 @@ def _build_dense_backend_or_none():
 
 def _run_demo(model: str, engine_key: str) -> None:
     """Process sample mentions through the agent without Twitter API access."""
+    # The demo also uses the issue-creation tool.
+    if _skip_if_paused():
+        return
     try:
         from openjarvis import Jarvis
     except ImportError:
@@ -779,6 +806,8 @@ def _run_live(
       * ``since_id`` is seeded to the newest existing mention so we only
         react to mentions that arrive AFTER boot.
     """
+    if _skip_if_paused():
+        return
     try:
         from openjarvis import Jarvis
         from openjarvis.channels._stubs import ChannelStatus
@@ -902,6 +931,8 @@ def _run_live(
 
     def _handle_mention(msg):  # noqa: ANN001
         """Process an incoming mention through the agent."""
+        if _paused():
+            return
         click.echo("=" * 60)
         click.echo(f"[📨] mention {msg.message_id} from @{msg.sender}: {msg.content}")
 
@@ -947,6 +978,8 @@ def _run_live(
             prompt = _build_praise_prompt(msg.sender, msg.message_id, msg.content)
             tools = ["channel_send"]
 
+        if _paused():
+            return
         try:
             j.ask(
                 prompt,
@@ -970,7 +1003,9 @@ def _run_live(
     signal.signal(signal.SIGINT, _signal_handler)
     signal.signal(signal.SIGTERM, _signal_handler)
 
-    stop.wait()
+    while not stop.wait(timeout=2):
+        if _paused():
+            break
 
     if http_restore is not None:
         http_restore[0].execute = http_restore[1]

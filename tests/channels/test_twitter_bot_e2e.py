@@ -49,6 +49,44 @@ _build_praise_prompt = twitter_bot._build_praise_prompt
 DEMO_TWEETS = twitter_bot.DEMO_TWEETS
 
 
+class TestTemporaryPause:
+    @pytest.mark.parametrize("mode", ["--live", "--dry-run", "--demo"])
+    def test_paused_bot_exits_before_startup(self, mode):
+        from click.testing import CliRunner
+
+        with (
+            patch.object(twitter_bot, "_paused", return_value=True),
+            patch("openjarvis.Jarvis") as jarvis,
+            patch.object(twitter_bot, "_seed_since_id_to_newest") as seed,
+            patch.object(TwitterChannel, "connect") as connect,
+        ):
+            result = CliRunner().invoke(twitter_bot.main, [mode])
+        assert result.exit_code == 0, result.exception
+        assert "paused" in result.output
+        jarvis.assert_not_called()
+        seed.assert_not_called()
+        connect.assert_not_called()
+
+    def test_either_marker_pauses_independently(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(twitter_bot, "__file__", str(tmp_path / "twitter_bot.py"))
+        monkeypatch.setattr(twitter_bot.Path, "home", lambda: tmp_path)
+        checkout = tmp_path / "PAUSED"
+        local = tmp_path / ".openjarvis" / "twitter.pause"
+        local.parent.mkdir()
+        assert not twitter_bot._paused()
+        checkout.touch()
+        assert twitter_bot._paused()
+        checkout.unlink()
+        local.touch()
+        assert twitter_bot._paused()
+        local.unlink()
+        assert not twitter_bot._paused()
+
+    def test_unreadable_state_prevents_startup(self):
+        with patch.object(twitter_bot.Path, "lstat", side_effect=PermissionError):
+            assert twitter_bot._paused()
+
+
 # =========================================================================
 # 1. Classification tests
 # =========================================================================

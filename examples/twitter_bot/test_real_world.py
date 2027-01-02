@@ -130,6 +130,8 @@ def _check_voice(reply: str) -> dict:
 
 
 def main():
+    if twitter_bot._skip_if_paused():
+        return
     from openjarvis import Jarvis
 
     sys.path.insert(0, str(_THIS.parents[1] / "scripts"))
