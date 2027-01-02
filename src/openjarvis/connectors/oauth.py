@@ -118,6 +118,28 @@ OAUTH_PROVIDERS: Dict[str, OAuthProvider] = {
         connector_ids=("spotify",),
         credential_files=("spotify.json",),
     ),
+    "microsoft": OAuthProvider(
+        name="microsoft",
+        display_name="Microsoft",
+        auth_endpoint="https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+        token_endpoint="https://login.microsoftonline.com/common/oauth2/v2.0/token",
+        scopes=[
+            "openid",
+            "email",
+            "offline_access",
+            "https://outlook.office.com/IMAP.AccessAsUser.All",
+        ],
+        setup_url="https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+        setup_hint=(
+            "Register an app for organizational and personal Microsoft accounts, "
+            "add http://127.0.0.1:8789/callback for the CLI callback, grant "
+            "delegated IMAP.AccessAsUser.All, and create a client secret. "
+            "For the server UI, also register its callback URL."
+        ),
+        extra_auth_params={"prompt": "select_account"},
+        connector_ids=("outlook",),
+        credential_files=("outlook.json",),
+    ),
 }
 
 
@@ -667,6 +689,8 @@ def run_connector_oauth(
     connector_id: str,
     client_id: str = "",
     client_secret: str = "",
+    *,
+    persist: bool = True,
 ) -> Dict[str, Any]:
     """Run a complete OAuth flow for *connector_id*.
 
@@ -675,7 +699,7 @@ def run_connector_oauth(
     3. Build auth URL and open the user's browser
     4. Start localhost callback server and wait for the code
     5. Exchange the code for tokens
-    6. Save tokens to all relevant credential files
+    6. Optionally save tokens to all relevant credential files
 
     Returns the raw token response dict.
     """
@@ -732,8 +756,9 @@ def run_connector_oauth(
         "client_secret": client_secret,
     }
 
-    # Save to all credential files for this provider
-    for filename in provider.credential_files:
-        save_tokens(str(_CONNECTORS_DIR / filename), payload)
+    if persist:
+        # Save to all credential files for this provider
+        for filename in provider.credential_files:
+            save_tokens(str(_CONNECTORS_DIR / filename), payload)
 
     return tokens
