@@ -456,6 +456,63 @@ def test_kokoro_synthesize_routes_voice_to_correct_language(monkeypatch):
     assert len(result.audio) > 0
 
 
+def test_kokoro_synthesize_language_prefix_decouples_timbre(monkeypatch):
+    """A ``{lang}:{voice_id}`` prefix picks the language pipeline while passing
+    the underlying voice ID to Kokoro (#1302)."""
+    import sys
+    import types
+
+    import numpy as np
+
+    from openjarvis.speech.kokoro_tts import KokoroTTSBackend
+
+    init_args = []
+    call_args = []
+
+    class FakeKModel:
+        def __init__(self, **_kwargs):
+            pass
+
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    class FakeKPipeline:
+        def __init__(self, lang_code, model, repo_id=None):
+            init_args.append(lang_code)
+
+        def __call__(self, text, voice, speed):
+            call_args.append({"text": text, "voice": voice, "speed": speed})
+            yield (None, None, np.zeros(2400, dtype=np.float32))
+
+    fake_kokoro = types.SimpleNamespace(KModel=FakeKModel, KPipeline=FakeKPipeline)
+    monkeypatch.setitem(sys.modules, "kokoro", fake_kokoro)
+    monkeypatch.setitem(
+        sys.modules,
+        "soundfile",
+        types.SimpleNamespace(write=lambda buf, *_a, **_k: buf.write(b"WAV")),
+    )
+
+    backend = KokoroTTSBackend()
+    result = backend.synthesize("Olá mundo", voice_id="p:bm_george")
+
+    assert init_args == ["p"]
+    assert call_args[0]["voice"] == "bm_george"
+    assert result.voice_id == "p:bm_george"
+    assert result.metadata["lang_code"] == "p"
+
+
+def test_kokoro_invalid_language_prefix_raises():
+    from openjarvis.speech.kokoro_tts import KokoroTTSBackend
+
+    with pytest.raises(ValueError, match="Invalid Kokoro voice specification"):
+        KokoroTTSBackend._lang_for_voice("k:bm_george")
+    with pytest.raises(ValueError, match="Invalid Kokoro voice specification"):
+        KokoroTTSBackend._parse_voice_spec("p:")
+
+
 def test_kokoro_reuses_model_and_honors_path_and_device(monkeypatch):
     """All language pipelines share the configured model instance."""
     import sys
