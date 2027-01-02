@@ -204,3 +204,36 @@ class TestMCPClient:
         client.close()
 
         assert transport.close.call_count == 2
+
+    def test_recovers_expired_session_and_retries_request(self):
+        """A 404 triggers initialize, initialized notification, then retry."""
+        from openjarvis.mcp.transport import MCPSessionExpiredError
+
+        transport = MagicMock()
+        initialize_response = MagicMock()
+        initialize_response.error = None
+        initialize_response.result = {"capabilities": {"tools": {}}}
+
+        tools_response = MagicMock()
+        tools_response.error = None
+        tools_response.result = {"tools": []}
+
+        transport.send.side_effect = [
+            MCPSessionExpiredError("session expired"),
+            initialize_response,
+            tools_response,
+        ]
+
+        client = MCPClient(transport)
+        assert client.list_tools() == []
+
+        methods = [
+            call.args[0].method
+            for call in transport.send.call_args_list
+        ]
+        assert methods == ["tools/list", "initialize", "tools/list"]
+
+        notification = transport.send_notification.call_args.args[0]
+        assert notification.method == "notifications/initialized"
+        assert client._initialized is True
+        assert client._capabilities == {"tools": {}}
