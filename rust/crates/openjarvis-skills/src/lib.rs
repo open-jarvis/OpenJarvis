@@ -17,9 +17,18 @@ fn decode_hex(s: &str) -> Result<Vec<u8>, String> {
 /// A single step within a skill: invoke a tool with templated arguments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillStep {
+    #[serde(default)]
     pub tool_name: String,
+    #[serde(default)]
+    pub skill_name: String,
+    #[serde(default = "default_arguments_template")]
     pub arguments_template: String,
+    #[serde(default)]
     pub output_key: String,
+}
+
+fn default_arguments_template() -> String {
+    "{}".to_string()
 }
 
 /// Full skill manifest loaded from TOML (signature excluded from verification payload).
@@ -29,12 +38,22 @@ pub struct SkillManifest {
     pub version: String,
     pub description: String,
     pub author: String,
+    #[serde(default)]
     pub steps: Vec<SkillStep>,
+    #[serde(default)]
     pub required_capabilities: Vec<String>,
     #[serde(default)]
     pub signature: String,
     #[serde(default)]
     pub metadata: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub depends: Vec<String>,
+    #[serde(default = "default_true")]
+    pub user_invocable: bool,
+    #[serde(default)]
+    pub disable_model_invocation: bool,
 }
 
 impl SkillManifest {
@@ -70,9 +89,24 @@ pub struct SkillResult {
     pub duration_seconds: f64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Parse a TOML string into a `SkillManifest`.
 pub fn load_skill(toml_str: &str) -> Result<SkillManifest, String> {
-    toml::from_str(toml_str).map_err(|e| format!("Failed to parse skill TOML: {e}"))
+    let value: toml::Value =
+        toml::from_str(toml_str).map_err(|e| format!("Failed to parse skill TOML: {e}"))?;
+
+    if let Some(skill) = value.get("skill").and_then(toml::Value::as_table) {
+        toml::Value::Table(skill.clone())
+            .try_into()
+            .map_err(|e| format!("Failed to parse skill TOML: {e}"))
+    } else {
+        value
+            .try_into()
+            .map_err(|e| format!("Failed to parse skill TOML: {e}"))
+    }
 }
 
 /// Verify the Ed25519 signature on a manifest against the given public key bytes.
@@ -133,6 +167,17 @@ output_key = "result"
     }
 
     #[test]
+    fn test_load_shipped_sectioned_skill() {
+        let manifest = load_skill(include_str!(
+            "../../../../src/openjarvis/skills/data/file-organizer.toml"
+        ))
+        .expect("shipped skill should parse");
+
+        assert_eq!(manifest.name, "file-organizer");
+        assert!(!manifest.steps.is_empty());
+    }
+
+    #[test]
     fn test_manifest_bytes_deterministic() {
         let m = load_skill(SKILL_TOML).unwrap();
         let b1 = m.manifest_bytes();
@@ -160,5 +205,26 @@ output_key = "result"
         assert_eq!(back.name, "test");
         assert!(back.success);
         assert_eq!(back.outputs.len(), 2);
+    }
+
+    #[test]
+    fn test_load_all_shipped_skills() {
+        let data_dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../src/openjarvis/skills/data"
+        );
+        let mut paths: Vec<_> = std::fs::read_dir(data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("toml"))
+            .collect();
+        paths.sort();
+
+        assert_eq!(paths.len(), 20, "unexpected number of shipped skills");
+
+        for path in paths {
+            let contents = std::fs::read_to_string(&path).unwrap();
+            load_skill(&contents).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        }
     }
 }

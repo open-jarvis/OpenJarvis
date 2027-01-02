@@ -26,8 +26,67 @@ fn default_temperature() -> f64 {
 }
 
 /// Parse a TOML string into an `AgentTemplate`.
+#[derive(Deserialize)]
+struct SectionedTemplate {
+    template: TemplateMetadata,
+    #[serde(default)]
+    agent: AgentConfig,
+}
+
+#[derive(Deserialize)]
+struct TemplateMetadata {
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Deserialize)]
+struct AgentConfig {
+    #[serde(rename = "type", default = "default_agent_type")]
+    agent_type: String,
+    #[serde(default)]
+    system_prompt: String,
+    #[serde(default)]
+    tools: Vec<String>,
+    #[serde(default = "default_max_turns")]
+    max_turns: usize,
+    #[serde(default = "default_temperature")]
+    temperature: f64,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            agent_type: default_agent_type(),
+            system_prompt: String::new(),
+            tools: Vec::new(),
+            max_turns: default_max_turns(),
+            temperature: default_temperature(),
+        }
+    }
+}
+
+fn default_agent_type() -> String {
+    "simple".to_string()
+}
+
 pub fn load_template(toml_str: &str) -> Result<AgentTemplate, String> {
-    toml::from_str(toml_str).map_err(|e| format!("Failed to parse template TOML: {e}"))
+    if let Ok(template) = toml::from_str::<AgentTemplate>(toml_str) {
+        return Ok(template);
+    }
+
+    let sections: SectionedTemplate =
+        toml::from_str(toml_str).map_err(|e| format!("Failed to parse template TOML: {e}"))?;
+
+    Ok(AgentTemplate {
+        name: sections.template.name,
+        description: sections.template.description,
+        system_prompt: sections.agent.system_prompt,
+        agent_type: sections.agent.agent_type,
+        tools: sections.agent.tools,
+        max_turns: sections.agent.max_turns,
+        temperature: sections.agent.temperature,
+    })
 }
 
 #[cfg(test)]
@@ -75,5 +134,44 @@ agent_type = "simple"
         let back: AgentTemplate = serde_json::from_str(&json).unwrap();
         assert_eq!(back.name, tpl.name);
         assert_eq!(back.tools, tpl.tools);
+    }
+
+    #[test]
+    fn test_load_template_without_agent_section() {
+        let tpl = load_template("[template]\nname = \"minimal\"\n").unwrap();
+        assert_eq!(tpl.agent_type, "simple");
+        assert_eq!(tpl.max_turns, 10);
+        assert_eq!(tpl.temperature, 0.7);
+    }
+
+    #[test]
+    fn test_load_shipped_template() {
+        let tpl = load_template(include_str!(
+            "../../../../src/openjarvis/templates/data/code-reviewer.toml"
+        ))
+        .expect("shipped template should parse");
+        assert_eq!(tpl.name, "code-reviewer");
+        assert_eq!(tpl.agent_type, "native_react");
+    }
+
+    #[test]
+    fn test_load_all_shipped_templates() {
+        let data_dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../src/openjarvis/templates/data"
+        );
+        let mut paths: Vec<_> = std::fs::read_dir(data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("toml"))
+            .collect();
+        paths.sort();
+
+        assert_eq!(paths.len(), 16, "unexpected number of shipped templates");
+
+        for path in paths {
+            let contents = std::fs::read_to_string(&path).unwrap();
+            load_template(&contents).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        }
     }
 }

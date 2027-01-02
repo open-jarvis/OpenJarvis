@@ -121,7 +121,108 @@ impl Recipe {
 
 /// Parse a TOML string into a `Recipe`.
 pub fn load_recipe(toml_str: &str) -> Result<Recipe, String> {
-    toml::from_str(toml_str).map_err(|e| format!("Failed to parse recipe TOML: {e}"))
+    let value: toml::Value =
+        toml::from_str(toml_str).map_err(|e| format!("Failed to parse recipe TOML: {e}"))?;
+
+    // Keep supporting existing flat recipe files.
+    if value.get("recipe").is_none() {
+        return value
+            .try_into()
+            .map_err(|e| format!("Failed to parse recipe TOML: {e}"));
+    }
+
+    let section = |name: &str| value.get(name).and_then(toml::Value::as_table);
+    let recipe = section("recipe");
+    let intelligence = section("intelligence");
+    let engine = section("engine");
+    let agent = section("agent");
+    let learning = section("learning");
+    let eval = section("eval");
+    let schedule = section("schedule");
+    let channels = section("channels");
+
+    let string = |table: Option<&toml::map::Map<String, toml::Value>>, key: &str| {
+        table
+            .and_then(|t| t.get(key))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned)
+    };
+    let strings = |table: Option<&toml::map::Map<String, toml::Value>>,
+                   key: &str|
+     -> Result<Option<Vec<String>>, String> {
+        match table.and_then(|t| t.get(key)) {
+            None => Ok(None),
+            Some(toml::Value::Array(values)) => values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        format!("Failed to parse recipe TOML: {key}[{index}] must be a string")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Some),
+            Some(_) => Err(format!(
+                "Failed to parse recipe TOML: {key} must be an array of strings"
+            )),
+        }
+    };
+
+    let name = string(recipe, "name")
+        .ok_or_else(|| "Failed to parse recipe TOML: missing recipe.name".to_string())?;
+    let mut kind = string(recipe, "kind").unwrap_or_else(|| "discrete".into());
+    if schedule.is_some() && kind == "discrete" {
+        kind = "operator".into();
+    }
+
+    let raw = value
+        .as_table()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                serde_json::to_value(v).unwrap_or(serde_json::Value::Null),
+            )
+        })
+        .collect();
+
+    Ok(Recipe {
+        name,
+        description: string(recipe, "description"),
+        version: string(recipe, "version").or_else(|| Some("0.1.0".into())),
+        kind: Some(kind),
+        model: string(intelligence, "model"),
+        quantization: string(intelligence, "quantization"),
+        provider: string(intelligence, "provider").or_else(|| string(engine, "provider")),
+        engine_key: string(engine, "key"),
+        agent_type: string(agent, "type"),
+        max_turns: agent
+            .and_then(|t| t.get("max_turns"))
+            .and_then(toml::Value::as_integer)
+            .map(|v| v as usize),
+        temperature: agent
+            .and_then(|t| t.get("temperature"))
+            .and_then(toml::Value::as_float),
+        max_tokens: agent
+            .and_then(|t| t.get("max_tokens"))
+            .and_then(toml::Value::as_integer)
+            .map(|v| v as usize),
+        tools: strings(agent, "tools")?,
+        system_prompt: string(agent, "system_prompt"),
+        routing_policy: string(learning, "routing"),
+        agent_policy: string(learning, "agent"),
+        eval_suites: strings(eval, "suites")?,
+        eval_benchmarks: strings(eval, "benchmarks")?,
+        schedule_type: string(schedule, "type"),
+        schedule_value: schedule.and_then(|t| t.get("value")).map(|v| match v {
+            toml::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        }),
+        channels: strings(channels, "output")?,
+        required_capabilities: strings(recipe, "required_capabilities")?,
+        raw,
+    })
 }
 
 #[cfg(test)]
@@ -157,7 +258,10 @@ routing_policy = "heuristic"
     fn test_to_builder_kwargs() {
         let recipe = load_recipe(RECIPE_TOML).unwrap();
         let kwargs = recipe.to_builder_kwargs();
-        assert_eq!(kwargs["name"], serde_json::Value::String("coding_assistant".into()));
+        assert_eq!(
+            kwargs["name"],
+            serde_json::Value::String("coding_assistant".into())
+        );
         assert_eq!(kwargs["temperature"], serde_json::json!(0.7));
         assert!(kwargs.contains_key("tools"));
         assert!(!kwargs.contains_key("schedule_type"));
@@ -181,6 +285,46 @@ name = "extended"
 custom_field = "hello"
 "#;
         let recipe = load_recipe(toml_str).unwrap();
-        assert_eq!(recipe.raw.get("custom_field").unwrap(), &serde_json::json!("hello"));
+        assert_eq!(
+            recipe.raw.get("custom_field").unwrap(),
+            &serde_json::json!("hello")
+        );
+    }
+    #[test]
+    fn test_load_shipped_sectioned_recipe() {
+        let recipe = load_recipe(include_str!(
+            "../../../../src/openjarvis/recipes/data/coding_benchmark.toml"
+        ))
+        .expect("shipped recipe should parse");
+
+        assert_eq!(recipe.name, "coding-benchmark");
+        assert!(recipe.agent_type.is_some());
+        assert!(recipe
+            .eval_benchmarks
+            .as_ref()
+            .is_some_and(|v| !v.is_empty()));
+        assert!(recipe.raw.contains_key("recipe"));
+        assert!(recipe.raw.contains_key("eval"));
+    }
+
+    #[test]
+    fn test_load_all_shipped_recipes() {
+        let data_dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../src/openjarvis/recipes/data"
+        );
+        let mut paths: Vec<_> = std::fs::read_dir(data_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("toml"))
+            .collect();
+        paths.sort();
+
+        assert_eq!(paths.len(), 8, "unexpected number of shipped recipes");
+
+        for path in paths {
+            let contents = std::fs::read_to_string(&path).unwrap();
+            load_recipe(&contents).unwrap_or_else(|err| panic!("{}: {err}", path.display()));
+        }
     }
 }
