@@ -1,0 +1,18 @@
+# JARVIS X initial configuration.
+# These settings describe routing preferences; provider credentials belong in
+# environment variables or the existing OpenJarvis secret-management flow.
+
+[jarvis_x]
+mode = "hybrid"
+prefer_local = true
+automatic_fallback = true
+
+[computer_control]
+enabled = false
+# Enable only after installing and reviewing a supported desktop adapter.
+require_approval_for_destructive_actions = true
+require_approval_for_external_messages = true
+
+[privacy]
+send_local_files_to_cloud = false
+allow_cloud_model_routing = true
